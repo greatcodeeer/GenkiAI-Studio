@@ -1,0 +1,5 @@
+{
+  "name": "cloak-browser",
+  "description": "用指纹浏览器（CloakBrowser/CDP）驱动远程真浏览器：默认直连（出口 = CloakBrowser 主机自身网络 / 公网 IP），需求明确要求时可用 --proxy 走用户提供的代理。支持一次性抓取、声明式多步 flow、交互式 open/step/close，以及 --lan 本机 dev server 地址改写",
+  "version": "2.2.0"
+}

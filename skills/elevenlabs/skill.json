@@ -1,0 +1,6 @@
+{
+  "name": "elevenlabs",
+  "displayName": "ElevenLabs 音频（配乐 / 音效 / 配音）",
+  "description": "给视频或产品配乐、配音效、配旁白、克隆声音、转写时用：内置 elevenlabs MCP（官方 elevenlabs-mcp）。工具列表里没有 mcp__elevenlabs__* 时先 genkiai-elevenlabs status；没 key 就按本 skill 问人拿 key 并 set，下一轮工具即出现。",
+  "version": "1.0.0"
+}

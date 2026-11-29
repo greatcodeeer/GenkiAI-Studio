@@ -1,0 +1,121 @@
+# 根 .dockerignore —— docker/Dockerfile（Studio）与 docker/memory.Dockerfile（记忆服务）共用，构建上下文 = 仓根。
+# 白名单：先全排除，再放行两份 Dockerfile 要 COPY 的路径，最后把放行目录里的构建产物 / 本机数据 / 凭据形状的文件再排除掉。
+# Studio 那一段与 docker/artifact-boundary.mjs 的 ARTIFACT_PATHSPEC / TENANT_SKILLS 同一张表（Space 源码产物的边界）：
+# 改那张表就改这里，`node docker/check-context.mjs` 对拍（不一致 / 工作树不干净 / 有没被排除的忽略文件 ⇒ 退 1）。
+*
+
+# ── Studio：Space 产物的文件集 + 接入端源码（镜像里现场构建）+ 远程协助 Go 源码 ──
+!client/package.json
+!client/pnpm-lock.yaml
+!client/pnpm-workspace.yaml
+!client/tsconfig.base.json
+!client/shared
+!client/agent
+!client/server
+!client/web
+!client/mobile/package.json
+!client/relay/package.json
+!client/scripts/host
+!client/assist
+!docker
+
+# ── 内置 skills 白名单（= TENANT_SKILLS）──
+!skills/algorithmic-art
+!skills/brand-guidelines
+!skills/bugfinder
+!skills/canvas-design
+!skills/claude-api
+!skills/cloak-browser
+!skills/code-simplifier
+!skills/doc-coauthoring
+!skills/docx
+!skills/elevenlabs
+!skills/frontend-design
+!skills/generate-images-in-cli
+!skills/genkiai-notify
+!skills/html-panel
+!skills/hyperframes
+!skills/internal-comms
+!skills/mail
+!skills/matlab-connect
+!skills/mcp-builder
+!skills/motion
+!skills/pdf
+!skills/pptx
+!skills/protego
+!skills/remote-assist
+!skills/remote-iphone
+!skills/remotion
+!skills/review
+!skills/skill-creator
+!skills/slack-gif-creator
+!skills/theme-factory
+!skills/ui-ux-pro-max
+!skills/web-artifacts-builder
+!skills/webapp-testing
+!skills/xlsx
+skills/cloak-browser/walle-watchdog
+
+# ── 记忆服务：根仓 src/ + 依赖表 ──
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!tsconfig.json
+!src
+
+# ── 放行目录里不进上下文的：构建产物、本机数据 / 日志（与 .gitignore 同口径：git archive 本来就带不上它们）──
+**/node_modules
+**/dist
+**/data
+**/logs
+**/*.log
+**/*.tsbuildinfo
+**/.DS_Store
+**/__pycache__
+**/*.pyc
+# 席位 / 冒烟的临时产物目录（.gitignore 的 `.scratch/`）：放行目录下出现一个（如 client/server/.scratch）就会整个进上下文
+**/.scratch
+**/config.json
+**/config
+# ── 密钥形状：逐条照抄 client/server/src/control-paths.ts 的 SECRET_FILE_GLOBS + SECRET_DIR_NAMES（名单只此一份）。
+# check-context.mjs ⑤ 对拍：名单里每一项都要有这里的 `**/<名>`；进上下文的文件哪一段命中名单（不分大小写，Docker 的匹配分大小写）⇒ 退 1。
+**/KEYS.md
+**/.env
+**/.env.*
+**/*.env
+**/.envrc
+**/*.pem
+**/*.key
+**/*.p8
+**/*.p12
+**/*.pfx
+**/*.jks
+**/*.keystore
+**/*.ppk
+**/*.jwk
+**/*.secret
+**/id_rsa*
+**/id_ed25519*
+**/id_ecdsa*
+**/id_dsa*
+**/credentials*.json
+**/.npmrc
+**/.netrc
+**/.pypirc
+**/.pgpass
+**/.htpasswd
+**/.git-credentials
+**/*service-account*.json
+**/*adminsdk*.json
+**/.git
+**/.aws
+**/.ssh
+**/.gnupg
+**/.kube
+**/.docker
+client/server/studio.db
+client/server/data-*
+client/server/.t245-*
+client/assist/genkiai-assist
+client/assist/genkiai-assist.exe
+skills/review/evals/last-run.failed.json

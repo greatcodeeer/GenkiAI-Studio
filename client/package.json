@@ -1,0 +1,17 @@
+{
+  "name": "genkiai-studio",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "pnpm --filter @genkiai-studio/shared build && pnpm --filter @genkiai-studio/agent build && pnpm --filter @genkiai-studio/server build && pnpm --filter @genkiai-studio/web build",
+    "typecheck": "pnpm -r --no-bail typecheck",
+    "dev:server": "pnpm --filter @genkiai-studio/server dev",
+    "dev:web": "pnpm --filter @genkiai-studio/web dev",
+    "start": "pnpm --filter @genkiai-studio/server start"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "packageManager": "pnpm@11.5.0+sha512.dbfcc4f81cf48597afd4bc391ffdf12c11f1a9fb83a395bfa6b0a2d9cc2fd8ffebafdb1ccbd529632153f793904c2615b7f09fe1a345473fd1c35845172a8eb1"
+}

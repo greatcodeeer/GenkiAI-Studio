@@ -1,0 +1,9 @@
+{
+  "name": "html-panel",
+  "displayName": "HTML panel — draw a page in the chat (genkiai-panel)",
+  "description": "聊天里的 HTML 面板：对比、多数字的表、时间线、分阶段计划、架构 / 流程图、状态看板这类内容，一张页面比文字更直观时，或有人要你画个网页、做个 HTML 看看时，用 genkiai-panel 画成聊天里的一块（不是发 .html 文件；拿不准就弹卡片问）；另一个绘制会话来画，回复不用等。先读 SKILL.md 的 brief 写法。",
+  "version": "1.0.0",
+  "parameters": {},
+  "timeout": 0,
+  "restrict_to": []
+}

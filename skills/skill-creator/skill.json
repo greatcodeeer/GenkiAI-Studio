@@ -1,0 +1,8 @@
+{
+  "name": "skill-creator",
+  "displayName": "skill-creator",
+  "description": "Skill 创建器 — 创建和评估新的 Claude Code Skill。",
+  "version": "1.0.0",
+  "parameters": {},
+  "timeout": 0
+}

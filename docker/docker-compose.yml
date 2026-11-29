@@ -1,0 +1,196 @@
+# GenkiAI 自节点 —— docker compose 一键部署（步骤见 docker/README.md；变量见同目录 env.example，`cp env.example .env` 后填）。
+# 形态全由 env 决定（一套代码、一份镜像）：账号密码登录（STUDIO_PASSWORD_AUTH=1）、无门户、同机形态（接入端由 Studio 子进程起、走 unix socket）、
+# uid 隔离关（不设 STUDIO_UID_ISOLATION）。只有 edge 发布端口；记忆服务、cloak、更新器都只在 compose 的缺省网络里（不是 internal：
+# cloak 要出网浏览、记忆服务要出网打网关）。只用一个网络：watchtower 重建多网络容器的路径没在真机验过，内网各口本来都要凭据。
+
+name: genkiai
+
+# CVE-2026-98432（Linux 内核 IPv4 TCP 握手 use-after-free；已报告的提权走 MPTCP 监听）：MPTCP 开关按网络命名空间算、新命名空间缺省是 1，
+# 宿主机的 sysctl 管不到容器 —— 每个有自己网络的服务各钉一份（init 是 network_mode: none，不用）。改了要 `docker compose up -d` 重建才生效（docker/README.md「Host kernel」）。
+x-kernel-hardening: &kernel-hardening
+  net.mptcp.enabled: 0
+
+services:
+  # 一次性：命名卷第一次挂上时归 root；studio（genkiai）与 memory（node）都是 uid 1000，把卷顶层交给 1000:1000（entrypoint.sh --init-volumes）
+  init:
+    image: ${GENKIAI_IMAGE:-ghcr.io/greatcodeeer/genkiai-studio}:${GENKIAI_TAG:-latest}
+    user: "0:0"
+    command: ["--init-volumes"]
+    network_mode: none
+    restart: "no"
+    volumes:
+      - studio-data:/data
+      - tenant:/mnt/genkiai-tenant
+      - genkiai-home:/home/genkiai
+      - backups:/backups
+      - memory-data:/memory-data
+
+  studio:
+    image: ${GENKIAI_IMAGE:-ghcr.io/greatcodeeer/genkiai-studio}:${GENKIAI_TAG:-latest}
+    restart: unless-stopped
+    sysctls: *kernel-hardening
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      memory:
+        condition: service_started
+      cloak:
+        condition: service_started
+    environment:
+      STUDIO_HOST: 0.0.0.0
+      STUDIO_PORT: "9800"
+      STUDIO_DATA_DIR: /data
+      GENKIAI_TENANT_ROOT: /mnt/genkiai-tenant
+      STUDIO_PROJECTS_ROOT: /mnt/genkiai-tenant/projects
+      STUDIO_STAFF_ROOT: /mnt/genkiai-tenant/staff
+      STUDIO_SKILLS_ROOT: /mnt/genkiai-tenant/skills
+      STUDIO_PUBLIC_URL: https://${NODE_HOST:?set NODE_HOST in .env}
+      STUDIO_PASSWORD_AUTH: "1"
+      STUDIO_NODE_NAME: ${NODE_NAME:-genkiai-node}
+      STUDIO_PORTAL_URL: none
+      STUDIO_INTERNAL_TOOLS: "0"
+      # iOS 推送经中心 relay（节点注册 + 不透明句柄）；留空 = 没有 iOS 推送，Web Push 照常全本地
+      STUDIO_PUSH_RELAY_URL: ${PUSH_RELAY_URL:-}
+      STUDIO_MEMORY_URL: http://memory:9101
+      STUDIO_MEMORY_SECRET_FILE: /memory-data/memory-service.secret
+      CLOAK_HOST: cloak
+      CLOAK_PORT: "9222"
+      STUDIO_ASSIST_DIR: /app/assist
+      STUDIO_UPDATER_URL: http://updater:8080/v1/update
+      STUDIO_UPDATER_TOKEN: ${UPDATER_TOKEN:?set UPDATER_TOKEN in .env}
+      # 管理页左栏「版本」块：Studio 问这个镜像引用在仓库里的构建 sha（OCI revision 标签），与自己的比，有新版本才点亮 Update
+      STUDIO_IMAGE_REF: ${GENKIAI_IMAGE:-ghcr.io/greatcodeeer/genkiai-studio}:${GENKIAI_TAG:-latest}
+      # 进程内 12 h 备份（genkiai-backup.sh）：快照 + 数据目录镜像；库 / 共享域镜像也落备份卷（不设则落 <租户根>/platform/ 下，与源同卷）
+      GENKIAI_SNAPSHOTS_DIR: /backups/snapshots
+      GENKIAI_BACKUP_DIR: /backups/data
+      GENKIAI_LIBRARY_BACKUP_DIR: /backups/library
+      GENKIAI_SHARED_BACKUP_DIR: /backups/shared
+      GENKIAI_AGENT_PUBLIC_IP: "off"
+      STUDIO_WEBPUSH_CONTACT: mailto:${ACME_EMAIL:?set ACME_EMAIL in .env}
+      # 只信 edge（Caddy，固定地址 172.30.0.10）带来的 X-Forwarded-For：密码登录的每 IP 限流按真实来源记；不设 = 只认 socket 地址
+      STUDIO_TRUSTED_PROXIES: 172.30.0.10
+    volumes:
+      - studio-data:/data
+      - tenant:/mnt/genkiai-tenant
+      - genkiai-home:/home/genkiai
+      - backups:/backups
+      - memory-data:/memory-data:ro
+    labels:
+      com.centurylinklabs.watchtower.enable: "true"
+      com.centurylinklabs.watchtower.scope: genkiai
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:9800/api/meta"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+    # Studio 关机先排空在跑的席位（shutdown.ts 的全局 deadline），留足再发 SIGKILL
+    stop_grace_period: 30s
+
+  memory:
+    image: ${GENKIAI_MEMORY_IMAGE:-ghcr.io/greatcodeeer/genkiai-memory}:${GENKIAI_TAG:-latest}
+    restart: unless-stopped
+    sysctls: *kernel-hardening
+    # 与 studio 同一个 uid：gateway.key / platform-caller.key 是 Studio 落的 0600 文件，memory-service.secret 是这边落、Studio 读的 0600 文件
+    user: "1000:1000"
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    environment:
+      GENKIAI_MEMORY_LISTEN: "0.0.0.0:9101"
+      GENKIAI_STUDIO_URL: http://studio:9800
+      # 只读挂进来的 Studio 数据目录：boot-notice 从这里读 platform-caller.key，向量化 / 抽取的网关 key 读 gateway.key（管理页落）
+      STUDIO_DATA_DIR: /studio-data
+      GENKIAI_GATEWAY_KEY_FILE: /studio-data/gateway.key
+      # MEMORY_RELAY_SECRET 不设：自节点没有经 relay 来的租户通道
+    volumes:
+      - memory-data:/app/data
+      - studio-data:/studio-data:ro
+    labels:
+      com.centurylinklabs.watchtower.enable: "true"
+      com.centurylinklabs.watchtower.scope: genkiai
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9101/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+  # 云浏览器（Live View / 席位的 cloak-browser skill）：与 Space 工作机同一个钉死的镜像（client/relay/src/tenant-host.ts DEFAULT_CLOAK_IMAGE，升级两边一起改）。
+  # 不发布端口；内存必须有上限（后端没有空闲回收，每个指纹一只 Chrome），swap 与内存取等 = 不许动用宿主 swap。
+  cloak:
+    image: cloakhq/cloakbrowser:0.6.4@sha256:9e08a8f391d322810b72315fb06a102d98d51071767330ef381c4bc05626b5a6
+    command: ["cloakserve"]
+    restart: unless-stopped
+    sysctls: *kernel-hardening
+    shm_size: "2g"
+    mem_limit: ${CLOAK_MEM_LIMIT:-2g}
+    memswap_limit: ${CLOAK_MEM_LIMIT:-2g}
+    volumes:
+      - cloak-data:/root/.cloakbrowser
+
+  # 入口：自动 HTTPS（Caddyfile）。自带反代的话删掉这个服务，把你的反代指到 studio:9800（要转发 WebSocket，剥掉 X-GenkiAI-*-Token 头）
+  # 第三方镜像一律「标签 + 多架构索引的 @sha256」（cloak、edge、updater）：上游改写同名标签不会换进节点；升级 = 标签与摘要一起换。
+  edge:
+    image: caddy:2.11.7@sha256:36c24ad91a7ff7bc4c87fe22bfa8df3c4b18da0773d73fc12ee2c52b98c0bb7e
+    restart: unless-stopped
+    sysctls: *kernel-hardening
+    networks:
+      default:
+        ipv4_address: 172.30.0.10
+    depends_on:
+      - studio
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      NODE_HOST: ${NODE_HOST:?set NODE_HOST in .env}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+  # 管理页「更新」= POST http://updater:8080/v1/update（Bearer UPDATER_TOKEN）：只拉带 watchtower 标签的 studio / memory 的新镜像并重建。
+  # 2026-10-30 自节点 review#2 · --scope genkiai：只碰 scope 标签 = genkiai 的容器（studio / memory，再与 --label-enable 取交集），宿主上别人
+  # 打了 watchtower.enable 的容器一概不动；scope 标签也要打在 updater 自己身上（watchtower 文档：含实例本身），它没有 enable 标签所以不自更新。
+  # 不带 scope 的 watchtower 启动时会清掉别的实例：同机若另有 watchtower，给它 --scope none；同一台宿主两个节点要改成不同的 scope。
+  # 不定时轮询（--http-api-update 不带 --http-api-periodic-polls）；--cleanup 删掉换下来的旧镜像。
+  # DOCKER_API_VERSION：watchtower 1.7.1 缺省按 API 1.25 说话，Docker Engine 29 起最低要 1.44（会一直重启）—— 缺省 1.44，要求 Engine ≥ 25。
+  # 它握着 docker.sock（等同宿主 root），自己的容器收到最紧：根文件系统只读、不许再提权、丢掉全部 capability
+  #（只连 docker.sock 与听 8080：sock 归 root、它以 uid 0 跑，按属主就有读写，不靠 capability）。
+  updater:
+    image: containrrr/watchtower:1.7.1@sha256:6dd50763bbd632a83cb154d5451700530d1e44200b268a4e9488fefdfcf2b038
+    restart: unless-stopped
+    sysctls: *kernel-hardening
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    command: ["--http-api-update", "--label-enable", "--scope", "genkiai", "--cleanup", "--stop-timeout", "30s"]
+    environment:
+      WATCHTOWER_HTTP_API_TOKEN: ${UPDATER_TOKEN:?set UPDATER_TOKEN in .env}
+      DOCKER_API_VERSION: ${UPDATER_DOCKER_API_VERSION:-1.44}
+    labels:
+      com.centurylinklabs.watchtower.scope: genkiai
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+
+# 固定子网：edge 拿固定地址，Studio 才能只信它带来的 X-Forwarded-For（STUDIO_TRUSTED_PROXIES）
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  studio-data: {}
+  tenant: {}
+  genkiai-home: {}
+  backups: {}
+  memory-data: {}
+  cloak-data: {}
+  caddy-data: {}
+  caddy-config: {}

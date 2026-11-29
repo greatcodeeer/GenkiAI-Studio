@@ -1,0 +1,8 @@
+{
+  "name": "brand-guidelines",
+  "displayName": "brand-guidelines",
+  "description": "品牌指南生成 — 创建完整的品牌视觉规范文档。",
+  "version": "1.0.0",
+  "parameters": {},
+  "timeout": 0
+}

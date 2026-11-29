@@ -1,0 +1,14 @@
+{
+  "ai": {
+    "extraction": { "provider": "openai", "model": "google/gemini-2.5-flash-lite" },
+    "lightweight": { "provider": "openai", "model": "google/gemini-2.5-flash-lite" },
+    "judgment": { "provider": "openai", "model": "google/gemini-2.5-flash-lite" },
+    "chat": { "provider": "openai", "model": "google/gemini-2.5-flash-lite" },
+    "openai": { "api_key": "", "base_url": "https://ai-gateway.vercel.sh/v1" },
+    "gemini": { "api_key": "" },
+    "claude": { "api_key": "" },
+    "vercel_gateway": { "unlimited": true }
+  },
+  "embedding": { "provider": "gateway" },
+  "storage": { "vector": { "table": "genkiai_memory" } }
+}

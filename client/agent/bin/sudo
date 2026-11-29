@@ -1,0 +1,25 @@
+#!/bin/sh
+# sudo —— AI 席位专用的 sudo 垫片（2026-09-10，Ethan：Space 主人发起的轮可以 root，员工的轮保持原样）。
+#
+# 席位的 PATH 把垫片目录排在最前，所以席位 shell 里的 `sudo …` 先到这里。租户机上（root 助手
+# /usr/local/sbin/genkiai-seat-sudo 在、且这是一个席位进程 —— GENKIAI_PROJECT_ID 只有席位子进程才有）转成
+# `/usr/bin/sudo -n /usr/local/sbin/genkiai-seat-sudo --agent-cb=<接入端回调端点> …`：那是 sudoers 唯一放行席位以 root 跑的路径。
+# 助手沿进程树找到这一轮的席位 CLI、读它的会话 token，经**接入端**的回调端点问 Studio（2-2：不再读 studio.env —— 拆分形态下
+# 工作机上没有 Studio）；Studio 验 token、弹审批卡，放行后经接入端落一次性放行文件，助手认到文件才以 root 跑，否则原话拒绝。
+# `--agent-cb` 取自接入端钉进每个席位的 GENKIAI_INTERNAL_ASK_URL（`unix:<接入端目录>/internal.sock`）；它不是信任根 ——
+# 助手核对端 uid 与放行文件的属主（见助手的文件注释）。
+# 母舰 / 开发态（助手不存在）、平台进程自己（没有 GENKIAI_PROJECT_ID）、root：原样交给真 sudo —— 与从前逐字相同。
+# 不看 GENKIAI_TURN_KEY / GENKIAI_SEAT_TOKEN：助手从席位 CLI 进程的 environ 读 token，不信调用方的环境。
+# 5-2 review：装着的助手比这份发布老（不认 --agent-cb：参数解析那一步就退 64、什么都不执行）⇒ 说一句人话、不只把原始报错丢给席位。
+# 只在真失败之后问：助手照常跑一次（不 exec —— 要看它的退出码）；只有退 64（参数解析处的拒）才再问它一句 —— 带一个它一定不认的旗标，老助手先卡在
+# --agent-cb 上、新助手卡在那个旗标上（两者都在解析处退出，不碰审批、不执行）；判据是助手自己的话。正常的一次 sudo 就是一次调用（从前每次都先问，翻倍）。
+HELPER=/usr/local/sbin/genkiai-seat-sudo
+if [ -x "$HELPER" ] && [ -n "${GENKIAI_PROJECT_ID:-}" ] && [ "$(id -u)" -ne 0 ]; then
+  /usr/bin/sudo -n "$HELPER" "--agent-cb=${GENKIAI_INTERNAL_ASK_URL:-}" "$@"
+  rc=$?
+  if [ "$rc" -eq 64 ] && /usr/bin/sudo -n "$HELPER" --agent-cb=probe --genkiai-probe </dev/null 2>&1 | grep -q "unsupported sudo flag '--agent-cb"; then
+    echo "sudo: the root helper on this machine is older than this Studio release — the owner must run refresh-host-root (see CONTROL-MACHINE / PROVISION)" >&2
+  fi
+  exit "$rc"
+fi
+exec /usr/bin/sudo "$@"

@@ -1,0 +1,8 @@
+{
+  "name": "code-simplifier",
+  "displayName": "代码精简",
+  "description": "自动精简和优化代码 — 提升清晰度、一致性和可维护性，同时保留所有功能。聚焦于最近修改的代码。",
+  "version": "1.0.0",
+  "parameters": {},
+  "timeout": 0
+}

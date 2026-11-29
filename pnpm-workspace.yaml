@@ -1,0 +1,35 @@
+# pnpm 配置中心 — pnpm 10.16+ 起，settings 不再读取 package.json 的 `pnpm` 字段，
+# 必须放在这里。单包项目也保留这个文件，纯粹作为 pnpm settings 的载体。
+#
+# 两层供应链投毒防御：
+#
+# 1. allowBuilds — 默认拒绝所有包的 preinstall/install/postinstall lifecycle
+#    scripts，仅显式 = true 的包允许执行（pnpm 11 起取代了旧的
+#    onlyBuiltDependencies）。对抗"零交互投毒"：被攻陷的包无法靠 install
+#    钩子自动落地（TanStack 2026-05 攻击向量）。白名单成员都验证过是必需的
+#    native 编译或预编译 binary 下载：
+#      - better-sqlite3                         → node-gyp / native binding
+#      - sharp                                  → 下载 libvips 预编译 binary
+#      - esbuild                                → 下载平台特定 binary
+#      - protobufjs                             → google sdk 传递依赖的初始化
+#
+# 2. minimumReleaseAge — 拒绝安装发布时间不足 N 分钟的版本。
+#    14 天 = 20160 分钟。对抗短期恶意 publish 窗口：TanStack 事件中恶意版本
+#    在 npm 上仅存活 ~40 分钟就被撤下，axios 2026-03 同样在数小时内被 yank。
+#    14 天足以让绝大多数已被报告的恶意版本完成 IOC 公开 + registry 撤包。
+
+# packages — 显式声明这是单包 workspace（"." 自身）。缺失这个字段时 pnpm 11
+# 每次启动（含 pnpm run build）都会全仓递归扫描找 workspace 包，data/lancedb、
+# projects/*/logs 这类几万文件的数据目录会被扫进去：磁盘空闲时也要几十秒，
+# 撞上备份 zip 等 I/O 高峰实测扫描 10 分钟+，直接顶爆 Studio restart 的 build
+# 超时。显式声明后启动降到 ~0.3s，不改变任何安装行为。
+packages:
+  - "."
+
+allowBuilds:
+  better-sqlite3: true
+  esbuild: true
+  protobufjs: true
+  sharp: true
+
+minimumReleaseAge: 20160

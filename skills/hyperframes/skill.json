@@ -1,0 +1,8 @@
+{
+  "name": "hyperframes",
+  "displayName": "HyperFrames 视频",
+  "description": "HeyGen HyperFrames 官方 skills 整包（HTML + GSAP/Lottie/Three.js → 逐帧渲染 MP4）：入口路由、合成契约、动画、音频、CLI、素材、registry，以及通用视频、动效图形、幻灯、产品发布、PR 解说等工作流。凡从 HTML 写视频、动画、字幕时用。",
+  "version": "0.8.181",
+  "parameters": {},
+  "timeout": 0
+}

@@ -1,0 +1,8 @@
+{
+  "name": "theme-factory",
+  "displayName": "theme-factory",
+  "description": "主题工厂 — 为 IDE 和应用生成自定义主题。",
+  "version": "1.0.0",
+  "parameters": {},
+  "timeout": 0
+}

@@ -1,0 +1,8 @@
+{
+  "name": "canvas-design",
+  "displayName": "canvas-design",
+  "description": "Canvas 设计 — 使用 HTML Canvas 创建高质量视觉设计。",
+  "version": "1.0.0",
+  "parameters": {},
+  "timeout": 0
+}

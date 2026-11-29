@@ -1,0 +1,14 @@
+# docker/Caddyfile —— edge：给 NODE_HOST 自动签 HTTPS 证书（ACME，证书在 caddy-data 卷），反代到 Studio。
+# WebSocket 升级由 reverse_proxy 原样透传，SSE（text/event-stream）立即刷出；X-Forwarded-For / -Proto / -Host 由 Caddy 自己写
+#（不信任客户端带来的同名头）—— Studio 的密码登录限流按最右一跳认来源，邀请链接按 X-Forwarded-Proto 认 https。
+{
+	email {$ACME_EMAIL}
+}
+
+{$NODE_HOST} {
+	reverse_proxy studio:9800 {
+		# 平台内部凭据头只在内网对端之间走（自节点形态 Studio 认私网对端带来的 platform token）：公网进来的一律剥掉，与 relay 的剥头同一口径
+		header_up -X-GenkiAI-Platform-Token
+		header_up -X-GenkiAI-Seat-Token
+	}
+}

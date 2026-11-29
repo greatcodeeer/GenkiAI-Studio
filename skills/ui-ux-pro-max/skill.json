@@ -1,0 +1,8 @@
+{
+  "name": "ui-ux-pro-max",
+  "displayName": "UI/UX Pro Max",
+  "description": "AI 驱动的设计智能系统 — 67 种 UI 风格、161 组配色、57 组字体搭配、99 条 UX 准则，支持 React/Next.js/Vue/Svelte/Flutter/SwiftUI 等技术栈。通过 Python 脚本调用。",
+  "version": "2.5.0",
+  "parameters": {},
+  "timeout": 0
+}

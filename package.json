@@ -1,0 +1,44 @@
+{
+  "name": "genkiai",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "GenkiAI - Personal AI assistant with layered architecture",
+  "main": "dist/src/index.js",
+  "scripts": {
+    "prebuild": "pnpm run check:skill-paths && pnpm run check:vendored-patches",
+    "build": "tsc",
+    "check:skill-paths": "node scripts/check-skill-paths.mjs",
+    "check:vendored-patches": "node scripts/check-vendored-patches.mjs",
+    "smoke:render-skill-md": "python3 skills/ui-ux-pro-max/scripts/render_skill_md_smoke.py",
+    "start": "NODE_ENV=production node dist/src/index.js",
+    "dev": "tsx src/index.ts",
+    "deploy": "pnpm install --frozen-lockfile && pnpm run build",
+    "smoke:docker-context": "node docker/check-context.mjs --allow-dirty"
+  },
+  "author": "OKSB",
+  "license": "AGPL-3.0-only",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "packageManager": "pnpm@11.5.0+sha512.dbfcc4f81cf48597afd4bc391ffdf12c11f1a9fb83a395bfa6b0a2d9cc2fd8ffebafdb1ccbd529632153f793904c2615b7f09fe1a345473fd1c35845172a8eb1",
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.127.0",
+    "@aws-sdk/client-s3": "^3.1000.0",
+    "@google/genai": "^1.43.0",
+    "@lancedb/lancedb": "^0.27.2",
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "apache-arrow": "18.1.0",
+    "ioredis": "^5.4.1",
+    "mysql2": "^3.18.2",
+    "nanoid": "^5.1.2",
+    "openai": "^4.85.4",
+    "pino": "^9.6.0",
+    "sharp": "^0.34.5",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.5",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3"
+  }
+}

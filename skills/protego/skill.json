@@ -1,0 +1,6 @@
+{
+  "name": "protego",
+  "displayName": "Protego Security Audit",
+  "description": "多语言全生态安全审计 — 覆盖 (A) 依赖供应链投毒（恶意 npm/PyPI/RubyGems/CocoaPods/Cargo 包、install 脚本滥用、凭据窃取、外传通道、蠕虫自繁殖、crypto clipper、typosquatting），(B) 项目源码漏洞（硬编码密钥、命令/SQL/路径注入、弱加密、.env 入库、git 历史泄密、AI prompt 注入 sink），(C) LLM 时代 agentic 工具链攻击（MCP tool poisoning、恶意 Claude Code skills、工具描述里的隐藏 prompt 注入、零宽 unicode 混淆、curl|bash 后门）。用户提出任何形式的安全检查/扫描/审计/漏洞审查/查毒请求时调用。只读扫描出报告，绝不改文件；修复须用户另行明确授权。",
+  "version": "1.0.0"
+}

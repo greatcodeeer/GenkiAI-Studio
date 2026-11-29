@@ -1,0 +1,9 @@
+{
+  "name": "genkiai-notify",
+  "displayName": "Notify — push / remind / tell a person (genkiai-notify)",
+  "description": "统一推送通道（relay 直投）：凡有人要「推送」「提醒我」「告知我」「好了推我一下」「ping me when …」，或有结果该让不在看聊天的人知道（构建完成、检查失败、卡住等人决策），就用 genkiai-notify CLI。凭据只有收件人的 notify id（提示词里给：本轮新铸、绑定这个项目、24 h 过期），不看轮次、不看 Space、定时任务与 Assistant 席都能用，轮结束后到过期前仍能发；点开推送落到那个项目；一次性提醒由 relay 到点投递。每次都有回执（送达几台设备 / 提醒 id）。",
+  "version": "1.0.0",
+  "parameters": {},
+  "timeout": 0,
+  "restrict_to": []
+}

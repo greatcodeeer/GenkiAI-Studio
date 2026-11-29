@@ -1,0 +1,8 @@
+{
+  "name": "web-artifacts-builder",
+  "displayName": "web-artifacts-builder",
+  "description": "Web 构件构建 — 创建独立的交互式 Web 应用。",
+  "version": "1.0.0",
+  "parameters": {},
+  "timeout": 0
+}

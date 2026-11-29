@@ -1,0 +1,6 @@
+{
+  "name": "matlab-connect",
+  "displayName": "MATLAB Connect",
+  "description": "把本项目连上一台装有 MATLAB 的远程主机（Mac / x86 Linux）—— 用户要跑 MATLAB 而 mcp__matlab__* 工具不在场时调用：问到 ssh 连法、打通免密、探出 MATLAB 根与官方 matlab-mcp-server 路径，然后 genkiai-matlab set 登记；下一次会话 MATLAB 工具即出现。本机是 Linux/arm64 装不了 MATLAB，MATLAB 永远跑在用户自己的机器上。",
+  "version": "1.0.0"
+}

@@ -1,0 +1,8 @@
+{
+  "name": "review",
+  "displayName": "Code Review",
+  "description": "项目频道 / 问答配置频道 / GenkiAI 主项目频道专用 — 项目选定的独立 reviewer 审核当前 cwd 的未提交改动与顶部 commit（**不是** GitHub PR review；本 repo 主流程直接 push main 不开 PR）；session 按 projectPath 绑定，用户在 Step 1 通过按钮显式选「继续 review」(resume 上次 reviewer 记忆) / 「全新 review」(开 fresh session) / 「取消」。**触发用语义判定，不是关键字匹配**：当用户在意图上请求对当前工作树做批评性审视、想知道改动有没有问题 / 能不能 commit / 该不该 push、想找 bug 或 sanity check 时（无论用 'review一下' / '审审' / '看看我刚改的怎么样' / 'double check' / 'レビューして' 还是别的话术），**必须立即 Read 本 skill 目录下的 `SKILL.md`（`<skillsDir>/review/SKILL.md`，skills 根由宿主提示词给出绝对值） 按流程走**——先用 mcp__genkiai-ask-user__ask_user 弹按钮二次确认，再按 SKILL.md Step 2 跑 `prefetch.mjs <cwd> | cli.mjs <cwd>` 流水线（主 claude 预拉 git，cli.mjs 从 stdin 读后启动 项目选定的独立 reviewer）出审查报告，**不要自己代为审查**（所选模型独立审 + 你复核判定才是 skill 的价值，绕过 = 废）。模糊时倾向触发——Step 1 按钮会给用户二次确认机会，漏触发比误触发糟糕。'修一下 bug' / '加个功能' / '解释这段代码' 这种是任务或讲解，不是 review，**不要**触发。",
+  "version": "1.0.0",
+  "parameters": {},
+  "timeout": 0
+}

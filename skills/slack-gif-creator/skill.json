@@ -1,0 +1,8 @@
+{
+  "name": "slack-gif-creator",
+  "displayName": "slack-gif-creator",
+  "description": "Slack GIF 创建 — 生成自定义 GIF 动画用于 Slack。",
+  "version": "1.0.0",
+  "parameters": {},
+  "timeout": 0
+}

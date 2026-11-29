@@ -1,0 +1,35 @@
+{
+  "name": "@genkiai-studio/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/main.js",
+  "scripts": {
+    "prebuild": "node scripts/prebuild-skill-paths.mjs",
+    "build": "tsc",
+    "verify:prepare": "pnpm --dir ../shared build && pnpm --dir ../agent build && pnpm build",
+    "dev": "tsx src/main.ts",
+    "start": "node dist/main.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@genkiai-studio/shared": "workspace:*",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "better-sqlite3": "^11.10.0",
+    "postal-mime": "^3.0.1",
+    "serve-sim": "0.1.43",
+    "undici": "^7.29.1",
+    "ws": "^8.18.0",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^22.13.5",
+    "@types/ws": "^8.5.14",
+    "tsx": "^4.19.3",
+    "typescript": "~5.7.3"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

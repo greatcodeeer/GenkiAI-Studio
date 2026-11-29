@@ -1,0 +1,8 @@
+{
+  "name": "mcp-builder",
+  "displayName": "mcp-builder",
+  "description": "MCP 构建器 — 创建 Model Context Protocol 服务器和工具。",
+  "version": "1.0.0",
+  "parameters": {},
+  "timeout": 0
+}

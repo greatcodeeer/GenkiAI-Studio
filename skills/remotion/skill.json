@@ -1,0 +1,8 @@
+{
+  "name": "remotion",
+  "displayName": "Remotion 视频",
+  "description": "Remotion 官方 Agent Skills（React/TSX 组件 → MP4）：建项目与合成、React 标记动画写法、Studio 预览、渲染导出、字幕、地图、多媒体、SaaS 架构。凡用 React 写视频、动效片头、数据动画并出 MP4 时用。",
+  "version": "4.0.537",
+  "parameters": {},
+  "timeout": 0
+}

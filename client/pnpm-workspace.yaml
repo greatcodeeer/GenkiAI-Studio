@@ -1,0 +1,19 @@
+# GenkiAI Studio workspace — 嵌套独立 workspace（先例: remote-agent/），
+# 与根仓共享同一套供应链防御姿态（allowBuilds 默认拒绝 + 14 天冷静期）。
+packages:
+  - shared
+  - agent
+  - server
+  - web
+  - mobile
+  - relay
+  - welcome
+  - ops
+
+allowBuilds:
+  better-sqlite3: true   # native binding（与根仓白名单一致）
+  esbuild: true          # vite 的平台 binary
+  sharp: false
+  workerd: false         # wrangler 的本地运行时（只 `wrangler dev` 用）；ops 只 deploy，不跑它的 postinstall
+
+minimumReleaseAge: 20160

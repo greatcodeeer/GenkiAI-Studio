@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <!-- 首帧防闪：bundle 挂载前就给对主题底色（默认 light，2026-11-27 Ethan；选过 dark 的人由下方内联脚本
+         在首次绘制前恢复 data-theme，与 i18n.ts 的 genkiai.theme 机制同源） -->
+    <style>
+      html { background: #f5f7fb; }
+      html[data-theme="dark"] { background: #0d0f13; }
+    </style>
+    <script>
+      try {
+        var t = localStorage.getItem("genkiai.theme");
+        document.documentElement.setAttribute("data-theme", t === "dark" ? "dark" : "light");
+      } catch (e) {
+        document.documentElement.setAttribute("data-theme", "light");
+      }
+    </script>
+    <title>GenkiAI Studio</title>
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=20260815" />
+    <link rel="icon" href="/favicon.ico?v=20260815" sizes="any" />
+    <link rel="manifest" href="/site.webmanifest?v=20261127" />
+    <link rel="shortcut icon" href="/favicon.ico?v=20260815" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

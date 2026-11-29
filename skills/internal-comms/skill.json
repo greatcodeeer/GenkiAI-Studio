@@ -1,0 +1,8 @@
+{
+  "name": "internal-comms",
+  "displayName": "internal-comms",
+  "description": "内部通讯 — 生成公司内部沟通内容和公告。",
+  "version": "1.0.0",
+  "parameters": {},
+  "timeout": 0
+}

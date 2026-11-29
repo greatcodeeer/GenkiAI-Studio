@@ -1,0 +1,71 @@
+{
+  "models": [
+    {
+      "id": "claude-opus-5-5",
+      "label": "Claude Opus 5.5",
+      "provider": "claude",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "claude-fable-5-2",
+      "label": "Claude Fable 5.2",
+      "provider": "claude",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "claude-sonnet-5-5",
+      "label": "Claude Sonnet 5.5",
+      "provider": "claude",
+      "efforts": [
+        "high"
+      ]
+    },
+    {
+      "id": "gpt-6.2-astra",
+      "label": "Codex 6.2 Astra",
+      "provider": "codex",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ]
+    },
+    {
+      "id": "gpt-6.2-sol",
+      "label": "Codex 6.2 Sol",
+      "provider": "codex",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ]
+    }
+  ],
+  "defaults": {
+    "dev": "claude-opus-5-5",
+    "design": "claude-opus-5-5",
+    "chat": "claude-opus-5-5",
+    "review": "gpt-6.2-sol",
+    "staff": "claude-sonnet-5-5",
+    "subagentClaude": "claude-opus-5-5",
+    "subagentCodex": "gpt-6.2-sol"
+  }
+}

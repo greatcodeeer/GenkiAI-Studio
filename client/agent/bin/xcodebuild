@@ -1,0 +1,261 @@
+#!/usr/bin/env node
+/**
+ * xcodebuild 透明垫片 — 引擎 PATH（接入端包的 bin/ 首位；2-7 前是 server/bin）专用。
+ *
+ * GENKIAI_XCODE_HOST 未设置：原样透传 /usr/bin/xcodebuild（零行为变化）。
+ * 已设置（远程 Xcode 主机，如 walle）：
+ *   1. rsync 当前项目目录 → 远端镜像 <root>/projects/<pid>/（delta，排除 build 产物）
+ *   2. 远端以相同 cwd 相同参数跑 xcodebuild（绝对路径按仓库根前缀翻译）
+ *   3. 成功后把 -derivedDataPath / -archivePath 产物 rsync 回本机同位置
+ *   4. 输出流中的远端路径实时翻译回本机路径（AI 直接 Read 日志里的产物路径）
+ *
+ * 约束：只处理 cwd 在 <repo>/projects/ 之下的调用（引擎项目构建面）；其他 cwd
+ * 一律本地透传。未显式给 -derivedDataPath 时注入 build/DerivedData（相对 cwd），
+ * 否则产物落在远端默认 DerivedData 里回不来。远端增量状态（build/、DerivedData/）
+ * 常驻远端（正向同步 --delete 不清 --exclude 目录），二次构建是温启动。
+ * ssh 选项与 server/src/preview/device/xcode-host.ts 的 SSH_BASE_OPTS 保持镜像。
+ */
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const LOCAL_REPO_ROOT = resolve(HERE, "..", "..", "..");
+const REAL_XCODEBUILD = "/usr/bin/xcodebuild";
+const args = process.argv.slice(2);
+
+const HOST = process.env.GENKIAI_XCODE_HOST?.trim();
+const ROOT = process.env.GENKIAI_XCODE_ROOT?.trim() || "CODE/GenkiAI";
+const SSH = process.env.GENKIAI_XCODE_SSH?.trim() || "ssh";
+
+const SSH_OPTS = [
+  "-o", "BatchMode=yes",
+  "-o", "ConnectTimeout=8",
+  "-o", "ServerAliveInterval=15",
+  "-o", "ControlMaster=auto",
+  "-o", "ControlPath=/tmp/genkiai-xcode-ssh-%C",
+  "-o", "ControlPersist=600",
+  "-q",
+];
+
+const shq = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+
+/**
+ * **「本机到底能不能构建」—— 全垫片唯一的判定点**（T84 / bugfind #1 @ `f1d9bce3`）。
+ *
+ * 病灶：原来这里问的是 `existsSync("/usr/bin/xcodebuild")` —— **文件在不在**。而外移之后本机的
+ * 常态恰恰是「文件在、工具链不可用」：`xcode-select -p` 指向 `/Library/Developer/CommandLineTools`，
+ * 一跑就是 `tool 'xcodebuild' requires Xcode`。于是守卫永不开火，垫片把一个**注定失败**的调用
+ * 原样转发下去，调用方拿到的只有一句裸报错，只字不提"这台机器上明明配着一个远程 Xcode host"。
+ * B38 那轮的 agent 就是照着系统提示直接跑 xcodebuild、撞上这句话，最后靠手动 ssh 才 recover。
+ *
+ * 所以判据换成**能否真的构建**：直接问 `xcodebuild -version` 本人。它同时尊重 `DEVELOPER_DIR`
+ * 覆写 —— 只读 `xcode-select -p` 会把"设了 DEVELOPER_DIR 指向真 Xcode"的机器误判成不可用，
+ * 那是一次错误的拒绝，比放行更糟。
+ */
+function localToolchainReady() {
+  if (!existsSync(REAL_XCODEBUILD)) return false;
+  const probe = spawnSync(REAL_XCODEBUILD, ["-version"], { encoding: "utf-8", timeout: 30_000 });
+  return probe.status === 0 && /Xcode/i.test(probe.stdout ?? "");
+}
+
+function activeDeveloperDir() {
+  const out = spawnSync("/usr/bin/xcode-select", ["-p"], { encoding: "utf-8", timeout: 10_000 });
+  return (out.stdout ?? "").trim() || "(unknown)";
+}
+
+/**
+ * 本地执行的**唯一出口**：两条 passthrough 分支（无 HOST / cwd 不在 projects/ 下）都从这里走，
+ * 因此"能不能本地跑"只判一次、也绕不过。判不过就**当场非零失败并指路**——把"这台机器配着哪个
+ * 远程 host""主仓 iOS 该跑哪个脚本"一次说清，而不是让下一个人再撞一次同样的墙。
+ */
+/**
+ * `outOfScope` 不能省、也不能从 `reason` 里猜：指路必须对得上**这一次**为什么没走远端。
+ * 「cwd 不在 projects/ 下」才该指 `iphone-install.sh`；而「host 配了但连不上」指过去毫无意义 ——
+ * 那个脚本用的是同一台主机，照做只会再失败一次。给错的指路和不给指路一样是把人往墙上带。
+ */
+function passthrough(reason, { outOfScope = false } = {}) {
+  if (!localToolchainReady()) {
+    // 注意先后：**判不过就不能说"building locally"** —— 我们并没有本地构建，说了就是自己在撒谎
+    const lines = [
+      `xcodebuild(genkiai): no usable Xcode toolchain on this machine ` +
+        `(active developer dir: ${activeDeveloperDir()}) — a local build cannot succeed, so this call was not forwarded.` +
+        (reason ? `\n  not routed to the remote host because: ${reason}` : ""),
+    ];
+    if (HOST && outOfScope) {
+      lines.push(
+        `  a remote Xcode host IS configured: ${HOST}`,
+        `  but this call is outside the shim's routing scope — only cwd under ${join(LOCAL_REPO_ROOT, "projects") + sep} is sent there.`,
+        `  to build/install this repo's own iOS app on that host, run: client/scripts/iphone-install.sh`,
+      );
+    } else if (HOST) {
+      lines.push(
+        `  the remote Xcode host ${HOST} is configured and this call IS in routing scope, but it could not be used (see the reason above).`,
+        `  fix the host/connection and retry — pointing you at client/scripts/iphone-install.sh would not help, it uses the same host.`,
+      );
+    } else {
+      lines.push(`  GENKIAI_XCODE_HOST is not set, so there is no remote Xcode host to fall back to either.`);
+    }
+    process.stderr.write(`${lines.join("\n")}\n`);
+    process.exit(127);
+  }
+  if (reason) process.stderr.write(`xcodebuild(genkiai): ${reason} — building locally\n`);
+  const out = spawnSync(REAL_XCODEBUILD, args, { stdio: "inherit" });
+  process.exit(out.status ?? 1);
+}
+
+if (!HOST) passthrough();
+
+const cwd = process.cwd();
+const projectsPrefix = join(LOCAL_REPO_ROOT, "projects") + sep;
+if (!cwd.startsWith(projectsPrefix)) {
+  passthrough(`cwd is outside ${projectsPrefix}`, { outOfScope: true });
+}
+const projectId = cwd.slice(projectsPrefix.length).split(sep)[0];
+const localProjectDir = join(projectsPrefix, projectId);
+
+function sshRaw(script, opts = {}) {
+  const out = spawnSync(SSH, [...SSH_OPTS, "--", HOST, "zsh", "-lc", shq(script)], {
+    encoding: "utf-8",
+    timeout: opts.timeoutMs ?? 60_000,
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  if (out.error) throw new Error(out.error.message);
+  if (out.status !== 0 && !opts.tolerate) {
+    throw new Error(`remote command failed (${out.status}): ${(out.stderr ?? "").slice(0, 400)}`);
+  }
+  return out.stdout ?? "";
+}
+
+let remoteRoot;
+try {
+  remoteRoot = ROOT.startsWith("/") ? ROOT.replace(/\/+$/, "") : `${sshRaw('printf %s "$HOME"', { timeoutMs: 20_000 }).trim()}/${ROOT.replace(/\/+$/, "")}`;
+  if (!remoteRoot.startsWith("/")) throw new Error("cannot resolve remote $HOME");
+} catch (err) {
+  passthrough(`cannot reach ${HOST} (${err.message.split("\n")[0]})`);
+}
+
+const toRemote = (p) => (p.startsWith(LOCAL_REPO_ROOT + sep) || p === LOCAL_REPO_ROOT ? remoteRoot + p.slice(LOCAL_REPO_ROOT.length) : p);
+const remoteCwd = toRemote(cwd);
+const remoteProjectDir = toRemote(localProjectDir);
+
+// RN 工程的 Xcode script phase 依赖 node_modules（正向同步排除了它）——提前警告
+try {
+  const podfile = join(cwd, "Podfile");
+  if (existsSync(podfile) && /use_react_native|react_native_pods/.test(readFileSync(podfile, "utf-8"))) {
+    process.stderr.write("xcodebuild(genkiai): WARNING — React Native Podfile detected; node_modules is not synced to the remote host, script phases may fail. Run `pnpm/npm install` in the remote mirror manually if so.\n");
+  }
+} catch {
+  /* best-effort */
+}
+
+// 1) 项目正向同步（--delete 不清 --exclude 目录 → 远端增量产物常驻）
+{
+  sshRaw(`mkdir -p ${shq(remoteProjectDir)}`, { timeoutMs: 20_000 });
+  const rsync = spawnSync(
+    "rsync",
+    [
+      "-a", "--delete",
+      "--exclude", ".git", "--exclude", "node_modules", "--exclude", "build",
+      "--exclude", "DerivedData", "--exclude", "dist", "--exclude", ".expo",
+      "-e", [SSH, ...SSH_OPTS].join(" "),
+      localProjectDir + "/",
+      `${HOST}:${remoteProjectDir}/`,
+    ],
+    { stdio: ["ignore", "ignore", "inherit"], timeout: 600_000 },
+  );
+  if (rsync.status !== 0) {
+    process.stderr.write(`xcodebuild(genkiai): project sync to ${HOST} failed (rsync exit ${rsync.status})\n`);
+    process.exit(rsync.status ?? 1);
+  }
+}
+
+// 2) 参数翻译 + derivedDataPath 注入；记录需要回传的产物路径
+const PATH_FLAGS = new Set(["-project", "-workspace", "-xcconfig", "-derivedDataPath", "-archivePath", "-resultBundlePath", "-exportPath", "-exportOptionsPlist", "-authenticationKeyPath", "-packagePath", "-clonedSourcePackagesDirPath"]);
+const remoteArgs = [];
+let derivedDataLocal = null;
+let archiveLocal = null;
+let exportLocal = null;
+for (let i = 0; i < args.length; i++) {
+  const a = args[i];
+  remoteArgs.push(a.startsWith("/") ? toRemote(a) : a);
+  if (PATH_FLAGS.has(a) && i + 1 < args.length) {
+    const v = args[++i];
+    remoteArgs.push(v.startsWith("/") ? toRemote(v) : v);
+    if (a === "-derivedDataPath") derivedDataLocal = resolve(cwd, v);
+    if (a === "-archivePath") archiveLocal = resolve(cwd, v);
+    if (a === "-exportPath") exportLocal = resolve(cwd, v);
+  }
+}
+if (!derivedDataLocal) {
+  remoteArgs.push("-derivedDataPath", "build/DerivedData");
+  derivedDataLocal = resolve(cwd, "build/DerivedData");
+}
+// xcodebuild 对无扩展名的 -archivePath 自动补 .xcarchive —— 回传路径要对齐
+if (archiveLocal && !archiveLocal.endsWith(".xcarchive")) archiveLocal += ".xcarchive";
+
+// 冒烟检查口：打印翻译计划（不构建）。真实构建路径不受影响。
+if (process.env.GENKIAI_XCODE_DRYRUN === "1") {
+  process.stdout.write(
+    JSON.stringify({ remoteRoot, remoteCwd, remoteProjectDir, remoteArgs, backSync: [derivedDataLocal, archiveLocal, exportLocal].filter(Boolean) }, null, 2) + "\n",
+  );
+  process.exit(0);
+}
+
+// 3) 远端构建（输出实时回流，远端路径翻译回本机）
+const buildScript = `cd ${shq(remoteCwd)} && xcodebuild ${remoteArgs.map(shq).join(" ")}`;
+const child = spawn(SSH, [...SSH_OPTS, "--", HOST, "zsh", "-lc", shq(buildScript)], { stdio: ["ignore", "pipe", "pipe"] });
+
+const translateStream = (dst) => {
+  let tail = "";
+  const push = (chunk) => {
+    const text = tail + chunk.toString("utf-8");
+    const lines = text.split("\n");
+    tail = lines.pop() ?? "";
+    for (const line of lines) dst.write(line.split(remoteRoot).join(LOCAL_REPO_ROOT) + "\n");
+  };
+  push.flush = () => {
+    if (tail) push(Buffer.from("\n"));
+  };
+  return push;
+};
+const flushers = [];
+for (const [src, dst] of [
+  [child.stdout, process.stdout],
+  [child.stderr, process.stderr],
+]) {
+  const push = translateStream(dst);
+  src.on("data", push);
+  flushers.push(() => push.flush());
+}
+
+child.on("close", (code) => {
+  for (const flush of flushers) flush();
+  if (code === 0) {
+    // 4) 产物回传（仅成功时；失败产物无意义，增量状态留在远端）
+    for (const local of [derivedDataLocal, archiveLocal, exportLocal].filter(Boolean)) {
+      const remotePath = toRemote(local);
+      let exists = true;
+      try {
+        sshRaw(`[ -d ${shq(remotePath)} ]`, { timeoutMs: 15_000 });
+      } catch {
+        exists = false; // 本次动作没产出该目录（如 build-only 没有 archive）——静默跳过
+      }
+      if (!exists) continue;
+      const back = spawnSync(
+        "rsync",
+        ["-a", "-e", [SSH, ...SSH_OPTS].join(" "), `${HOST}:${remotePath}/`, local + "/"],
+        { stdio: ["ignore", "ignore", "inherit"], timeout: 600_000 },
+      );
+      if (back.status !== 0) {
+        process.stderr.write(`xcodebuild(genkiai): WARNING — failed to sync ${remotePath} back from ${HOST} (rsync exit ${back.status})\n`);
+      }
+    }
+  }
+  process.exit(code ?? 1);
+});
+child.on("error", (err) => {
+  process.stderr.write(`xcodebuild(genkiai): ssh to ${HOST} failed: ${err.message}\n`);
+  process.exit(1);
+});

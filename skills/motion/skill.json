@@ -1,0 +1,8 @@
+{
+  "name": "motion",
+  "displayName": "Motion 动画模板",
+  "description": "Motion 模板 — Claude Motion 同款思路：把报告、数据、图表、产品走查写成代码驱动的短动画（15–60 秒）并导出 MP4，不用视频生成模型。内置解说、动画图表、产品走查、片头、KPI、幻灯等模板，默认走 HyperFrames，也可走 Remotion。",
+  "version": "1.0.0",
+  "parameters": {},
+  "timeout": 0
+}

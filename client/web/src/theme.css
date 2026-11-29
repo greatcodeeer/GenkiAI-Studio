@@ -1,0 +1,1211 @@
+/* GenkiAI Studio 设计系统 — 冷灰分层 / 薄荷点缀 / 发丝线 / 克制动效
+   结构 token 对齐 Claude MCP Apps UI kit 的做法：底色分层、0.5px 发丝边框、柔和阴影、
+   有限的圆角与字号阶梯、焦点环；色相保持 Studio 自己的冷灰 + 薄荷绿，不跟 Claude 的暖灰 / 橙。
+   守卫：client/web/scripts/ui-refresh-smoke.mjs。 */
+
+:root {
+  color-scheme: dark;
+  /* 底色四层：页面 bg（左右栏）→ surface（聊天卡、弹窗）→ surface-2（输入框、芯片、代码块）→ surface-3（悬停 / 按下） */
+  --bg: #0d0f13;
+  --surface: #14171c;
+  --surface-2: #1a1e24;
+  --surface-3: #21262e;
+  --tab-selected: #2b323d;
+  --tab-hover: rgba(231, 234, 238, 0.05);
+  /* 发丝线：宽度 --hair，颜色三档（卡内分隔 subtle / 常规 / 强调）。
+     0.5px 在 2x 屏是一条物理像素，1x 屏由浏览器取整成 1px。 */
+  --hair: 0.5px;
+  --border-subtle: rgba(226, 232, 240, 0.07);
+  --border: rgba(226, 232, 240, 0.12);
+  --border-strong: rgba(226, 232, 240, 0.2);
+
+  /* text-2 / text-3 在 bg 与 surface 上的对比度分别 ≥ 4.5 / ≥ 4（WCAG AA 正文 / 说明，两个主题同一口径） */
+  --text: #e8ebef;
+  --text-2: #9aa3ae;
+  --text-3: #727b89;
+
+  --accent: #34d3a6;
+  --accent-soft: rgba(52, 211, 166, 0.14);
+  --accent-strong: #2bb890;
+  --danger: #f26d6d;
+  --danger-soft: rgba(242, 109, 109, 0.14);
+  --warn: #e8b34b;
+  --warn-soft: rgba(232, 179, 75, 0.14);
+  --info: #6ba6ff;
+  --info-soft: rgba(107, 166, 255, 0.14);
+  --violet: #a78bfa;
+  --violet-soft: rgba(167, 139, 250, 0.14);
+  /* 键盘焦点环（:focus-visible 外描边）与输入框聚焦光晕 */
+  --ring: rgba(52, 211, 166, 0.6);
+  --ring-soft: rgba(52, 211, 166, 0.16);
+  /* 人类消息气泡底色：入站（队友）/ 出站（本人）。出站绿两套主题同一个值（2026-10-17 Ethan：亮色也用这个绿），
+     所以出站气泡里的正文 / meta 用自己的一对字色 token，不跟页面主题走 */
+  --bubble-in: #1c2530;
+  --bubble-out: #1f4d40;
+  --bubble-out-text: #e7eaee;
+  --bubble-out-meta: #8fa39b;
+  --bubble-out-warn: #e8b34b;
+
+  /* 圆角阶梯：xs 4 / sm 6 / md 8（按钮、输入框）/ lg 10（分段容器、代码块）/ xl 12（卡片、弹层）/ 2xl 16（聊天卡、输入框卡、弹窗）/ full */
+  --r-xs: 4px;
+  --r-sm: 6px;
+  --r-md: 8px;
+  --r-lg: 10px;
+  --r-xl: 12px;
+  --r-2xl: 16px;
+  --r-full: 999px;
+  --radius: var(--r-lg);
+  --radius-sm: var(--r-md);
+  /* 字号阶梯：说明 12 / 次正文 13 / 正文 14 / 标题 15–20，另留 10–11 给角标与等宽小字；字重只用 400 / 500 / 600 */
+  --fs-2xs: 10px;
+  --fs-xs: 11px;
+  --fs-caption: 12px;
+  --fs-sm: 13px;
+  --fs-body: 14px;
+  --fs-md: 15px;
+  --fs-lg: 17px;
+  --fs-xl: 20px;
+  --fw-regular: 400;
+  --fw-medium: 500;
+  --fw-semibold: 600;
+  /* 右栏页签统一高度（2026-09-19 Ethan）：主 tab / Issue 分段 / Review 子 tab / Library 子 tab 一个口径。
+     四处一律「纵向 padding 归零 + min-height: var(--tab-h)」，字号行高再变也不会各长各的。 */
+  --tab-h: 26px;
+  /* 聊天卡内的统一内缩（2026-10-14 Ethan「左右 padding 小一点，输入框距左右下一致」）：标题行与消息流的左右、
+     输入框卡到聊天卡左 / 右 / 下三边、挂卡覆盖层的左右下，都是这一个值 */
+  --chat-inset: 12px;
+  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", "Noto Sans SC", sans-serif;
+  --mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, monospace;
+  --ease: cubic-bezier(0.4, 0, 0.2, 1);
+  /* 阴影四档：hair（贴面）/ sm（分段选中、聊天卡）/ md（输入框卡、悬浮按钮）/ pop（弹层、弹窗、toast） */
+  --shadow-hair: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.32), 0 1px 2px -1px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 8px 20px -6px rgba(0, 0, 0, 0.5), 0 2px 6px -2px rgba(0, 0, 0, 0.32);
+  --shadow-pop: 0 20px 48px -12px rgba(0, 0, 0, 0.66), 0 6px 16px -6px rgba(0, 0, 0, 0.42);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f5f7fb;
+  --surface: #ffffff;
+  --surface-2: #eff2f6;
+  --surface-3: #e4e8ee;
+  --tab-selected: #ffffff;
+  --tab-hover: rgba(17, 24, 39, 0.05);
+  --border-subtle: rgba(15, 23, 42, 0.07);
+  --border: rgba(15, 23, 42, 0.14);
+  --border-strong: rgba(15, 23, 42, 0.24);
+
+  --text: #111827;
+  --text-2: #4b5565;
+  --text-3: #6b7482;
+
+  --accent: #0f9f7f;
+  --accent-soft: rgba(15, 159, 127, 0.12);
+  --accent-strong: #0b8066;
+  --danger: #d94d4d;
+  --danger-soft: rgba(217, 77, 77, 0.12);
+  --warn: #b7791f;
+  --warn-soft: rgba(183, 121, 31, 0.13);
+  --info: #2f6fed;
+  --info-soft: rgba(47, 111, 237, 0.12);
+  --violet: #7657d8;
+  --violet-soft: rgba(118, 87, 216, 0.12);
+  --ring: rgba(15, 159, 127, 0.55);
+  --ring-soft: rgba(15, 159, 127, 0.14);
+  /* 浅色：入站白；出站绿与深色同值（2026-10-17 Ethan），正文 / meta 改用浅字 */
+  --bubble-in: #ffffff;
+  --bubble-out: #1f4d40;
+  --bubble-out-text: #f2fbf7;
+  --bubble-out-meta: rgba(242, 251, 247, 0.72);
+  --bubble-out-warn: #e8b34b;
+
+  --shadow-hair: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.08), 0 1px 2px -1px rgba(15, 23, 42, 0.06);
+  --shadow-md: 0 8px 20px -6px rgba(15, 23, 42, 0.12), 0 2px 6px -2px rgba(15, 23, 42, 0.06);
+  --shadow-pop: 0 20px 48px -12px rgba(15, 23, 42, 0.2), 0 6px 16px -6px rgba(15, 23, 42, 0.09);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 14px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+::selection {
+  background: rgba(52, 211, 166, 0.28);
+}
+
+/* 滚动条 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+}
+:root[data-theme="light"] * {
+  scrollbar-color: rgba(15, 23, 42, 0.2) transparent;
+}
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: var(--r-xs);
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+:root[data-theme="light"] *::-webkit-scrollbar-thumb {
+  background: rgba(15, 23, 42, 0.16);
+}
+:root[data-theme="light"] *::-webkit-scrollbar-thumb:hover {
+  background: rgba(15, 23, 42, 0.26);
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+button {
+  font-family: var(--font);
+  font-size: 13px;
+  color: var(--text);
+  background: var(--surface-2);
+  border: var(--hair) solid var(--border);
+  border-radius: var(--r-md);
+  padding: 6px 12px;
+  cursor: pointer;
+  transition: background 0.16s var(--ease), border-color 0.16s var(--ease), box-shadow 0.16s var(--ease), transform 0.1s var(--ease), opacity 0.16s;
+  user-select: none;
+}
+/* 键盘焦点环：只在 :focus-visible（键盘 / 程序聚焦）时出现，鼠标点击不出。:where 让特异性为 0 ——
+   组件自己写了 :focus 去掉 outline 的（如 .ask-float-handle）照样生效。 */
+:where(button, a[href], summary, [role="button"], [role="tab"], [role="option"], [tabindex]:not([tabindex="-1"])):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+/* Component selection styles must win regardless of stylesheet import order. */
+button:hover:where(:not(:disabled, .on, .on-bug, .on-feat, [aria-selected="true"], [aria-pressed="true"])) {
+  background: var(--surface-3);
+  border-color: var(--border-strong);
+}
+/* A pointer hint stays quieter than the persistent selected tab. */
+:where(.rail-tabs, .col-tabs, .library-subtabs, .caps-tabs, .acct-segment, .type-toggle, .preview-tabs, .preview-seg, .file-tabs, .workspace-segments, .workspace-review-tabs) button:hover:not(:disabled):where(:not(.on, .on-bug, .on-feat, [aria-selected="true"])) {
+  background: var(--tab-hover);
+}
+button:active:not(:disabled) {
+  transform: scale(0.97);
+}
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+button.primary {
+  background: var(--accent);
+  border-color: transparent;
+  color: #06281e;
+  font-weight: 600;
+  box-shadow: var(--shadow-hair);
+}
+button.primary:hover:not(:disabled) {
+  background: var(--accent-strong);
+}
+button.danger-btn {
+  background: var(--danger-soft);
+  border-color: transparent;
+  color: var(--danger);
+}
+button.ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-2);
+}
+button.ghost:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+input,
+textarea,
+select {
+  font-family: var(--font);
+  font-size: 14px;
+  color: var(--text);
+  background: var(--surface-2);
+  border: var(--hair) solid var(--border-strong);
+  border-radius: var(--r-md);
+  padding: 8px 10px;
+  outline: none;
+  transition: border-color 0.16s var(--ease), background 0.16s, box-shadow 0.16s var(--ease);
+}
+/* 聚焦 = 薄荷描边 + 3px 柔光环（Claude ring 的做法，色相换成我们的 accent）。
+   自己不画边框的嵌入式输入（.composer textarea 等）在各自规则里把 box-shadow 关掉。 */
+input:focus,
+textarea:focus,
+select:focus {
+  border-color: var(--ring);
+  background: var(--surface-3);
+  box-shadow: 0 0 0 3px var(--ring-soft);
+}
+input::placeholder,
+textarea::placeholder {
+  color: var(--text-3);
+}
+/* checkbox 保持原生渲染：全局 input 的 padding/border/transition 会让它
+   在勾选瞬间在原生/自绘之间跳换 → 出现"变大又变小"的抖动 */
+input[type="checkbox"] {
+  appearance: auto;
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border: none;
+  background: none;
+  transition: none;
+}
+input[type="checkbox"]:focus {
+  box-shadow: none;
+}
+input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+code,
+pre {
+  font-family: var(--mono);
+}
+
+/* 通用小组件 */
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  padding: 2px 8px;
+  border-radius: var(--r-full);
+  background: var(--surface-3);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.tag.mint {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.tag.red {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.tag.amber {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.tag.blue {
+  background: var(--info-soft);
+  color: var(--info);
+}
+.tag.violet {
+  background: var(--violet-soft);
+  color: var(--violet);
+}
+
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.dot.pulse {
+  animation: pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.82);
+  }
+}
+
+@keyframes fadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes shimmer {
+  0% {
+    background-position: -400px 0;
+  }
+  100% {
+    background-position: 400px 0;
+  }
+}
+
+.spinner {
+  /* display 必须显式声明：裸 <span class="spinner"/> 在非 flex 父容器（button.primary 等）
+     里是空 inline 元素——width/height 不生效、transform 不适用（动画失效），只剩 ~4px
+     边框细条，等待态按钮直接"空白"（AUDIT bugfind #1 @ 28c985a）。flex 父容器此前能用
+     纯属 flex-item blockification 兜底。 */
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border: 2px solid rgba(255, 255, 255, 0.15);
+  /* currentColor：菊花头随所在按钮的文字色走——accent 底的 .primary（深色字）、
+     danger-soft 底的 .danger-btn（红字）都天然高对比；固定 var(--accent) 在
+     accent 底的 Create 按钮上是同色叠同色，头不可见。 */
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* 连接同步中的发送键三柱（2026-08-28，Meng 给的 svg-spinners bars-fade 形）：
+   0.75s 淡到 0.2、三柱相位差 0.15s、整轮 0.8s —— 与原 SMIL 节奏 1:1。改 CSS 动画是因为
+   SMIL 靠 document 级 id 串 begin，页面上多一个实例就互相勾串。负 delay 让三柱一挂载
+   就处于稳态相位（正 delay 会先静止 0.15/0.3s 才开动）。颜色走 currentColor，随按钮字色。 */
+.conn-bars rect {
+  animation: connBars 0.8s linear infinite;
+}
+.conn-bars rect:nth-child(2) {
+  animation-delay: -0.65s;
+}
+.conn-bars rect:nth-child(3) {
+  animation-delay: -0.5s;
+}
+@keyframes connBars {
+  0% {
+    opacity: 1;
+  }
+  93.75% {
+    opacity: 0.2;
+  }
+  100% {
+    opacity: 0.2;
+  }
+}
+
+/* 线性图标（icons.tsx）：文字流内基线微调，flex 容器内不收缩 */
+.ico {
+  display: inline-block;
+  vertical-align: -0.16em;
+  flex-shrink: 0;
+}
+button > .ico {
+  margin-right: 1px;
+}
+/* 加载 spinner 自转（原 SVG 的 animateTransform 参数 1:1 移植） */
+.ico-spin {
+  animation: icoSpin 0.75s linear infinite;
+  transform-origin: center;
+}
+@keyframes icoSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* 打字三点 */
+.typing-dots {
+  display: inline-flex;
+  gap: 3px;
+  align-items: center;
+}
+.typing-dots span {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  /* 统一品牌薄荷绿单一浅色，不再有灰底/双色（Ethan 2026-07-21：去灰只留浅色）。
+     仅 blink 明暗错峰、无 scale 放大（Ethan 2026-07-22：与 iOS 一致，去掉放大只留颜色/明暗）；
+     颜色恒为 accent，无 --text-2 灰底、无 --text 高对比切换 */
+  background: var(--accent);
+  animation: blink 1.2s infinite both;
+}
+.typing-dots span:nth-child(2) {
+  animation-delay: 0.2s;
+}
+.typing-dots span:nth-child(3) {
+  animation-delay: 0.4s;
+}
+@keyframes blink {
+  0%,
+  80%,
+  100% {
+    opacity: 0.5;
+  }
+  40% {
+    opacity: 1;
+  }
+}
+/* 遮罩期间被 inert 掉的那层包装。display:contents 让它在布局上完全不存在 —— .studio
+ * 撑满视口靠的是与 #root 之间不断的高度链，凭空插一个块级元素会把它切断；而 inert 是
+ * DOM 语义、不依赖布局，两者互不干涉。 */
+.app-shell {
+  display: contents;
+}
+
+/* ── 连接 / 水合遮罩（对应 iOS 的 ReconnectOverlay）──────────────────────────
+ * z-index 90 处在一条**刻意分开的两层**之间（2026-07-28 review #1 修正）：
+ *   82/83 .gf-ctx-overlay/.gf-ctx · 84 .modal-backdrop · 86 .img-lightbox   ← 全在 .app-shell 内
+ *   88 .meet-hud（录音 HUD，也在 .app-shell 外、也靠 inert 阻断键盘）
+ *   ── 90 .conn-overlay ──
+ *   110 .modal-above-conn（ConfirmHost）· 200 .toast-host                    ← 全在 .app-shell 外
+ * 判据不是"重不重要"，而是**在不在 inert 的范围内**：`.app-shell` 内的东西断线时已被冻住，
+ * 若还画在遮罩之上，用户看到的最上层就是一个点不动的僵死弹层、Retry 全被挡住。
+ * 初版只把 .modal 记成"ConfirmHost 的"就放它在上面，漏了 Teams / 项目设置 / 队列添加 /
+ * ignore 选单这些同样吃 .modal-backdrop 的 app 内弹层 —— 那正是 review 抓到的 major。
+ * **.img-lightbox 也一并降到遮罩之下**：iOS T18 定过「只读查看器不阻断」，但那边是"遮罩不盖它、
+ * 它仍可操作"；web 这边 inert 把整棵子树冻住，让它浮在上面只会得到"看得见却关不掉"的死局。 */
+/* 2026-07-29：从"居中小 HUD"改成**整屏 full-bleed 面板**（Ethan 拍板，两端一致）。
+   出入场都要有动画：入场沿用 fadeIn，退场由 `.leaving` 触发（组件延迟 160ms 才卸载，
+   两处时长必须对齐 —— 见 ConnectionOverlay 的 LEAVE_MS）。 */
+.conn-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  animation: fadeIn 0.2s var(--ease);
+  opacity: 1;
+  transition: opacity 0.16s var(--ease);
+}
+.conn-overlay.leaving {
+  opacity: 0;
+  /* 退场期间别再吃指针：这 160ms 里遮罩已经"逻辑上不在了" */
+  pointer-events: none;
+  /* 入场动画会和退场的 transition 打架（animation 优先级更高，会把 opacity 拽回 1） */
+  animation: none;
+}
+/* 2026-07-29：0.78 → 0.38 → **0.62**（与 iOS `C.scrimStrong` 同批同档，三轮都是 Ethan 真机拍板）。
+   上一版这里写着"要再调优先调 blur 半径而不是把 alpha 加回去"——**该建议已被真机实测推翻**：
+   0.38 下底层内容仍可辨读，10px 的模糊补不回那一档，所以这次就是把 alpha 加回来。
+   blur 保持 10px 不动（它负责质感，alpha 负责阻断感，两者分工而不是互相替代）。 */
+.conn-scrim {
+  position: absolute;
+  inset: 0;
+  background: rgba(4, 6, 8, 0.62);
+  backdrop-filter: blur(10px);
+}
+/* 亮色：文字是主题色（--text 近黑），直接画在遮罩上 ⇒ 遮罩也要换浅色，否则刷新时的水合遮罩
+   成了「深灰底黑字」看不清（2026-10-11 Ethan）。取值同 iOS `C.scrimStrong` 的亮色档。 */
+:root[data-theme="light"] .conn-scrim {
+  background: rgba(232, 237, 244, 0.62);
+}
+/* full-bleed：铺满整屏、内容居中，不再有边框/圆角/阴影这些"卡片"的痕迹 */
+.conn-card {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 4px;
+  padding: 26px 22px 20px;
+}
+/* 文案与按钮仍需一个可读宽度，否则超宽屏上标题会横跨整个视口
+   （标题自 2026-08-15 起嵌在 .conn-title-zone 里，选择器跟着走） */
+.conn-title-zone > .conn-title,
+.conn-card > .conn-sub,
+.conn-card > .conn-action {
+  max-width: 320px;
+}
+/* 固定 38×38 的框：转圈图标 38px、静止告警图标 26px，不固定的话两个阶段之间整列会跳
+   （与 iOS 的 `pulseBox` 同一个修法 —— 那边是 96×96 恒定框套 64 圆盘）。 */
+.conn-glyph {
+  color: var(--accent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  margin-bottom: 8px;
+}
+.conn-glyph.fatal {
+  color: var(--danger);
+}
+/* 自动重连停手后的静止态：既不是致命错误（还能点 Retry），也不该继续用 accent 装作在忙 */
+.conn-glyph.idle {
+  color: var(--text-3);
+}
+.conn-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: 0.01em;
+}
+.conn-sub {
+  font-size: 13px;
+  color: var(--text-3);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  /* 倒计时每秒重画一次：等宽数字让 9→8 不带着整行左右晃 */
+  font-variant-numeric: tabular-nums;
+  /* **给副标题预留两行的位置**（2026-07-29 二轮实测补）：固定 glyph 框只解决了图标自己的
+     尺寸，整列却仍在动 —— 面板是垂直居中的，而各相位的副标题行数不同：
+     「Retrying in 3s…」1 行、「Stopped retrying after 1 minute…」2 行，差一个行高 18.75px，
+     居中后上半部分上移 9.375px、下半部分下移同样多（实测 glyph/title 397.28→387.91、
+     action 514.83→524.20，正好 ±9.37px）。3em = 2 × line-height(1.5) = 恰好两行，
+     于是 1 行的相位也占两行的位置，整列高度恒定、y 坐标才真的不动。 */
+  min-height: 3em;
+}
+.conn-action {
+  margin-top: 16px;
+  width: 100%;
+  padding: 8px 0;
+  font-weight: 600;
+}
+/* 只藏不移除：保留布局盒子，列高才不随相位变（bugfind #1 的治本第 1 条）。
+   visibility 天然不进无障碍树、不吃指针事件；组件那边另加了 disabled + tabIndex=-1。 */
+.conn-action.is-hidden {
+  visibility: hidden;
+}
+/* 标题恒一行：折行会改列高，进而推动上方的图标 */
+.conn-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+/* 标题区定高容器（2026-08-15，对齐 iOS titleZone）：单行大字与 syncing 双行小字同框等高，
+   相位切换时标题区高度恒定，图标/副标题/按钮的 y 坐标才不动
+   （沿用 .conn-glyph 定框 / .conn-sub min-height 同一套治法）。 */
+.conn-title-zone {
+  align-self: stretch;
+  height: 40px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+/* syncing 双行形态：上行小标签、下行项目名 —— 字号缩小 + 独占一行，长项目名完整可见
+   （2026-08-14 Ethan 拍板，iOS 已改，此处 web 对齐）。名字单行截断兜底仍在，但上限放宽到
+   min(88vw, 560px)：桌面宽度远超标题的 320px 可读上限，正常项目名整段可见。 */
+.conn-sync-label {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-3);
+  line-height: 1.35;
+}
+.conn-sync-name {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: 0.01em;
+  line-height: 1.35;
+  max-width: min(88vw, 560px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ── 会议录音 HUD（录制中的全屏阻断层）──────────────────────────────────────
+ * z-index **88**：在 `.app-shell` 内的一切弹层（≤86）之上、断线遮罩（90）之下。
+ * 判据与上面那张分层图同一条 —— 断线时上传必然发不出去，那一层得能盖住这个还在计时的
+ * 录音界面，否则用户对着一个"还在录"的画面等一个永远不会到的结果。**顺序由 z-index 决定，
+ * 不靠 DOM 次序**（两者都写的话，改一处就会与另一处矛盾）。
+ * 指针由这层挡；键盘靠 `App` 给 `.app-shell` 上的 `inert`（同断线遮罩那套）。 */
+/* T244 · 席位语音通话面：与录音 HUD 同一层（88）——断线遮罩（90）仍盖得住它。 */
+.voice-pane {
+  position: fixed;
+  inset: 0;
+  z-index: 88;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(4, 6, 8, 0.78);
+  backdrop-filter: blur(14px);
+  animation: fadeIn 0.18s var(--ease);
+}
+.meet-hud {
+  position: fixed;
+  inset: 0;
+  z-index: 88;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(4, 6, 8, 0.72);
+  backdrop-filter: blur(12px);
+  animation: fadeIn 0.18s var(--ease);
+}
+/* 亮色：同 .conn-scrim —— 时钟 / 提示用主题文字色，深色底上看不清 */
+:root[data-theme="light"] .meet-hud {
+  background: rgba(232, 237, 244, 0.72);
+}
+.meet-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 6px;
+}
+/* 恒定尺寸的可视化框：环靠 transform 放大，**不参与布局** —— 否则电平一动整列就上下跳
+   （与 iOS `pulseBox` / web `.conn-glyph` 同一个既有教训：居中列里子节点尺寸变化 = 全列位移）。 */
+.meet-viz {
+  position: relative;
+  width: 168px;
+  height: 168px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 10px;
+}
+.meet-ring {
+  position: absolute;
+  border-radius: 50%;
+  border: 1.5px solid var(--accent);
+  /* transform 每帧都在变，只声明它进合成层；不写 transition —— 电平本身就是连续量，
+     再叠一层缓动会让环滞后于说话声、看起来像卡了 */
+  will-change: transform;
+}
+.meet-ring.r1 {
+  width: 84px;
+  height: 84px;
+  opacity: 0.55;
+}
+.meet-ring.r2 {
+  width: 84px;
+  height: 84px;
+  opacity: 0.3;
+}
+.meet-ring.r3 {
+  width: 84px;
+  height: 84px;
+  opacity: 0.14;
+}
+.meet-core {
+  position: relative;
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent);
+}
+.meet-clock {
+  font-family: var(--mono);
+  font-size: 34px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text);
+  /* 等宽 + 定宽数字：秒数跳到 10/20 时整行不该左右抖 */
+  font-variant-numeric: tabular-nums;
+}
+.meet-state {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+/* 麦克风下面的小字（2026-09-17）：本场还剩 · 本周还剩。一行、定宽数字、只在录制中；提醒色只在最后 5 分钟 / 本周用穿时上。 */
+.meet-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.meet-meta .warn {
+  color: var(--warn, var(--text-3));
+}
+.meet-meta-dot {
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.55;
+}
+.meet-stop {
+  margin-top: 16px;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 40px;
+  padding: 0 20px;
+  border-radius: 20px;
+  border: 1px solid var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.meet-stop:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.meet-stop-glyph {
+  width: 12px;
+  height: 12px;
+  border-radius: 2px;
+  background: currentColor;
+}
+/* 录完之后的两个出口（T41）。**「继续」是主键、「取消」低调**：录完最常见的下一步就是交出去，
+   而取消不可撤销 —— 把它做成同等分量的按钮只会提高误点率（它后面还有一道确认框）。 */
+.meet-decide {
+  margin-top: 16px;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.meet-go {
+  min-height: 40px;
+  padding: 0 26px;
+  border-radius: 20px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.meet-drop {
+  min-height: 40px;
+  padding: 0 18px;
+  border-radius: 20px;
+  border: var(--hair) solid var(--border-strong);
+  background: transparent;
+  color: var(--text-3);
+  font-size: 14px;
+  cursor: pointer;
+}
+.meet-drop:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.meet-hint {
+  margin-top: 12px;
+  max-width: 300px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-3);
+  opacity: 0.85;
+}
+
+/* T351 · Teams 参会。菜单借用 .meet-menu（panels.css）的外形，这里只补禁用态。
+   状态卡钉在输入框卡上方，和录音 HUD 互不排斥。颜色只走主题变量，深浅两套自动跟随。 */
+.meet-menu.mb-menu button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+.meet-menu.mb-menu button:disabled:hover {
+  background: transparent;
+}
+.mb-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+  padding: 8px 10px;
+  background: var(--surface-2);
+  border: var(--hair) solid var(--border-strong);
+  border-radius: var(--r-xl);
+  font-size: var(--fs-sm);
+  color: var(--text);
+}
+.mb-card.live {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.mb-card[data-state="failed"] {
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+}
+.mb-icon {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  color: var(--text-3);
+  background: var(--surface-3);
+}
+.mb-card.live .mb-icon {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.mb-card[data-state="failed"] .mb-icon {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+.mb-body {
+  flex: 1;
+  min-width: 0;
+}
+.mb-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.mb-state {
+  font-weight: var(--fw-semibold);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mb-clock {
+  flex-shrink: 0;
+  font-family: var(--mono);
+  font-size: var(--fs-caption);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.mb-note {
+  margin-top: 1px;
+  font-size: var(--fs-caption);
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mb-error {
+  margin-top: 4px;
+  font-size: var(--fs-caption);
+  color: var(--danger);
+}
+.mb-leave {
+  flex-shrink: 0;
+  min-height: 28px;
+  padding: 0 12px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: var(--fs-caption);
+  font-weight: var(--fw-semibold);
+  cursor: pointer;
+}
+.mb-leave:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.mb-dismiss {
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+}
+.confirm-dialog.mb-dialog {
+  width: min(460px, calc(100vw - 48px));
+}
+.mb-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+  font-size: var(--fs-caption);
+  color: var(--text-2);
+}
+.mb-input {
+  width: 100%;
+  min-width: 0;
+  resize: vertical;
+  font-size: var(--fs-sm);
+  line-height: 1.45;
+}
+.mb-seg {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border: var(--hair) solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+.mb-seg-item {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mb-seg-item:hover:not(:disabled):not(.on) {
+  color: var(--text);
+  background: var(--tab-hover);
+}
+.mb-seg-item.on {
+  background: var(--tab-selected);
+  color: var(--text);
+}
+.mb-hint {
+  color: var(--text-3);
+  line-height: 1.4;
+}
+.mb-voice-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.mb-voice-row .mb-seg {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.mb-sample {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.mb-mine {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 2px;
+}
+.mb-script {
+  margin: 0;
+  padding: 10px 12px;
+  border: var(--hair) solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  line-height: 1.6;
+}
+.mb-mine-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.mb-mine-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.mb-mine-actions .mb-rec.on {
+  color: var(--danger);
+}
+.mb-field-error {
+  margin-top: 4px;
+  font-size: var(--fs-caption);
+  color: var(--danger);
+}
+.mb-explain {
+  margin-top: 10px;
+}
+.mb-dialog .mb-error {
+  margin-top: 8px;
+}
+
+/* toast */
+.toast-host {
+  position: fixed;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 200;
+  align-items: center;
+}
+.toast {
+  background: var(--surface);
+  border: var(--hair) solid var(--border-strong);
+  border-radius: var(--r-xl);
+  padding: 9px 16px;
+  font-size: 13px;
+  box-shadow: var(--shadow-pop);
+  animation: fadeUp 0.2s var(--ease);
+  max-width: 480px;
+}
+.toast.error {
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+  color: var(--danger);
+}
+.toast.success {
+  border-color: rgba(52, 211, 166, 0.4);
+  color: var(--accent);
+}
+/* 推送异常的常驻提示（WebPushNotice）：同一层、不自动消失，带两个按钮 */
+.toast.push-notice {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  max-width: min(560px, calc(100vw - 24px));
+  padding: 10px 12px 10px 16px;
+  line-height: 1.5;
+}
+.toast.push-notice.error {
+  color: var(--text);
+}
+.push-notice-text {
+  flex: 1 1 260px;
+}
+.push-notice-actions {
+  flex: none;
+  display: flex;
+  gap: 6px;
+}
+.push-notice-actions button {
+  white-space: nowrap;
+}
+
+/* modal */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(4, 6, 8, 0.62);
+  backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  /* **低于** .conn-overlay(90)：普通 app 弹层都是 .app-shell 的后代，断线时已被 inert 冻住；
+     若还画在遮罩之上，最上层就是一个点不动的僵死弹层，Reconnecting 与 Retry 全被挡住，
+     界面看着就是卡死（review #1 @ ab937d7a 的 major）。 */
+  z-index: 84;
+  animation: fadeIn 0.16s ease;
+}
+/* 例外：断线时仍必须弹得出来的确认框（ConfirmHost）。它挂在 .app-shell 之外、不吃 inert，
+   所以画在遮罩之上是安全的 —— 也是必要的，否则断线时的确认框被自己人挡住就是死局。 */
+.modal-backdrop.modal-above-conn {
+  z-index: 110;
+}
+:root[data-theme="light"] .modal-backdrop {
+  background: rgba(15, 23, 42, 0.3);
+}
+.modal {
+  background: var(--surface);
+  border: var(--hair) solid var(--border-strong);
+  border-radius: var(--r-2xl);
+  box-shadow: var(--shadow-pop);
+  animation: fadeUp 0.2s var(--ease);
+  /* 宽度由内容自定（teams-modal 等各自声明）；外壳只兜视口上限 */
+  max-width: 94vw;
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* ── 根级 ErrorBoundary 的错误面板（2026-09-12，iPad Safari 进 Space 黑屏）──
+   React 树已经卸掉，这块是页面上唯一的东西：铺满视口、只用 token、不依赖任何组件样式。
+   z-index 96：高于断线遮罩（90）—— 树都没了，遮罩也画不出来，但万一残留也不许盖住它。 */
+.crash-panel {
+  position: fixed;
+  inset: 0;
+  z-index: 96;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--bg);
+  color: var(--text);
+  overflow: auto;
+}
+.crash-card {
+  width: 100%;
+  max-width: 640px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 22px 22px 18px;
+  border: var(--hair) solid var(--border-strong);
+  border-radius: var(--r-2xl);
+  background: var(--surface);
+}
+.crash-title {
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--danger);
+}
+.crash-sub {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+.crash-details {
+  margin: 4px 0 0;
+  max-height: 46vh;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  background: var(--surface-3);
+  border: var(--hair) solid var(--border);
+  font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.crash-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 4px;
+}
+.crash-btn {
+  padding: 8px 16px;
+  border-radius: var(--r-md);
+  border: var(--hair) solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.crash-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent-strong);
+  color: #08110e;
+}

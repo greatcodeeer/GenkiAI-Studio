@@ -1,0 +1,8 @@
+{
+  "name": "claude-api",
+  "displayName": "claude-api",
+  "description": "Claude API 参考 — 构建基于 Claude API/Anthropic SDK 的应用。",
+  "version": "1.0.0",
+  "parameters": {},
+  "timeout": 0
+}

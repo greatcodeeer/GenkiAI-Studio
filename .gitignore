@@ -1,0 +1,129 @@
+# 根 .gitignore。两件事要分清：
+#   · 这里只管「没进过仓库的东西别被 add 进来」。已经跟踪的文件不受它影响 —— 把一个已跟踪的目录写进来，
+#     既不会把它从仓库里拿掉，还会让它下面的新文件不再出现在 git status 里（悄悄失去版本管理）。
+#   · 所以开源边界（哪些目录公开、哪些留在私有仓）不在这个文件里定：那是导出清单的事（与 .dockerignore /
+#     docker/check-context.mjs 同一个白名单口径）。这里只挡本机数据、构建产物与凭据形状的文件。
+# 嵌套的 .gitignore：client/.gitignore（客户端各包的产物）、client/server/.gitignore、client/ops/.gitignore …
+
+# ── 构建产物与依赖 ──────────────────────────────────────────────────────────
+node_modules
+dist
+*.tsbuildinfo
+.pnpm-store/
+coverage/
+# Python 字节码缓存：宿主脚本（client/scripts/host/root/genkiai-*）与 skill 脚本都是 python，`.pyc` 是构建产物、永不入库
+__pycache__/
+*.pyc
+
+# ── 日志 ────────────────────────────────────────────────────────────────────
+logs
+*.log
+npm-debug.log*
+# 例外：TF 出包留痕。`tf-uploads/README.md` 与 run-controls-smoke 都把它当成
+# 「任何人可复核的制品」，而 `*.log` 一直在把它吞掉 —— git ls-files 下整个目录
+# 只有 README.md，历次出包日志全部只在本地磁盘。只放行 latest.log（README 明写
+# 「只保留最近一次，历史在 git 里」），build-<n>.log / watch-<n>.log 仍不进仓库。
+!client/scripts/tf-uploads/latest.log
+
+# ── 系统 / 编辑器 / 本机工具状态 ────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+# Claude Code 的本机设置（权限白名单带本机绝对路径）与工作树：每个人自己的，不入库
+.claude/settings.local.json
+.claude/worktrees/
+
+# ── 运行时状态：本机 = 生产主机，这些目录与仓库同级放在仓根 ────────────────
+data
+config.json
+config/
+/projects
+# T166 · 公司知识库（运行时状态，与 projects 同级；席位只读挂载、Studio 管理面写入）
+/library
+# 2026-09-17 · 共享域运行时状态（域目录 / KEYS.md / .retired-* 封存），与 projects / library 同级；主机上 sharedRoot 默认落 <repoRoot>/shared
+/shared
+/reverse
+/questionanswer
+/claw-code
+/drama
+/attachments
+/exports
+# T238 · staff/ = 席位用户数据（Aide 工作目录、家庭账本），与 projects/ 同类，永不入库
+/staff
+/output
+# memory-wipe backups (graph export contains secrets — never commit)
+backups/
+# 席位临时产物（截图、日志、review 报告、留底 patch）：永不入库；不挡掉 reviewer 的 coverage 永远不完整、会话从不持久
+.scratch/
+.scratch-seat-tmp/
+.tmp/
+# 公开仓导出的落点（client/scripts/ops/export-public.mjs 的缺省 --out）：导出的树与报告，每次重建
+.oss-export/
+# 2026-11-29 开源前清点 · 这两个目录此前没有自己的规则，只是里面的文件恰好叫 KEYS.md / *.pem 才没进仓库
+#（换个文件名放进去就会被 `git add -A` 带走）：.private = 个人凭据笔记，.genkiai-remote = 远程协助会话的密钥
+.private/
+.genkiai-remote/
+# 数据库文件（Studio 的 studio.db、记忆服务的 graph.db、冒烟残留）：任一层都不入库
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# T320 · review 评测全部 case 都 error 时 score.mjs 写的诊断记录（不是分数，永不入库）
+/skills/review/evals/last-run.failed.json
+
+# ── Docker 自节点：部署者自己的文件（克隆仓库后在 docker/ 里就地创建，不该被提交回来）──
+# docker/.env 由下面的 `.env` 挡住；模板叫 env.example（不叫 .env.example，否则 `.env.*` 会把模板也挡掉）
+docker/docker-compose.override.yml
+
+# ── 凭据形状：放错目录也进不了仓库 ──────────────────────────────────────────
+# Protego B3。名单与 client/server/src/control-paths.ts 的 SECRET_FILE_GLOBS + SECRET_DIR_NAMES 逐项对齐
+#（.dockerignore 的「密钥形状」段是同一张表；那边由 docker/check-context.mjs ⑤ 对拍，这边改名单时一起改）。
+# 规则写在文件最后：前面任何一条 `!` 例外都放不回这些名字。
+KEYS.md
+.env
+.env.*
+*.env
+.envrc
+*.pem
+*.key
+*.p8
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.ppk
+*.jwk
+*.secret
+id_rsa*
+id_ed25519*
+id_ecdsa*
+id_dsa*
+credentials*.json
+.npmrc
+.netrc
+.pypirc
+.pgpass
+.htpasswd
+.git-credentials
+*service-account*.json
+*adminsdk*.json
+.aws/
+.ssh/
+.gnupg/
+.kube/
+.docker/
+# 名单之外、本仓自己会落盘的凭据文件：relay 的配置（门户 adminKey / APNs / 支付）、Studio 的密钥库、
+# CLI 的明文登录（codex auth.json）、Apple 描述文件、Terraform 状态。要提交同名的测试夹具，就在夹具目录的
+# .gitignore 里写 `!` 例外，别删这里的规则。
+relay.json
+*.secrets.json
+auth.json
+*.mobileprovision
+*.tfstate
+*.tfstate.*
+*.tfvars

@@ -1,0 +1,84 @@
+/** Shipped model catalog shared by HTTP validation, both clients and the source-only review CLI.
+ * model-catalog.json is the shipped baseline only: since 2026-09-22 the catalog a Space actually serves is
+ * shipped ⊕ the admin's Model configuration (trimmed claude/codex lists + up to 8 custom endpoints) — see
+ * model-config.ts on both sides. Servers read `currentCatalog()` at runtime, never MODEL_CATALOG directly.
+ * ServerMeta refreshes installed clients' choices. Role filters describe transport support: Assistant is Claude-only.
+ */
+import catalog from "./model-catalog.json" with { type: "json" };
+
+/** `custom` (2026-09-22) = the Space's own Anthropic-compatible endpoints (one logical provider, several base URLs — see model-config.ts); driven through the Claude CLI, the base URL looked up per model id. */
+export type ModelProvider = "claude" | "codex" | "custom";
+/** Every logical provider a project may pin — the exhaustive list for provider-keyed kv (`cli-session:<p>:<pid>` / `ctx:<p>:<pid>`);
+ *  New Chat and project deletion clear those keys by walking this list (audit @ 2deeb563 F1). */
+export const MODEL_PROVIDERS: readonly ModelProvider[] = ["claude", "codex", "custom"];
+/** Retired shipped ids → their successor (Claude Opus 5 → Opus 5.5; Claude Fable 5 → 5.1 → 5.2; Codex Sol 5.6 → 6 → 6.1 → 6.2; Codex Astra 6 → 6.2). The server
+ *  reads this at boot so a project / Assistant pin and an *edited* Model-configuration list follow the successor in place instead of
+ *  silently falling back to the role default the moment the old id leaves the whitelist. The write paths read it too
+ *  (`parseProjectSettings`, `StaffManager.checkModel`): a client that still carries the old catalog (Ethan 2026-11-10, Fable 5.1 → 5.2)
+ *  may keep sending the retired id, and the server stores the successor instead of answering 400.
+ *  Every reader follows ONE hop, so every value is a live shipped id: a new generation re-points the older entries too. */
+export const RETIRED_MODEL_IDS: Readonly<Record<string, string>> = { "claude-opus-5": "claude-opus-5-5", "claude-fable-5": "claude-fable-5-2", "claude-fable-5-1": "claude-fable-5-2", "gpt-5.6-sol": "gpt-6.2-sol", "gpt-6-sol": "gpt-6.2-sol", "gpt-6.1-sol": "gpt-6.2-sol", "gpt-6-astra": "gpt-6.2-astra" };
+/** The live id for a model id a client sent: a retired id becomes its successor, anything else is returned as is. */
+export function followRetiredModelId(id: string): string {
+  return Object.hasOwn(RETIRED_MODEL_IDS, id) ? RETIRED_MODEL_IDS[id]! : id;
+}
+/** `subagentClaude` / `subagentCodex` (2026-10-05, Ethan): the project's minimum model for subagents a seat starts, one per provider. */
+export type ModelRole = "design" | "dev" | "chat" | "review" | "staff" | "subagentClaude" | "subagentCodex";
+export interface ModelOption { id: string; label: string; provider: ModelProvider; efforts: readonly string[]; defaultFor?: readonly ModelRole[] }
+export const MODEL_CATALOG: readonly ModelOption[] = catalog.models.map((m) => ({ ...m, defaultFor: (Object.entries(catalog.defaults) as [ModelRole, string][]).filter(([, id]) => id === m.id).map(([role]) => role) })) as ModelOption[];
+/** Role filters describe transport support: Assistants are Claude-only; Review runs the review skill's own
+ *  launchers (skills/review/cli.mjs), which only know claude/codex — custom endpoints are offered to Design/Dev/Chat.
+ *  A subagent minimum lists only its own provider's models. */
+export function modelsFor(role: ModelRole, models: readonly ModelOption[] = MODEL_CATALOG): readonly ModelOption[] {
+  return models.filter((m) => role === "staff" || role === "subagentClaude" ? m.provider === "claude" : role === "subagentCodex" ? m.provider === "codex" : role === "review" ? m.provider !== "custom" : true);
+}
+export const CLAUDE_MODELS = MODEL_CATALOG.filter((m) => m.provider === "claude");
+export const CODEX_MODELS = MODEL_CATALOG.filter((m) => m.provider === "codex");
+export const DEV_MODELS = modelsFor("dev");
+export const CHAT_MODELS = modelsFor("chat");
+export const DESIGN_MODELS = modelsFor("design");
+export const REVIEW_MODELS = modelsFor("review");
+export const STAFF_MODELS = modelsFor("staff");
+export const DEFAULT_DEV_MODEL = catalog.defaults.dev;
+export const DEFAULT_CHAT_MODEL = catalog.defaults.chat;
+export const DEFAULT_DESIGN_MODEL = catalog.defaults.design;
+export const DEFAULT_REVIEW_MODEL = catalog.defaults.review;
+export const DEFAULT_SUBAGENT_CLAUDE_MODEL = catalog.defaults.subagentClaude;
+export const DEFAULT_SUBAGENT_CODEX_MODEL = catalog.defaults.subagentCodex;
+export function modelIds(list: readonly ModelOption[]): string[] { return list.map((m) => m.id); }
+export function modelLabel(id: string, list: readonly ModelOption[] = MODEL_CATALOG): string {
+  return list.find((m) => m.id === id)?.label ?? id;
+}
+/** Assistant model is pinned by the Studio release (Ethan 2026-09-17): every Assistant runs the catalog's
+ * staff default — no per-assistant choice, and a stored `staffs.model` value is inert. Upgrading the
+ * catalog upgrades every Assistant; the settings editors only display the pin (`assistantPinFor`). */
+export function assistantModelFor(list: readonly ModelOption[] = STAFF_MODELS): string {
+  const staff = modelsFor("staff", list);
+  return staff.find((m) => m.defaultFor?.includes("staff"))?.id ?? staff[0]?.id ?? "";
+}
+/** Pinned Assistant effort (Ethan 2026-09-17: high, not the instance `cfg.effort`). */
+export const ASSISTANT_EFFORT = "high";
+export function assistantEffortFor(list: readonly ModelOption[] = MODEL_CATALOG): string {
+  return effortForModel(assistantModelFor(list), ASSISTANT_EFFORT, list);
+}
+/** Editors read the model and label from server meta. The running seat takes its effort from the release. */
+export function assistantPinFor(list: readonly ModelOption[] = MODEL_CATALOG): { model: string; label: string; effort: string } {
+  const model = assistantModelFor(list);
+  return { model, label: modelLabel(model, list), effort: assistantEffortFor() };
+}
+export function effortsFor(model: string, models: readonly ModelOption[] = MODEL_CATALOG): readonly string[] {
+  return models.find((m) => m.id === model)?.efforts ?? [];
+}
+/** Inherited effort must remain runnable when switching providers or retiring a tier. */
+export function effortForModel(model: string, value: string, models: readonly ModelOption[] = MODEL_CATALOG): string {
+  const entry = models.find((m) => m.id === model);
+  // 2026-09-22 pm · 自建端点的 effort 名单可以为空（管理员一档不勾）：目录认得这条 model 而它没有档位 ⇒ 空串 = 席位不传 --effort
+  // （不是「无 effort」：CLI 2.1.278 不带 flag 照发它自己的默认 high，VERIFY 实测；audit @ edfc7a7a F4）。
+  // 目录不认得的 id 仍原样透传 value（旧兜底不变）。
+  if (entry && entry.efforts.length === 0) return "";
+  const supported = entry?.efforts ?? [];
+  return supported.includes(value) ? value : supported.includes("high") ? "high" : supported[0] ?? value;
+}
+export function effortLabel(value: string): string {
+  return value === "xhigh" ? "X-High" : value.charAt(0).toUpperCase() + value.slice(1);
+}

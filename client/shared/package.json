@@ -1,0 +1,145 @@
+{
+  "name": "@genkiai-studio/shared",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./protocol": {
+      "types": "./dist/protocol.d.ts",
+      "default": "./dist/protocol.js"
+    },
+    "./types": {
+      "types": "./dist/types.d.ts",
+      "default": "./dist/types.js"
+    },
+    "./run-phases": {
+      "types": "./dist/run-phases.d.ts",
+      "default": "./dist/run-phases.js"
+    },
+    "./effort": {
+      "types": "./dist/effort.d.ts",
+      "default": "./dist/effort.js"
+    },
+    "./cron": {
+      "types": "./dist/cron.d.ts",
+      "default": "./dist/cron.js"
+    },
+    "./panel": {
+      "types": "./dist/panel.d.ts",
+      "default": "./dist/panel.js"
+    },
+    "./meetbot": {
+      "types": "./dist/meetbot.d.ts",
+      "default": "./dist/meetbot.js"
+    },
+    "./speech": {
+      "types": "./dist/speech.d.ts",
+      "default": "./dist/speech.js"
+    },
+    "./staff": {
+      "types": "./dist/staff.d.ts",
+      "default": "./dist/staff.js"
+    },
+    "./voice-call": {
+      "types": "./dist/voice-call.d.ts",
+      "default": "./dist/voice-call.js"
+    },
+    "./voice-ringback": {
+      "types": "./dist/voice-ringback.d.ts",
+      "default": "./dist/voice-ringback.js"
+    },
+    "./ask-origin": {
+      "types": "./dist/ask-origin.d.ts",
+      "default": "./dist/ask-origin.js"
+    },
+    "./reply-parts": {
+      "types": "./dist/reply-parts.d.ts",
+      "default": "./dist/reply-parts.js"
+    },
+    "./meeting": {
+      "types": "./dist/meeting.d.ts",
+      "default": "./dist/meeting.js"
+    },
+    "./composer": {
+      "types": "./dist/composer.d.ts",
+      "default": "./dist/composer.js"
+    },
+    "./models": {
+      "types": "./dist/models.d.ts",
+      "default": "./dist/models.js"
+    },
+    "./model-config": {
+      "types": "./dist/model-config.d.ts",
+      "default": "./dist/model-config.js"
+    },
+    "./limits": {
+      "types": "./dist/limits.d.ts",
+      "default": "./dist/limits.js"
+    },
+    "./destructive": {
+      "types": "./dist/destructive.d.ts",
+      "default": "./dist/destructive.js"
+    },
+    "./project-list": {
+      "types": "./dist/project-list.d.ts",
+      "default": "./dist/project-list.js"
+    },
+    "./text-lang": {
+      "types": "./dist/text-lang.d.ts",
+      "default": "./dist/text-lang.js"
+    },
+    "./translate-group": {
+      "types": "./dist/translate-group.d.ts",
+      "default": "./dist/translate-group.js"
+    },
+    "./project-notes": {
+      "types": "./dist/project-notes.d.ts",
+      "default": "./dist/project-notes.js"
+    },
+    "./agent-protocol": {
+      "types": "./dist/agent-protocol.d.ts",
+      "default": "./dist/agent-protocol.js"
+    },
+    "./agent-link": {
+      "types": "./dist/agent-link.d.ts",
+      "default": "./dist/agent-link.js"
+    },
+    "./bloub": {
+      "types": "./dist/bloub/index.d.ts",
+      "default": "./dist/bloub/index.js"
+    },
+    "./redact": {
+      "types": "./dist/redact.d.ts",
+      "default": "./dist/redact.js"
+    },
+    "./host-stats": {
+      "types": "./dist/host-stats.d.ts",
+      "default": "./dist/host-stats.js"
+    },
+    "./preview-expired-page": {
+      "types": "./dist/preview-expired-page.d.ts",
+      "default": "./dist/preview-expired-page.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "react": ">=19.0.0",
+    "zustand": ">=5.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "react": "^19.0.0",
+    "typescript": "~5.7.3",
+    "zustand": "^5.0.2"
+  }
+}

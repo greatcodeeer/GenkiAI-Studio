@@ -1,0 +1,20 @@
+node_modules/
+dist/
+server/data/
+# 以 client/server 为 cwd 误启动时按默认相对路径 touch 出的空库（生产库在 server/data/ 下）
+server/studio.db
+*.tsbuildinfo
+.DS_Store
+web/dist/
+server/data-preview-*/
+# 远程协助 genkiai-assist 二进制（client/assist/build.mjs 出片；deploy-relay.mjs 有就推）
+relay/assist/
+# 基域首页 welcome 的构建产物（client/welcome 的 vite build + prerender 写出；deploy-relay.mjs 每次先出片再推。与 dist/ 同列，不入库）
+relay/welcome/
+# 在 client/assist 里直接 go build 出的本机二进制
+assist/genkiai-assist
+assist/genkiai-assist.exe
+mobile/GenkiAI.xcodeproj/xcuserdata/
+mobile/GenkiAI.xcodeproj/project.xcworkspace/xcuserdata/
+mobile/modules/genkiai-core/.swiftpm/
+mobile/modules/genkiai-core/.build/

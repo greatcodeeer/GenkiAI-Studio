@@ -1,0 +1,8 @@
+{
+  "name": "algorithmic-art",
+  "displayName": "algorithmic-art",
+  "description": "生成算法艺术 — 创建独特的数学驱动视觉作品和生成式图案。",
+  "version": "1.0.0",
+  "parameters": {},
+  "timeout": 0
+}

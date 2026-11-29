@@ -1,0 +1,71 @@
+# 登记表：web CSS 里**每一条声明了 `animation` 的规则**（文件 / 选择器 / 关键帧名，制表符分隔）。
+# 剥注释、剥掉 `@keyframes` 块本身之后逐条抠出来，排序去重。
+#
+# 为什么必须是**登记表**而不是"扫几个已知类名"（T49 grade pass #4 / R3）：
+# 独立 grader 用一条位置选择器 + 一个新关键帧名就绕过去了 ——
+#   `.run-bar > div:first-child button:nth-child(2), …:nth-child(3) { animation: attentionPulse 1s infinite; }`
+# 它让 pause 与 stop **一起闪**，而按类名/关键帧名匹配的判据一个字都没命中。
+# 名字补不完，登记表补得完：**新加一条带 animation 的规则，就必须先登记到这里**，
+# 否则 `run-controls-smoke` 当场红。登记本身不是批准 —— 涉及 run 控件的那些还要另外过白名单。
+#
+# 这是 P7（iCloud 整行登记表）同一套做法，也是同一个教训的第二次应用。
+app.css	.acct-hud	fadeUp
+app.css	.ai-pop	fadeUp
+app.css	.ask-card	fadeUp
+app.css	.blocks-spinner span	
+app.css	.blocks-spinner span:nth-child(1)	blocks-a
+app.css	.blocks-spinner span:nth-child(2)	blocks-b
+app.css	.blocks-spinner span:nth-child(3)	blocks-c
+app.css	.chat-drop-overlay	fadeUp
+app.css	.chatq-fab	fadeUp
+app.css	.chatq-pop	fadeUp
+app.css	.cron-running-dot	task-btn-blink
+app.css	.img-lightbox	fadeIn
+app.css	.jump-latest	fadeUp
+app.css	.login-card	fadeUp
+app.css	.login-corner-pop	fadeUp
+app.css	.lv-overlay	fadeIn
+app.css	.lv-preview-dot	lvPulse
+app.css	.msg-row.enter	fadeUp
+app.css	.msg-text.streaming .md > *	fadeIn
+app.css	.plugins-pop	fadeUp
+app.css	.rail-cat	railCatBob
+app.css	.rail-cat-arrow	railCatBob
+app.css	.rail-sweep	sweep-once
+app.css	.run-bar .icon-group button.run-pulsing	none
+app.css	.run-bar .icon-group button.run-pulsing	runPulse
+app.css	.studio[data-panel-hidden="true"][data-panel-peek="true"] > .panel-col	panelSlideIn
+app.css	.studio[data-rail-open="true"] > .rail	railSlideIn
+app.css	.tool-ticker-body.in	tickerIn
+app.css	.tool-ticker-body.out	tickerOut
+app.css	.uploads-pop	fadeUp
+panels.css	.chat-notepad-pop	fadeUp
+panels.css	.chat-task-button.sched-ask	task-btn-blink
+panels.css	.cli-acct-pop	fadeUp
+panels.css	.dict-dot	dictPulse
+panels.css	.gf-ctx	fadeUp
+panels.css	.hist-pop	fadeUp
+panels.css	.plan-fb-tag	chatqBlink
+panels.css	.req-card	fadeUp
+panels.css	.step-item	fadeIn
+panels.css	.sum-pop	fadeUp
+panels.css	.talk-pop	fadeUp
+panels.css	.talk-pop.dict-hud	dictDrop
+panels.css	.type-toggle button.run-live::after, .workspace-segments button.run-live::after	sweep-loop
+panels.css	.voice-dot	voice-pulse
+theme.css	.conn-bars rect	connBars
+theme.css	.conn-bars rect:nth-child(2)	
+theme.css	.conn-bars rect:nth-child(3)	
+theme.css	.conn-overlay	fadeIn
+theme.css	.conn-overlay.leaving	none
+theme.css	.dot.pulse	pulse
+theme.css	.ico-spin	icoSpin
+theme.css	.meet-hud	fadeIn
+theme.css	.modal	fadeUp
+theme.css	.modal-backdrop	fadeIn
+theme.css	.spinner	spin
+theme.css	.toast	fadeUp
+theme.css	.typing-dots span	blink
+theme.css	.typing-dots span:nth-child(2)	
+theme.css	.typing-dots span:nth-child(3)	
+theme.css	.voice-pane	fadeIn

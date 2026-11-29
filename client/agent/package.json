@@ -1,0 +1,25 @@
+{
+  "name": "@genkiai-studio/agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "工作机接入端：向 Studio 拨出一条连接，替它起进程、碰文件、转回调（协议见 PROTOCOL.md）",
+  "type": "module",
+  "bin": {
+    "genkiai-agent": "./dist/genkiai-agent.js"
+  },
+  "scripts": {
+    "build": "tsc && node scripts/bundle.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@genkiai-studio/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "esbuild": "0.28.1",
+    "typescript": "~5.7.3"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

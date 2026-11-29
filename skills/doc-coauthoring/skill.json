@@ -1,0 +1,8 @@
+{
+  "name": "doc-coauthoring",
+  "displayName": "doc-coauthoring",
+  "description": "文档协作 — AI 辅助文档写作和编辑。",
+  "version": "1.0.0",
+  "parameters": {},
+  "timeout": 0
+}

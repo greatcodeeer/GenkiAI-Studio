@@ -1,0 +1,8 @@
+{
+  "name": "webapp-testing",
+  "displayName": "webapp-testing",
+  "description": "Web 应用测试 — 自动化 Web 应用的测试和验证。",
+  "version": "1.0.0",
+  "parameters": {},
+  "timeout": 0
+}

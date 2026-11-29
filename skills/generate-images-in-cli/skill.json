@@ -1,0 +1,8 @@
+{
+  "name": "generate-images-in-cli",
+  "displayName": "CLI 出图",
+  "description": "使用 Codex CLI 调用内置 image_gen 工具进行生图/改图。所有通过 CLI 调模型的模式遇到生成图片、编辑图片、基于参考图迭代、出图频道请求时，都必须优先引用此 skill。",
+  "version": "1.0.0",
+  "parameters": {},
+  "timeout": 0
+}
