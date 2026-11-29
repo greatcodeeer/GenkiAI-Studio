@@ -1,8 +1,8 @@
-# GenkiAI 自节点 · 部署与测试手册（私有测试版）
+# GenkiAI 自节点 · 部署与测试手册
 
-版本：2026-10-31。对应镜像 `ghcr.io/greatcodeeer/genkiai-studio` 与 `ghcr.io/greatcodeeer/genkiai-memory`，标签 `latest`（瘦身版：编译产物去注释压缩，不带 `*.d.ts` 与随包文档。它指向哪个提交，看管理页的 Version 块），amd64 与 arm64 都有。两个镜像仓库目前是**私有**的，所以比正式版多一步登录（第 2 节）。其余步骤与正式版相同。
+版本：2026-11-29。对应镜像 `ghcr.io/greatcodeeer/genkiai-studio` 与 `ghcr.io/greatcodeeer/genkiai-memory`，标签 `latest`（瘦身版：编译产物去注释压缩，不带 `*.d.ts` 与随包文档。它指向哪个提交，看管理页的 Version 块），amd64 与 arm64 都有。两个镜像都是公开的，拉取不需要登录。
 
-一台机器只需要四样东西：Docker、一个域名、本手册附带的 `docker/` 目录、一把拉镜像的令牌。
+一台机器只需要三样东西：Docker、一个域名、仓库 `docker/` 目录里的三个文件。
 
 ---
 
@@ -25,19 +25,9 @@
 
   之后本手册里所有 `docker compose` 命令照常用，不用再列服务名。代理要转发 WebSocket、带 `X-Forwarded-For` / `X-Forwarded-Proto`，并像 `Caddyfile` 那样剥掉请求头 `X-GenkiAI-Platform-Token` 和 `X-GenkiAI-Seat-Token`。`STUDIO_TRUSTED_PROXIES` 填对了，密码登录的限流才按真实来源记。
 
-## 2. 登录私有镜像仓库（正式公开后不需要）
+## 2. 拿到文件
 
-```sh
-docker login ghcr.io -u greatcodeeer
-```
-
-密码处粘贴一把有 `read:packages` 权限的 GitHub 令牌（classic）。登录态存在这台机器的 `~/.docker/config.json`，之后 `docker compose pull` 就能拉到。
-
-私有期间有一个限制：管理页的 **Update** 键拉不到镜像，因为更新器容器里没有这份登录态。更新用第 8 节的手动命令。
-
-## 3. 拿到文件
-
-解开附件 `genkiai-self-node-docker-<sha>.tgz`，得到一个 `genkiai-self-node/` 目录，里面就是仓库的 `docker/`：
+克隆仓库后进 `docker/` 目录；或者只把 `docker-compose.yml`、`Caddyfile`、`env.example` 这三个文件放进任意一个目录（例如 `~/genkiai-self-node`）。rsi.am 首页部署卡片里的那份部署文档带着同样的三个文件。目录里有：
 
 | 文件 | 作用 |
 |---|---|
@@ -49,10 +39,9 @@ docker login ghcr.io -u greatcodeeer
 
 之后所有 `docker compose` 命令都在这个目录里执行。
 
-## 4. 填 `.env`
+## 3. 填 `.env`
 
 ```sh
-cd genkiai-self-node
 cp env.example .env
 ```
 
@@ -71,7 +60,7 @@ cp env.example .env
 
 注释只能独占一行，不要写在值后面。
 
-## 5. 启动
+## 4. 启动
 
 ```sh
 docker compose pull
@@ -89,7 +78,7 @@ docker compose logs memory         # 记忆服务
 docker compose logs edge           # Caddy / 证书
 ```
 
-## 6. 首次建号
+## 5. 首次建号
 
 Studio 第一次启动时写一枚一次性的 setup token：
 
@@ -113,7 +102,7 @@ docker compose exec studio node client/server/dist/node-reset-link.js
 
 它打出一条 15 分钟有效的重置链接。节点有多个 owner 时在命令后面加上账号邮箱指明是谁。打开链接设好新密码后，这个账号原来的登录全部失效。这条命令不是网络入口：能在服务器上跑它的人，本来就能读写数据卷。
 
-## 7. 让 AI 能干活
+## 6. 让 AI 能干活
 
 AI 的计费二选一，选一种席位就能起：
 
@@ -122,15 +111,15 @@ AI 的计费二选一，选一种席位就能起：
 
 两种都想要也可以：填了 key 走 API KEY 模式，账号页的订阅登录仍可做。可选 key（会议转写的 OpenAI、火山 ASR、Jev、ElevenLabs）这一版还没进管理页。
 
-## 8. 更新
+## 7. 更新
 
-- 私有期间：`docker compose pull && docker compose up -d`。
-- 管理页左栏底部的「Version」块写两行：Current 是正在跑的构建 sha，Latest 是镜像仓库里 `latest`（或你钉的 tag）的构建 sha。Studio 用匿名拉取令牌读镜像的 `org.opencontainers.image.revision` 标签，每 30 分钟查一次。两者不同时 **Update** 键才变成绿色主键。镜像私有期间，或镜像是没打标签的老版本，这里显示 Unknown（鼠标悬停看原因），键是普通样式。
-- 公开之后：管理页 **Update** 键会让更新器拉新的 `latest`，重建 `studio` 和 `memory` 两个容器，其他容器不动。更新器不会自己轮询。
+- 管理页左栏底部的「Version」块写两行：Current 是正在跑的构建 sha，Latest 是镜像仓库里 `latest`（或你钉的 tag）的构建 sha。Studio 用匿名拉取令牌读镜像的 `org.opencontainers.image.revision` 标签，每 30 分钟查一次。两者不同时 **Update** 键才变成绿色主键。用的是私有镜像仓库，或镜像是没打标签的老版本，这里显示 Unknown（鼠标悬停看原因），键是普通样式。
+- 管理页 **Update** 键会让更新器拉新的 `latest`，重建 `studio` 和 `memory` 两个容器，其他容器不动。更新器不会自己轮询。
+- 手动更新：`docker compose pull && docker compose up -d`。
 - 自动更新：Update 键下面的 **Auto-update** 勾选，只有 owner 能改。打开后 Studio 每 10 分钟查一次镜像仓库。发现新版本且节点空闲（没有在跑的对话轮、没有 Auto-Run）时，它自己走 Update 键那条路：先备份，再打更新器，重启前给 owner 推一条通知。没起成的话 6 小时后再试。镜像私有期间版本查不到，开了也不会动。
 - 想冻结版本：`.env` 里 `GENKIAI_TAG` 改成某个提交 sha（例如 `7a13739f1fc9`），之后不改它就不升级。
 
-## 9. 备份与恢复
+## 8. 备份与恢复
 
 Studio 自己每 12 小时做一次备份到 `backups` 卷（卷名 `genkiai_backups`）：`studio.db` 的完整性校验快照（保留 14 份 = 7 天）+ 数据目录、公司库、共享区的 rsync 镜像。把这个卷定期拷出机器：
 
@@ -143,7 +132,7 @@ docker run --rm -v genkiai_backups:/b:ro -v "$B":/out debian:bookworm-slim \
 
 项目、席位工作区、CLI 登录态、记忆库不在这份备份里，它们在另外三个卷（`genkiai_tenant`、`genkiai_genkiai-home`、`genkiai_memory-data`）。用主机的磁盘快照，或者停掉 `studio` 和 `memory` 后 tar 出来。恢复命令见 `README.md`「Backups and restore」节。所有归档都含凭据，保持 0600、放加密的地方。
 
-## 10. 测试清单
+## 9. 测试清单
 
 建议按这个顺序过一遍，每一条都应该成立：
 
@@ -158,24 +147,24 @@ docker run --rm -v genkiai_backups:/b:ro -v "$B":/out debian:bookworm-slim \
 9. 浏览器通知：允许通知后，一条项目消息能收到 Web Push。
 10. 管理页：状态、成员、Vercel key、备份（点一次，`backups` 卷里出现文件）。
 11. `docker compose restart studio` 之后，账号、项目、设置都还在。
-12. 私有期间不要点管理页的 Update 键，用第 8 节的命令，确认能拉到并重建。
+12. 管理页的 Version 块读得到 Latest；有新版本时点 Update，确认拉到并重建（没有新版本时用第 7 节的手动命令走一遍）。
 
 iOS App 这一版的节点入口（节点簿、密码登录、推送登记）还没有出 TestFlight 包，这次先只测浏览器。
 
-## 11. 常见问题
+## 10. 常见问题
 
-- **镜像拉不到**：没做第 2 节的登录，或令牌被吊销。重新 `docker login ghcr.io`。
+- **镜像拉不到**：镜像是公开的，不需要登录。检查 `.env` 里的 `GENKIAI_IMAGE`、`GENKIAI_MEMORY_IMAGE`、`GENKIAI_TAG` 有没有改错，以及这台机器能不能访问 `ghcr.io`。
 - **证书签不出 / 打不开 HTTPS**：DNS 没指到这台机器，或 80 / 443 没开。看 `docker compose logs edge`。
 - **studio 一直 unhealthy**：看 `docker compose logs studio`，重点找 `[ERROR]` 和 `agent` 相关行。
-- **有人忘了密码**：成员由 owner 在管理页发重置链接；owner 自己忘了，用第 6 节末尾的 `node-reset-link.js` 命令。
+- **有人忘了密码**：成员由 owner 在管理页发重置链接；owner 自己忘了，用第 5 节末尾的 `node-reset-link.js` 命令。
 - **codex 席位报 sandbox 错误**：codex 的沙箱要 Linux 命名空间，Docker 默认的 seccomp / AppArmor 多半拒绝。要么给 `studio` 服务加 `security_opt: ["seccomp=unconfined", "apparmor=unconfined"]`（削弱容器隔离），要么让 codex 不开自己的沙箱，由容器做边界。
 - **同一个 uid**：容器里所有项目和席位都以 `genkiai`（uid 1000）运行，互相读得到文件和 CLI 凭据。一个节点给一个互信的团队用。
 - **远程协助**：Windows / Linux / macOS 的 `genkiai-assist` 二进制由节点自己提供，在 `https://<NODE_HOST>/dl/`。
 - **引擎 CLI 版本**：钉在镜像里，不自动升级；新镜像带新版本。
 - **主机上还有别的 watchtower**：另一个不带 `--scope` 的 watchtower 启动时会停掉本节点的更新器，给它加 `--scope none`。同一台主机跑两个节点要改 compose 里四处 `genkiai` scope。
 
-## 12. 从私有转公开
+## 11. 镜像里有什么
 
 镜像里只有编译产物：构建时删掉全部 `src/`，再由 `docker/slim-release.mjs` 去掉编译后 JavaScript 的注释与空白（标识符不改）、删掉类型声明 `*.d.ts` 和随包的 `*.md`、`pnpm-lock.yaml`，不输出 source map。`skills/` 下的 SKILL.md 运行时要读，保留。这只是提高阅读成本，JavaScript 终究可读，不是保护。
 
-GitHub → 用户 `greatcodeeer` → Packages → `genkiai-studio` 和 `genkiai-memory` 各自的 Package settings → **Change visibility** → Public。两个都改。不用重推，`.env` 也不用动。公开后新节点不再需要第 2 节的登录，管理页的 Update 键也能用了。测试期用过的令牌转公开后吊销。
+镜像是从开源仓库的源码构建的，构建命令在 `README.md` 的「Building and publishing the images」一节。想用自己构建的镜像，把 `.env` 里的 `GENKIAI_IMAGE`、`GENKIAI_MEMORY_IMAGE` 指到自己的镜像仓库；用私有仓库时每台节点都要先 `docker login`，管理页的 Update 键也拉不到（更新器容器里没有登录态），改用第 7 节的手动命令。
