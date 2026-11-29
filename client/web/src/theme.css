@@ -38,13 +38,19 @@
   /* 键盘焦点环（:focus-visible 外描边）与输入框聚焦光晕 */
   --ring: rgba(52, 211, 166, 0.6);
   --ring-soft: rgba(52, 211, 166, 0.16);
-  /* 人类消息气泡底色：入站（队友）/ 出站（本人）。出站绿两套主题同一个值（2026-10-17 Ethan：亮色也用这个绿），
-     所以出站气泡里的正文 / meta 用自己的一对字色 token，不跟页面主题走 */
-  --bubble-in: #1c2530;
-  --bubble-out: #1f4d40;
-  --bubble-out-text: #e7eaee;
-  --bubble-out-meta: #8fa39b;
-  --bubble-out-warn: #e8b34b;
+  /* 人类消息气泡（2026-11-29 Ethan 定，iOS `Theme.swift` 同值）：本人 = 绿，他人 = 中性灰（比卡底亮一级）。
+     暗色本人 = 深林绿底 + 带一点绿的浅白字（WhatsApp 现行暗色绿的明度与彩度，色相移到品牌绿）；字、meta、链接都和气泡同色系。
+     对比度：正文 8.7:1、meta 5.4:1、链接 7.2:1、未读钟 5.7:1；他人正文 12.6:1、meta 5.9:1 */
+  --bubble-in: #22272e;
+  --bubble-in-text: #e8ebef;
+  --bubble-in-meta: #9aa3ae;
+  --bubble-out: #134b39;
+  --bubble-out-text: #e6f2ec;
+  --bubble-out-meta: #aac5b8;
+  --bubble-out-link: #a3e9cd;
+  --bubble-out-warn: #ffb366;
+  /* 本人气泡上翻译钮按下 / 悬停的底 */
+  --bubble-out-overlay: rgba(255, 255, 255, 0.14);
 
   /* 圆角阶梯：xs 4 / sm 6 / md 8（按钮、输入框）/ lg 10（分段容器、代码块）/ xl 12（卡片、弹层）/ 2xl 16（聊天卡、输入框卡、弹窗）/ full */
   --r-xs: 4px;
@@ -113,12 +119,17 @@
   --violet-soft: rgba(118, 87, 216, 0.12);
   --ring: rgba(15, 159, 127, 0.55);
   --ring-soft: rgba(15, 159, 127, 0.14);
-  /* 浅色：入站白；出站绿与深色同值（2026-10-17 Ethan），正文 / meta 改用浅字 */
-  --bubble-in: #ffffff;
-  --bubble-out: #1f4d40;
-  --bubble-out-text: #f2fbf7;
-  --bubble-out-meta: rgba(242, 251, 247, 0.72);
-  --bubble-out-warn: #e8b34b;
+  /* 浅色：本人 = 浅薄荷绿底 + 深绿墨字（WhatsApp / Telegram 的浅绿配深字，色相取在 WhatsApp 141° 与品牌绿 172° 之间的 159°，
+     彩度 0.048 在冷灰白底上不发荧光）；他人 = 白卡上的一层浅灰。对比度：正文 13.6:1、meta 5.0:1、链接 7.0:1、未读钟 6.1:1；他人正文 15.8:1、meta 5.0:1 */
+  --bubble-in: #f0f2f5;
+  --bubble-in-text: #111827;
+  --bubble-in-meta: #5f6875;
+  --bubble-out: #d3f7e1;
+  --bubble-out-text: #0c281d;
+  --bubble-out-meta: #446e57;
+  --bubble-out-link: #005c43;
+  --bubble-out-warn: #9a3a0a;
+  --bubble-out-overlay: rgba(0, 0, 0, 0.08);
 
   --shadow-hair: 0 1px 2px rgba(15, 23, 42, 0.05);
   --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.08), 0 1px 2px -1px rgba(15, 23, 42, 0.06);

@@ -1240,7 +1240,7 @@ function budgetedLines(bundle: ChatMessage[], capOf: (m: ChatMessage) => number,
  *
  * `cron` 轮一律回空集 ⇒ 扇出口 fail-open **回全项目广播**。理由是需求原文那半句：
  * 「task 可以视为自动执行，所以 task 中创建者的角色并不重要，因为 task 是针对的整个 project」
- * —— 而定时消息的作者恰恰是**建这个 job 的人**且正文自带 `@GenkiAI`，不挡这一下，
+ * —— 而定时消息的作者恰恰是**建这个 job 的人**且正文是一条给 AI 的指令，不挡这一下，
  * 「定时任务跑完、期间弹过决策卡」那一轮的完成推送就只发给创建者一个人，team 全看不到。
  * ask 卡那一侧早就是这么办的（`askAttributionOf` 在 cron 覆盖时连 askerId 一起丢弃），
  * 这里补齐的是完成推送这一侧 —— 两侧同一条口径。
@@ -1274,7 +1274,7 @@ export function collectChatSince(db: StudioDb, projectId: string, floorTs: numbe
   const seen = Math.max(floorTs, db.chatCutOf(projectId));
   const eligible = db
     .chatMessagesSince(projectId, seen)
-    // 过期的定时指令连"背景聊天"都不进：那一块是给引擎读的，里头一行 `@GenkiAI 做 X`
+    // 过期的定时指令连"背景聊天"都不进：那一块是给引擎读的，里头一行「做 X」的旧指令
     // 完全可能被当成还要做的事 —— 同一条判据、同一个理由（shared/cron 唯一事实源）。
     .filter(
       (m) =>

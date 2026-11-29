@@ -567,7 +567,7 @@ const liveChatStreams = new Set<EngineSession>();
 
 export class ChatAssistant {
   private timers = new Map<string, NodeJS.Timeout>();
-  /** 在跑的对话轮：projectId → **本轮 turnId**（一项目一轮，合并 @GenkiAI 触发的回复）。
+  /** 在跑的对话轮：projectId → **本轮 turnId**（一项目一轮，合并人类消息触发的回复）。
    *  T160 · 从前是 `Set<string>`，于是关停终局行只报得出一个计数 —— 而随后的
    *  `resume failed … No conversation found` 要对上的恰恰是**哪一轮**。turnId 一直就在
    *  `respond()` 手上，只是从没进过这张表。 */

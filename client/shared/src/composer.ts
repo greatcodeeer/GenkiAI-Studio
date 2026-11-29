@@ -189,16 +189,16 @@ export function askCardsHidden(d: { connBusy: boolean; dataPending: boolean }): 
   return composerSyncing(d);
 }
 
-// ─── 项目成员（@ 候选的事实源）───────────────────────────────────────────────
+// ─── 项目成员 ───────────────────────────────────────────────
 
 /**
- * 项目可见的人类成员（去重、保序）——消息内 @ 提及高亮的名字来源。项目挂了 team 就取那些 team 的成员并集，否则回落当前 team，
+ * 项目可见的人类成员（去重、保序）。项目挂了 team 就取那些 team 的成员并集，否则回落当前 team，
  * **再并上 admin 组成员**。
  *
  * 为什么必须单独并 admin 组（review #1 major，初版漏了）：服务端的权威可见性是
  * `usersForProject` = **开放团队成员 ∪ admin 组成员**，而 admin 组**永远不会写进
  * `team_projects`**（建项目时只对非 admin 组 `addTeamProject`）——于是
- * `project.teamIds` 里永远没有它。只按 teamIds 取，owner/admin 就会从 @ 候选、
+ * `project.teamIds` 里永远没有它。只按 teamIds 取，owner/admin 就会从
  * 头像叠堆和「这屋里有几个人」的计数里整个消失：一个单人开放团队 + owner 的项目
  * 会被算成 1 人而默认进机器人态，实际上房里是两个人。
  *
@@ -230,93 +230,3 @@ export function projectMembers(project: ProjectInfo | undefined, teams: readonly
   return out;
 }
 
-export const AI_MENTION_NAME = "GenkiAI";
-
-/**
- * mention 名字允许出现的字符类 —— 渲染侧判「名字后面还有没有粘着字符」用。
- * 2026-09-17 起输入侧不再有「@ 人物」（Composer 的 `@` 改成 Auto-Input 预设词语，见 `auto-input.ts`），
- * 从前与它共用字符类的 `MENTION_TOKEN` / `mentionCandidateNames` 随之退役；这里只剩渲染侧这一个用户。
- */
-const MENTION_CHAR_CLASS = "[\\w一-龥·-]";
-const MENTION_CHAR = new RegExp(MENTION_CHAR_CLASS);
-
-/**
- * 渲染侧的 @ 名单：GenkiAI 恒在首位，其后是去重（不分大小写）的成员名。
- * 历史消息与服务端补 @ 产生的 `@GenkiAI` / 手工敲出的 `@Ethan Meng` 仍按这份名单高亮；
- * 输入框已不再帮忙补人名（2026-09-17，见 `auto-input.ts`）。
- */
-export function uniqueMentionNames(names: readonly string[]): string[] {
-  const seen = new Set([AI_MENTION_NAME.toLowerCase()]);
-  const members = names
-    .map((name) => name.trim())
-    .filter((name) => {
-      const key = name.toLowerCase();
-      if (!name || seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
-  return [AI_MENTION_NAME, ...members];
-}
-
-export interface MentionPart {
-  text: string;
-  /** 命中真实成员（或 GenkiAI）才为 true；渲染侧据此决定要不要加蓝。 */
-  mention: boolean;
-}
-
-/**
- * 把一段文本切成「普通文本 / 真实 @提及」片段。
- *
- * 取代原先两端各自的 `text.split(/(@[\w一-龥·-]+)/g)` —— 那个正则谁都不认，**只要有个 `@`
- * 后面跟着字母就加蓝**，于是邮箱 `someone@gmail.com` 里的 `@gmail` 被当成提及（用户实测报的）。
- *
- * 两道判据缺一不可：
- *  1. **`@` 前必须是行首或空白** —— 邮箱的 `@` 前面是用户名字符，这一条就把它挡在门外
- *     （与输入侧 Auto-Input 的 `AUTO_INPUT_TOKEN` 同一条边界）；
- *  2. **名字必须命中 `names`** —— 真有这个人（或 GenkiAI）才算，纯正则匹配到的野 `@` 一律普通文本。
- *
- * 另外两个细节：
- *  · **长名优先**：`@Ethan` 不能抢在 `@Ethan Meng` 前面命中，否则后半截被留成普通文本；
- *  · **后置边界**：名字后面不能紧跟名字字符，否则 `@EthanX`（无此人）会被切成 `@Ethan` + `X`。
- *
- * 大小写不敏感（与候选去重、与旧的 `/^@genkiai(ai)?$/i` 判定一致），但**片段取原文**，
- * 用户打 `@genkiai` 就照原样显示。
- */
-export function splitMentions(text: string, names: readonly string[]): MentionPart[] {
-  if (!text) return [];
-  const sorted = names.filter((n) => !!n?.trim()).sort((a, b) => b.length - a.length);
-  if (sorted.length === 0) return [{ text, mention: false }];
-  const lower = text.toLowerCase();
-  const out: MentionPart[] = [];
-  let buf = "";
-  let i = 0;
-  while (i < text.length) {
-    const prev = i > 0 ? text[i - 1] : undefined;
-    if (text[i] === "@" && (prev === undefined || /\s/.test(prev))) {
-      const hit = sorted.find((name) => {
-        const end = i + 1 + name.length;
-        if (lower.slice(i + 1, end) !== name.toLowerCase()) return false;
-        const next = text[end];
-        return next === undefined || !MENTION_CHAR.test(next);
-      });
-      if (hit) {
-        if (buf) {
-          out.push({ text: buf, mention: false });
-          buf = "";
-        }
-        out.push({ text: text.slice(i, i + 1 + hit.length), mention: true });
-        i += 1 + hit.length;
-        continue;
-      }
-    }
-    buf += text[i];
-    i += 1;
-  }
-  if (buf) out.push({ text: buf, mention: false });
-  return out;
-}
-
-/** 该片段指的是助手自己吗（渲染侧给 GenkiAI 用不同颜色）。 */
-export function isAiMention(part: string): boolean {
-  return part.replace(/^@/, "").toLowerCase() === AI_MENTION_NAME.toLowerCase();
-}

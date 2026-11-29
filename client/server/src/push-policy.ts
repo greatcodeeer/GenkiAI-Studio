@@ -4,14 +4,14 @@
  * 只有以下类别允许产生项目推送，其余任务自动消息一律**只留痕不推送**
  * （聊天播报 `say` / runLog / 广播照旧——白名单砍的是推送，不是可见性）：
  *
- *   ① 用户发起的提问（chat/@mention）AI 回答结束 —— 收件人按 T156 收窄到提问者，
+ *   ① 用户发起的提问（项目聊天）AI 回答结束 —— 收件人按 T156 收窄到提问者，
  *      认不出回全员的口径不动（`notify-project.ts` 的 `notifyAskers`，本条零改动）；
  *   ② 任何 ask/gate 卡片弹出（`ws-hub.ts` 的 ask 推送，各来源现行为不动；2026-09-25 决议 38：`registerLocal` 可带 `audience`
  *      把这一张的推送收窄到指定的人 —— root 审批卡只推全部 owner，卡本身仍在房间里对成员可见；走 `notifyAudience`：
  *      可见 ∩ 非静音、**不回落全员**，受众一个都不剩就谁都不推，与 `notifyAskers`「认不出就回全员」刻意相反；
  *      2026-11-25 Ethan：Assistant 房（`staff:<id>`）的卡按 Assistant 房的白名单收窄（`staffAskPushTargets` → `notifyUsers`：
  *      接管人 / 提问人，不是这间房的人或认不出 ⇒ 主人，减这只 Assistant 的静音），不走项目成员那几条出口）；
- *   ③ 人类 @ 成员点名（`ws-hub.ts` 的 mention `notifyUsers`，不动）；
+ *   ③ （空号）原「人类 @ 成员点名」推送随 @ 人物功能于 2026-11-29 移除；静音的项目从此一条项目推送都不收。
  *   ④ Auto-Run「停下来需要人恢复」类 —— 连败 2 次自动暂停、额度耗尽三形态
  *      （切号成功等 Continue / parked 等重置 / 重置时间未知等 Continue）。
  *   ⑤ staff/Aide 房的席位回复收尾（2026-09-06 Ethan「回复结束时没有推送提醒」）—— 收件人 =

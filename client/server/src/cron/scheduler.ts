@@ -4,7 +4,7 @@
  * 这是这个 feature 的全部理由：Claude Code 自带的 cron 是 session-only 的，Studio 一重启
  * 就没了。这里的 `next_run_at` 落库，进程起来之后直接读库，不靠任何进程内状态重建。
  *
- * 到点做的事 = **像人一样在 Chat 里 @GenkiAI 一次**（用户 2026-07-30 拍板）；
+ * 到点做的事 = **像人一样给 AI 提一次需求**（用户 2026-07-30 拍板）；
  * **带 `action` 的任务除外**（T48 起）：那种走 `fireCronJob` 的动作分叉，在服务端直接执行
  * 一条写死的命令、什么都不发进 Chat（见 `cron/actions.ts`）。
  * 忙就进现有的持有队列，交互与手动 @ 完全一致；不为定时任务新造第二条执行通道。
@@ -143,7 +143,7 @@ export interface CronDeps {
   db: StudioDb;
   /** 项目还在不在（项目被删但任务残留时不该触发） */
   projectExists: (projectId: string) => boolean;
-  /** 到点：以 `job.createdBy` 的名义在该项目 Chat 里 @GenkiAI 发一条 `job.prompt`。 */
+  /** 到点：以 `job.createdBy` 的名义把 `job.prompt` 交给该项目的 AI 执行一次。 */
   fire: (job: CronJob) => CronFireOutcome | void;
   /** 该项目的任务列表变了 → 广播 `cron` 帧 */
   onChanged: (projectId: string) => void;

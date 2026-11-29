@@ -41,13 +41,6 @@ export interface HeldQueueDeps {
   /** Store inside the transaction. Broadcast the stored rows only after commit. */
   persistMessage: (message: ChatMessage) => void;
   publishMessage?: (message: ChatMessage) => void;
-  /** 物化后的副作用补跑（hub.replayMentionSideEffects）：直发路径在 persistMessage 之后
-   *  跑的人类 @ 推送与 @staff 路由，物化点必须同样跑一次 —— 全员直达后 tryHold 是**常态**
-   *  路径，不补跑等于忙时提交的提及永久静默（review#1 major）。放 deps 而不是各调用方：
-   *  materializeBatch / materializeAll 两个出口共用同一份，不留"一条补、一条漏"的分叉。
-   *  唯一豁免是 materializeAll 的 `suppressSideEffects`（New Chat 归档 flush —— 宣告
-   *  「未执行」的消息不许发推送/起 staff 轮），见该方法头注。 */
-  onMaterialized?: (message: ChatMessage) => void;
   /** 清单变化 → 重播 chatPending 帧（队列角标/弹层的唯一事实源）。 */
   onChanged?: (projectId: string) => void;
   /** 2026-10-28 · 出队口的准入：不过的那条丢掉，不物化、不起轮。返回 true = 放；返回原因时丢弃并记日志；带 notice 的拒绝与提示在同一事务写入
@@ -276,7 +269,6 @@ export class HeldQueue {
     const batch = held.slice(0, count);
     const rest = held.slice(count);
     this.commitRelease(projectId, rest, batch);
-    for (const m of batch) this.deps.onMaterialized?.(m); // 事务之外：推送/staff 起轮不该有回滚出队的能力
     this.deps.onChanged?.(projectId);
     return batch;
   }
@@ -286,17 +278,14 @@ export class HeldQueue {
    *  过期指令在任何出口都不该复活，判据只有一处才不会再漂）。返回物化了几条。
    *
    *  `suppressSideEffects`（review#1 major @ 9ae7f1fd）：New Chat 归档 flush 专用 ——
-   *  那条出口对用户宣告的语义是「随旧对话归档、**未执行**」，物化只为落史；补跑
-   *  onMaterialized（人类 @ 推送 + @staff 起轮）会推送一条已藏进截点之后的消息、并让
-   *  staff 回帖落在全新对话里。解散移交（dissolveToAssistant）与常规 FIFO 投递照常回放：
-   *  那两条出口的消息是**要被执行**的，副作用正是它们「落时间线时刻」的一部分。 */
+   *  那条出口对用户宣告的语义是「随旧对话归档、**未执行**」，物化只为落史，所以不过准入（不起轮）。
+   *  解散移交（dissolveToAssistant）与常规 FIFO 投递照常过准入：那两条出口的消息是**要被执行**的。 */
   materializeAll(projectId: string, opts?: { suppressSideEffects?: boolean }): number {
     this.dropStaleCron(projectId, { nowMs: Date.now() });
     // 只归档不执行的出口（New Chat）不过准入：那几条随旧对话落史，不起轮
     const held = opts?.suppressSideEffects ? this.list(projectId) : this.dropUnadmitted(projectId, this.list(projectId));
     if (held.length === 0) return 0;
     this.commitRelease(projectId, [], held);
-    if (!opts?.suppressSideEffects) for (const m of held) this.deps.onMaterialized?.(m);
     this.deps.onChanged?.(projectId);
     return held.length;
   }

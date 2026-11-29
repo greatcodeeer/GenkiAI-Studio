@@ -3723,7 +3723,7 @@
 
 /* Auto-Input 预设弹层（2026-09-17 Ethan：输入框的 @ 不再是 @ 人物，改成预设词语）——
    锚在 .composer 上方；头一行 = 标题 + 设置键，列表只显示 5 行（.ai-list 的 max-height = 5 × 行高），多的滚动。
-   （旧的 .mention-pop / .mp-row @ 人物候选随之退役；消息内的 .mention 高亮仍在下方。） */
+   @ 人物功能整个已移除（消息里的 `@名字` 按普通文字显示）。 */
 .ai-pop {
   position: absolute;
   bottom: calc(100% + 8px);
@@ -3869,17 +3869,6 @@
 }
 
 /* 消息内 @提及（聊天软件式低调高亮） */
-.mention {
-  color: var(--info);
-  background: rgba(107, 166, 255, 0.13);
-  border-radius: var(--r-xs);
-  padding: 0 3px;
-  font-weight: 500;
-}
-.mention.ai {
-  color: var(--accent);
-  background: var(--accent-soft);
-}
 .composer:focus-within {
   border-color: rgba(52, 211, 166, 0.5);
 }
@@ -5008,14 +4997,19 @@ a.attach-chip.file-chip:hover {
   padding: 7px 12px 5px;
   border-radius: var(--r-2xl);
   background: var(--bubble-in);
-  color: var(--text);
+  color: var(--bubble-in-text);
   box-shadow: 0 1px 1px rgba(0, 0, 0, 0.12);
   overflow-wrap: anywhere;
 }
 /* 「对方」气泡（2026-10-17 Ethan）：最窄半行宽（字少也撑到一半；iOS bubbleBoxTheirs minWidth 同值），meta 行与正文之间多留 6px */
 .msg-row.bubble.theirs .bubble-box { border-bottom-left-radius: var(--r-xs); min-width: 50%; }
 .msg-row.bubble.theirs .bubble-meta { margin-top: 6px; }
-/* 出站绿两套主题同值（2026-10-17 Ethan），正文 / meta / 顶行翻译钮用气泡自己的字色 token，不跟页面主题走 */
+/* 「对方」气泡的 meta 行（时间、发言人名、Voice 标）用他人气泡自己的 meta 色（2026-11-29）；AI 作者名照旧是 Studio 绿 */
+.msg-row.bubble.theirs .bubble-meta,
+.msg-row.bubble.theirs .bubble-meta .ts,
+.msg-row.bubble.theirs .bubble-meta .voice-mark,
+.msg-row.bubble.theirs .bubble-meta .bubble-who:not(.ai) { color: var(--bubble-in-meta); }
+/* 本人气泡：亮 / 暗各一套绿（2026-11-29 Ethan），正文 / meta / 翻译钮 / 链接用气泡自己的字色 token，不跟页面主题走 */
 .msg-row.bubble.mine .bubble-box { background: var(--bubble-out); color: var(--bubble-out-text); border-bottom-right-radius: var(--r-xs); }
 .msg-row.bubble.mine .bubble-meta,
 .msg-row.bubble.mine .bubble-meta .ts,
@@ -5023,15 +5017,13 @@ a.attach-chip.file-chip:hover {
 /* 出站 meta 行翻译钮的 hover / 开着 / 失败态同样用气泡自己的色（上一条的特异性压过 .lang-toggle:hover / .on / .failed，
    页面主题的 --text / --accent / --warn 在深绿上压不住：亮色 hover 对比度 1.1:1、--accent 2.9:1、--warn 2.6:1；audit 38780592 #1） */
 .msg-row.bubble.mine .bubble-meta .lang-toggle:hover,
-.msg-row.bubble.mine .bubble-meta .lang-toggle.on { color: var(--bubble-out-text); background: rgba(255, 255, 255, 0.14); }
+.msg-row.bubble.mine .bubble-meta .lang-toggle.on { color: var(--bubble-out-text); background: var(--bubble-out-overlay); }
+.msg-row.bubble.mine .bubble-box a { color: var(--bubble-out-link); }
 .msg-row.bubble.mine .bubble-meta .lang-toggle.failed { color: var(--bubble-out-warn); }
 /* 出站 meta 行里的 Voice 标：.voice-mark 自己写死 --text-3，父级的出站 meta 色压不进去（亮色 2.0:1；audit 4a27e49e #1；iOS 同位已用 bubbleOutMeta） */
 .msg-row.bubble.mine .bubble-meta .voice-mark { color: var(--bubble-out-meta); }
 /* 出站气泡上的未读钟（GenkiAI 还没读到这条）：.msg-pend 自己写死 --warn，亮色 warn 在深绿上只有 2.6:1（audit 0464cd9c #2；iOS 同位用 bubbleOutWarn） */
 .msg-row.bubble.mine .bubble-meta .msg-pend { color: var(--bubble-out-warn); }
-/* 出站气泡里的 @ 提及（成员 / AI）：页面主题的 --info / --accent 在深绿上压不住（亮色 1.7:1），改用气泡自己的字色 + 半透明白底 */
-.msg-row.bubble.mine .mention,
-.msg-row.bubble.mine .mention.ai { color: var(--bubble-out-text); background: rgba(255, 255, 255, 0.16); }
 .bubble-box .msg-text { font-size: 14px; line-height: 1.55; }
 .bubble-box .msg-text .md > :first-child { margin-top: 0; }
 .bubble-box .msg-text .md > :last-child { margin-bottom: 0; }

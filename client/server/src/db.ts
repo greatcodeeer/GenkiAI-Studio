@@ -868,7 +868,7 @@ export function openDb(dataDir: string) {
   } catch {
     /* 列已存在 */
   }
-  // 迁移（T6 未读标记）：projects_meta 增加 last_chat_reply_at —— 最近一条 @GenkiAI
+  // 迁移（T6 未读标记）：projects_meta 增加 last_chat_reply_at —— 最近一条
   // chat 对话回复完成时刻（不含 Auto-Run 产出），供客户端判未读（与本地 last-seen 比）
   try {
     db.exec("ALTER TABLE projects_meta ADD COLUMN last_chat_reply_at INTEGER");
@@ -2279,10 +2279,8 @@ const stmts = {
     },
     /** **项目级广播推送的收件人** = 项目可见用户 − 静音了该项目的用户。
      *  APNs `dispatch` 与 web push `notifyProject` 的唯一取件口 —— 别再直接用
-     *  `usersForProject`，那个是「谁看得见这个项目」（@ 名字解析也在用它），
-     *  混用会让静音失效或让被静音的人无法被 @ 解析到。
-     *  注意：**按人投递（notifyUsers）刻意不经这里** —— 那条是「有人 @ 你」的点名
-     *  通道，用户拍板静音只降噪不失联。 */
+     *  `usersForProject`，那个是「谁看得见这个项目」，混用会让静音失效。
+     *  按人投递（notifyUsers）不经这里：收件人由调用方指定。 */
     pushTargetsForProject: (projectId: string): User[] => {
       const muted = new Set((stmts.mutedUserIdsForProject.all(projectId) as Array<{ user_id: string }>).map((r) => r.user_id));
       return (stmts.usersForProject.all(projectId) as UserRow[]).map(toUser).filter((u) => !muted.has(u.id));

@@ -1539,7 +1539,6 @@ export class StaffManager {
     }
     const body = text.trim().slice(0, 4000);
     if (!body) return { ok: false, message: "Empty message." };
-    if (/@genkiai/i.test(body)) return { ok: false, message: "Do not @GenkiAI from a staff seat (loop guard). Talk to humans, or file work items." };
     const verdict = await this.approveWrite(staff, { header: "Assistant · Post to project chat", zh: `往项目 ${projectId} 的聊天里发一条消息`, en: `post one message into the chat of project ${projectId}`, fields: [{ zh: "消息（原文）", en: "Message, word for word", value: body, quote: true }] }, bind);
     if (!verdict.ok) return verdict;
     // 卡挂着的时间无上界 —— 作答后重查可见集合（主人的 team 归属 / 房间成员可能变了）

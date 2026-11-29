@@ -2,8 +2,7 @@
  * GenkiAI Studio 领域模型 — server / web / mobile 三端共用。
  * 边界（2026-07-30 按实况改写；原话"server 只做 type-only import"已不成立）：
  * **本文件里的纯运行时常量/纯函数 server 可以直接 import**——`PHASE_ORDER`(phase.ts)、
- * `NON_HUMAN_CHAT_AUTHORS`(ws-hub / engine-chat / assistant)、`GENKIAI_MENTION_RE`、
- * `parseHumanMentions`(ws-hub) 都是有意为之：这些判据双端必须同源，各抄一份就是下一个
+ * `NON_HUMAN_CHAT_AUTHORS`(ws-hub / engine-chat / assistant) 都是有意为之：这些判据双端必须同源，各抄一份就是下一个
  * "改一处漏两处"。**不可以**进 server 的是本包的 UI/store 运行时（`stores.ts` 那一层：
  * zustand、react hooks、ws 客户端）。UI 端连同 stores 一起用。
  */
@@ -1021,101 +1020,22 @@ export function isTeamVoice(m: { authorId: string; meta?: Record<string, unknown
   return !NON_HUMAN_CHAT_AUTHORS.has(m.authorId) || peerSuggestionOf(m) !== null;
 }
 
-/** @GenkiAI 字面量判定——2026-08-28 全员直达后**不再参与任何路由**（服务端把 project
- *  chat 的每条人类消息都发给 AI）。仅剩两个消费面：历史消息的渲染剥前缀
- *  （stripLeadingGenkiAIMention）与人名解析的 AI 排除（parseHumanMentions）。 */
-export const GENKIAI_MENTION_RE = /@genkiai(ai)?\b/i;
-
-/** 只匹配**开头**的 @GenkiAI/@genkiai 前缀（含其后紧邻空白）。与 `GENKIAI_MENTION_RE`
- *  同形（`@genkiai` + 可选 `ai` + 词边界、大小写不敏感），但钉死在位置 0 且要求其后
- *  是空白或结尾——句中的 @GenkiAI 必须原样保留（团队模式下「刚才 @GenkiAI 说的那个」
- *  是有意义的原文），后面跟标点的也不动（那不是自动补出来的形状）。 */
+/** 只匹配**开头**的 @GenkiAI/@genkiai 前缀（`@genkiai` + 可选 `ai`，大小写不敏感，其后是空白或结尾）。
+ *  句中的 @GenkiAI 原样保留（那是用户有意写的原文），后面跟标点的也不动（那不是自动补出来的形状）。 */
 const LEADING_GENKIAI_RE = /^@genkiai(ai)?(?=\s|$)\s*/i;
 
 /**
- * 气泡渲染时剥掉开头的 @GenkiAI 前缀 —— **纯渲染层**，线上文本一个字都不改。
+ * 显示人类消息时剥掉开头的旧 @GenkiAI 前缀 —— **纯渲染层**，线上文本一个字都不改。
  *
- * 全员直达（2026-08-28）后新消息落库原文本来就不带前缀，这里剥的是**存量历史**：
- * T115（2026-08-17）～全员直达之间 sendChat 自动补出的那批 `@GenkiAI ` 开头消息，
- * 以及更早用户手打的前缀。用户句中的 @GenkiAI 仍原样保留（那是有意义的原文）。
+ * @ 人物功能已经整个移除（2026-11-29 Ethan：消息里的 `@名字` 不高亮、不推送）；全员直达（2026-08-28）后
+ * 新消息落库原文本来就不带前缀。这里剥的是**存量历史**：T115（2026-08-17）～全员直达之间 sendChat
+ * 自动补出的那批 `@GenkiAI ` 开头消息，以及更早用户手打的前缀 —— 不剥它们就会在旧对话里露出来。
  *
  * 剥完若正文为空（整条就是「@GenkiAI」）则返回原文——不出现空气泡。
- * 返回值 !== 入参 即「这条带过 @ 前缀」，调用方据此挂机器人角标（历史消息原本靠
- * 时间线上真带 @ 自解释，剥了要有东西顶上）。
  */
-export function stripLeadingGenkiAIMention(text: string): string {
+export function stripLegacyAiPrefix(text: string): string {
   const stripped = text.replace(LEADING_GENKIAI_RE, "");
   return stripped.trim() ? stripped : text;
-}
-
-/** 名字延续字符——判定「@名字」的边界用。Unicode 字母/数字覆盖中日韩与拉丁等全部
- *  书写系统，另收 `_ · -`（与渲染侧 `splitMentions` 的字符类同款三个连接符）。
- *  空格**不在**此列：显示名本身可以含空格，靠成员名单最长匹配吃进来，不靠字符类。 */
-const NAME_CHAR_RE = /[\p{L}\p{N}_·-]/u;
-
-/**
- * 人类 @ 解析——从一条消息文本里解出被 @ 到的**成员显示名**。
- *
- * 为什么必须拿成员名单来匹配、而不能用「@ 后面一串名字字符」的正则反推：
- * 显示名可以含空格（`@Ethan Meng`），字符类不含空格的正则反推只能拿到 `@Ethan`，
- * 含空格的名字必然解错人。所以这里反过来做：以成员名单为词表，在文本里按**最长优先**扫匹配。
- * （2026-09-17 起输入框不再帮忙补人名——`@` 是 Auto-Input 预设词语；手工敲出的 `@Name` 仍走这里推送。）
- *
- * 规则：
- * - 最长优先：名字互为前缀时（`Ethan` / `Ethan Meng`）命中更长的那个。
- * - 大小写不敏感；返回的是**名单里的原始写法**，不是文本里的写法。
- * - 排除 GenkiAI（AI 分流是 `GENKIAI_MENTION_RE` 那条独立路径，不走人类通知）。
- * - 去重：同一个人被 @ 多次只返回一次，按首次出现顺序。
- * - `@` 前必须是文本开头 / 非名字字符（`a@b.com` 不算提及）；紧邻上一个提及之后
- *   也算合法边界，所以 `@A@B` 与 `@A @B` 同解。
- * - 名字后若紧跟名字字符则不算命中（成员 `Al` 不会从 `@Alice` 里被误解出来）。
- *
- * **只解析、不做权限判定**：发送者自 @、非本项目成员的排除都由调用方按 userId 处理
- * （按 id 比按名字可靠——显示名可重名、可改名）。
- */
-export function parseHumanMentions(text: string, memberNames: readonly string[]): string[] {
-  if (!text || memberNames.length === 0) return [];
-  const cands = [...new Set(memberNames.map((n) => n.trim()))]
-    .filter((n) => n.length > 0 && !GENKIAI_MENTION_RE.test(`@${n}`))
-    .sort((a, b) => b.length - a.length);
-  if (cands.length === 0) return [];
-  const lowerText = text.toLowerCase();
-  const lowerCands = cands.map((n) => n.toLowerCase());
-
-  const hits: string[] = [];
-  const seen = new Set<string>();
-  let i = 0;
-  let atBoundary = true; // 文本开头
-  while (i < text.length) {
-    const ch = text[i]!;
-    if (ch !== "@" || !atBoundary) {
-      atBoundary = !NAME_CHAR_RE.test(ch);
-      i += 1;
-      continue;
-    }
-    let matched = -1;
-    for (let k = 0; k < cands.length; k++) {
-      const name = lowerCands[k]!;
-      if (!lowerText.startsWith(name, i + 1)) continue;
-      const after = text[i + 1 + name.length];
-      if (after !== undefined && NAME_CHAR_RE.test(after)) continue; // 更长的名字还没试完，别提前吃掉
-      matched = k;
-      break;
-    }
-    if (matched < 0) {
-      atBoundary = false;
-      i += 1;
-      continue;
-    }
-    const key = lowerCands[matched]!;
-    if (!seen.has(key)) {
-      seen.add(key);
-      hits.push(cands[matched]!);
-    }
-    i += 1 + key.length;
-    atBoundary = true; // 紧邻的下一个 @ 仍算提及
-  }
-  return hits;
 }
 
 export interface BgTask {
@@ -1721,7 +1641,7 @@ export interface BackupManifest {
 // ── 定时任务（Review 段；落库、重启不丢）──────────────────────────────────────
 
 /**
- * 一条定时任务：到点像人一样在 Chat 里 `@GenkiAI <prompt>`。
+ * 一条定时任务：到点把 `<prompt>` 交给 AI 执行一次（结果落任务页）。
  * **除非它带 `action`**（内建动作，T48 起）：那种到点在服务端直接执行一条写死的命令，什么都不发进 Chat。
  *
  * **`nextRunAt` 落库**（不是进程内算出来的）—— 这正是"重启不丢"的实现方式：

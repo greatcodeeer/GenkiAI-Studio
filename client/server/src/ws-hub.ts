@@ -9,7 +9,7 @@ import type { Duplex } from "node:stream";
 import { WebSocketServer, WebSocket } from "ws";
 import { decodeFrame, encodeFrame, parseStaffRoom, staffRoomKey, type AttachmentRef, type C2S, type S2C } from "@genkiai-studio/shared/protocol";
 import { isMeetingOpening } from "@genkiai-studio/shared/meeting";
-import { NON_HUMAN_CHAT_AUTHORS, isTeamVoice, parseHumanMentions, peerSuggestionOf, taskRunning, type PeerSuggestionMeta } from "@genkiai-studio/shared/types";
+import { NON_HUMAN_CHAT_AUTHORS, isTeamVoice, taskRunning, type PeerSuggestionMeta } from "@genkiai-studio/shared/types";
 import { canAnswerBrowserAsk } from "@genkiai-studio/shared/ask-origin";
 import { NOTES_MAX, normalizeNoteText, sortNotes } from "@genkiai-studio/shared/project-notes";
 import type { ReplyPart } from "@genkiai-studio/shared/reply-parts";
@@ -1381,7 +1381,7 @@ export class Hub {
       authorName: staff.name,
       kind: "text",
       text,
-      // T230 · 席位出站文件（@ 提及 / 巡视轮）随 post 落 meta.attachments，客户端按相对路径 chip 取回
+      // T230 · 席位出站文件随 post 落 meta.attachments，客户端按相对路径 chip 取回
       // extraMeta：交接 brief 的 onBehalfOf（review#1 [2]）等服务端附加字段，署名仍是席位
       meta: { staffAi: true, ...(attachments && attachments.length > 0 ? { attachments } : {}), ...(extraMeta ?? {}) },
       createdAt: Date.now(),
@@ -3738,7 +3738,7 @@ ${c.block}`
     // **prompt 是指令类字段：超限拒收，绝不裁短**（bugfind #1 @ `99b07dd2`）。
     // 从前这里是 `.slice(0, 4000)` —— 裁完的值直接当权威值落库，随后的校验只问"还非空吗"，
     // 于是**超长输入被归一化成了一个合法的短输入**，调用方拿到 200 + created，
-    // 而到点执行的 `@GenkiAI <prompt>` 已经缺了后半段。
+    // 而到点执行的 `<prompt>` 已经缺了后半段。
     // 这与下面第 1206 行那句"明确报错而不是静默丢"是同一条原则 —— 它当时只写在注释里。
     const promptCheck = checkInstruction(input.prompt, "The instruction");
     if (!promptCheck.ok) return { ok: false, code: "too_long", message: promptCheck.message };
@@ -4896,9 +4896,6 @@ ${c.block}`
         return true;
       }
       this.persistMessage(message, onStored);
-      // 只挂在"已落时间线"的路径上 —— tryHold 静默持有的消息物化时由 replayMentionSideEffects
-      // 补跑同一副作用（held-queue.onMaterialized）。（项目聊天里的 @staff 路由随共享 Staff 于 2026-09-07 退役。）
-      this.notifyHumanMentions(record, message);
       // 换轨（2026-08-28）：本席聊天轮在途 → 消息并入当前轮（轮内追加投递），本轮唯一那条
       // 回复覆盖它，不再另起一轮；并入失败（轮恰好收尾等竞态）→ 照旧排下一轮。
       // 2026-08-29（Meng 报"调整"消息收尾后吊在时间线末尾）：轮内追加与 ask 作答同病同治
@@ -4920,7 +4917,6 @@ ${c.block}`
       return true;
     }
     this.persistMessage(message, onStored);
-    this.notifyHumanMentions(record, message);
     // 2026-09-16（Ethan 拍板「让 DESIGN 阶段也支持并进这一轮」）：聊天起的前台引擎轮在途 → 消息并入当前轮，
     // 本轮唯一那条回复覆盖它，不再另起一轮；并入成功即叫引擎席切段（对话席 absorbIntoTurn 同注释：在途回复若
     // 继续在旧消息里就地增长会永远排在插入消息上方）。并入失败（轮恰好收尾等竞态）→ 照旧排下一轮。
@@ -4973,64 +4969,6 @@ ${c.block}`
     };
     return { messageId: message.id, held: this.routeTeamMessage(target, message) };
   }
-
-  /**
-   * 人类 @ 成员 → 按人推送（APNs + web push 双通道）。
-   *
-   * 落点在**每一条 persistMessage 之后**而不是 persistMessage 内部：后者是 AI/系统
-   * 消息的公共落库口，挂在那里会把引擎复述的人名也当成 @ 推出去。
-   *
-   * 两条路由分支各自在落库后调一次这里——「@某人」与 AI 路由互不排斥，同一条里
-   * 混着时人类通知照发。
-   * **tryHold 静默持有的消息在持有期间不触发**：它按设计不进时间线（队列角标是唯一
-   * 回执），此刻推送会把人引到一条他看不见的消息上；等它物化进时间线，
-   * `replayMentionSideEffects`（held-queue.onMaterialized）会补跑这里 —— 全员直达后
-   * tryHold 是常态路径，不补跑等于忙时提交的 @ 永久静默（review#1 major）。
-   *
-   * 目标解析：成员名单来自 `usersForProject` —— 权威口径是**开放团队成员 ∪ admin 组
-   * 成员**（admin 组对所有项目可见，且它永远不写进 `team_projects`，所以别照着
-   * `project.teamIds` 复述这个集合；客户端那份 `projectMembers` 就在这上面栽过）。
-   * 于是项目外的人天然不会被 @ 到、而 owner/admin 在任何项目里都 @ 得到；
-   * 排除发送者本人按 **userId** 而不是名字
-   * （显示名可重名、可改名）。同名多人时全部通知——宁可多送不可漏送。
-   */
-  private notifyHumanMentions(record: ProjectRecord, m: ChatMessage): void {
-    // 宿主补发的卡片和同域建议都可能引用别人的文字，其中的 @ 不触发真人点名推送。
-    if (peerSuggestionOf(m) || isChatSeatResume(m)) return;
-    const text = m.text;
-    if (!text.includes("@")) return; // 绝大多数消息不含 @，先挡掉再查库（每条消息一次 usersForProject 不值当）
-    const members = this.db.usersForProject(record.id);
-    if (members.length === 0) return;
-    const hits = parseHumanMentions(
-      text,
-      members.map((u) => u.name),
-    );
-    if (hits.length === 0) return;
-    const wanted = new Set(hits.map((n) => n.toLowerCase()));
-    const targets = members.filter((u) => u.id !== m.authorId && wanted.has(u.name.trim().toLowerCase())).map((u) => u.id);
-    if (targets.length === 0) return;
-    const summary = text.replace(/\s+/g, " ").slice(0, 140);
-    // title 由 notifier 统一盖项目名（与这里原先手填 record.name 同值，改为单点所有）
-    this.push.notifyUsers(targets, record.id, {
-      body: `${m.authorName}: ${summary}`,
-      tab: "chat",
-    });
-  }
-
-  /**
-   * held 物化点的@ 成员推送副作用补跑（held-queue.onMaterialized 接线，main.ts 装配）。
-   * 直发路径在 persistMessage 之后跑 notifyHumanMentions；物化就是这条消息的"落时间线时刻"，
-   * 同一副作用在这里跑**恰好一次**（@staff 路由随共享 Staff 于 2026-09-07 退役）。
-   * 两条豁免与直发路径逐一对口：
-   *  - 席位房消息（projectId=`staff:*`）registry 查不到 ⇒ 天然跳过；
-   *  - cron 指令不跑@ 成员推送副作用 —— fireCronJob 的直发分支从来不调它，物化保持同口径。
-   */
-  replayMentionSideEffects = (m: ChatMessage): void => {
-    const record = this.registry.get(m.projectId);
-    if (!record) return;
-    if (cronMetaOf(m.meta)) return;
-    this.notifyHumanMentions(record, m);
-  };
 
   /**
    * T54 · Claude 账号切换后启动主服务重启 —— **复用** `handleMainServiceRestart` 那条流水

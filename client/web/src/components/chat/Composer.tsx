@@ -1,7 +1,7 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { ProgressPie } from "../common/ProgressPie.js";
 import { useIsDemo } from "../common/DemoBand.js";
-import { api, attachmentHref, chatQueueEntry, chatSeatActiveInRoom, composerAttachLocked, composerDraftKey, composerInputsLocked, composerSendState, interruptTurn, parseStaffRoom, projectDataPending, dequeueChat, pendingChatMessages, runActiveInRoom, sendChat, sendTyping, stopRun, stripLeadingGenkiAIMention, turnActiveInRoom, useActiveProjectStore, useAuthStore, useOverlayState, useProjectsStore, meetBotLive, useStaffStore, useToastStore, AUTO_INPUT_TITLE, applyAutoInput, autoInputQueryAt, filterAutoInputs, refreshAutoInput, useAutoInputPresets, cancelUpload, enqueueUploads, retryUpload, subscribeUploads, uploadItems, uploadProgress, uploadsPending, UPLOAD_MAX_BYTES } from "@genkiai-studio/shared";
+import { api, attachmentHref, chatQueueEntry, chatSeatActiveInRoom, composerAttachLocked, composerDraftKey, composerInputsLocked, composerSendState, interruptTurn, parseStaffRoom, projectDataPending, dequeueChat, pendingChatMessages, runActiveInRoom, sendChat, sendTyping, stopRun, stripLegacyAiPrefix, turnActiveInRoom, useActiveProjectStore, useAuthStore, useOverlayState, useProjectsStore, meetBotLive, useStaffStore, useToastStore, AUTO_INPUT_TITLE, applyAutoInput, autoInputQueryAt, filterAutoInputs, refreshAutoInput, useAutoInputPresets, cancelUpload, enqueueUploads, retryUpload, subscribeUploads, uploadItems, uploadProgress, uploadsPending, UPLOAD_MAX_BYTES } from "@genkiai-studio/shared";
 import type { AttachmentRef, UploadItem } from "@genkiai-studio/shared";
 import { IcoClip, IcoFile, IcoGear, IcoImage, IcoMeeting, IcoMic, IcoMsgQueue, IcoPhone, IcoSpinner, IcoUploadCancel, IcoUploadDone, IcoUploadRetry, IcoX } from "../common/icons.js";
 import { attachmentKind, DocLightbox, extOf, fmtSize, ImageLightbox, openAuthedFile, previewable, THUMB_MAX_BYTES, useAuthedObjectUrl } from "./attachment-viewers.js";
@@ -659,7 +659,7 @@ export const Composer = forwardRef<ComposerHandle>(function Composer(_props, ref
                   {/* 队列里每条按定义都带 @GenkiAI，而列表标题本身就是「QUEUED FOR
                       GENKIAI」——原样印一遍纯属噪音，与气泡走同一条剥离（T10） */}
                   <span className="chatq-text">
-                    {stripLeadingGenkiAIMention(q.text) || t("composer.queueAttachment", { count: ((q.meta?.["attachments"] as unknown[] | undefined) ?? []).length })}
+                    {stripLegacyAiPrefix(q.text) || t("composer.queueAttachment", { count: ((q.meta?.["attachments"] as unknown[] | undefined) ?? []).length })}
                   </span>
                   <button className="ghost chatq-x" title={t("composer.queueRemove")} onClick={() => dequeueChat(q.id)}>
                     <IcoX size={12} />

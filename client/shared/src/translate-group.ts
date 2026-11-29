@@ -10,7 +10,7 @@
 import { TRANSLATE_MAX_CHARS, TRANSLATE_MAX_TEXTS } from "./limits.js";
 import { partsToolCount, readReplyParts } from "./reply-parts.js";
 import { isAiAuthorId } from "./staff.js";
-import { stripLeadingGenkiAIMention } from "./types.js";
+import { stripLegacyAiPrefix } from "./types.js";
 import type { ChatMessage } from "./types.js";
 
 /** 一行消息所属的翻译组。`key` = 组头（第一行）的消息 id，也是同组共用状态那一格的 id；`tail` = 组尾（最后一行）的消息 id ——
@@ -26,7 +26,7 @@ export interface TranslateGroup {
  *  人类消息是剥掉开头 @GenkiAI 之后的那段；tool / system / run / ask / answer 这些提示行没有。 */
 export function translateTextsOf(m: ChatMessage): string[] {
   if (m.kind !== "text") return [];
-  if (!isAiAuthorId(m.authorId)) return [stripLeadingGenkiAIMention(m.text)];
+  if (!isAiAuthorId(m.authorId)) return [stripLegacyAiPrefix(m.text)];
   const parts = readReplyParts(m.meta);
   return partsToolCount(parts) > 0 ? parts.flatMap((p) => (p.t === "text" ? [p.s] : [])) : [m.text];
 }

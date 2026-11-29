@@ -128,7 +128,7 @@ export interface StudioConfig {
   reviewModel: string;
   /** Review 的实例默认 effort（项目可覆盖）。 */
   reviewEffort: string;
-  /** Chat 对话助手（@GenkiAI 需求确认 + 归纳）的模型 / Effort（cron 席也取这一格；缺省 xhigh） */
+  /** Chat 对话助手（需求确认 + 归纳）的模型 / Effort（cron 席也取这一格；缺省 xhigh） */
   chatModel: string;
   chatEffort: string;
   /** 规划模型：DESIGN 阶段 Gate A 批准后 → Gate C 批准前的会话轮（架构+执行计划）专用 */

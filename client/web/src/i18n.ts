@@ -875,8 +875,8 @@ const en = {
   "rail.sharedMark": "Shared domain: {names}",
   "rail.projectSettings": "Project settings (model / effort)",
   "rail.pin": "Pin",
-  "rail.notifyOn": "Notifications on - click to mute this project (you will still be pinged when someone @-mentions you)",
-  "rail.notifyOff": "Notifications muted - click to unmute. You are still pinged when someone @-mentions you.",
+  "rail.notifyOn": "Notifications on - click to mute this project",
+  "rail.notifyOff": "Notifications muted - click to unmute",
   "rail.unpin": "Unpin",
   /** 席位房静音（2026-09-06）：只挡「该席位回复了」的推送；没有 @ 语义，文案不提点名 */
   "rail.staffNotifyOn": "Notifications on - click to mute this seat's replies",

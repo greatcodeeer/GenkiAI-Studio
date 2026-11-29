@@ -1,6 +1,6 @@
 import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type AnchorHTMLAttributes, type MouseEvent, type ReactElement, type RefObject } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
-import { aideWelcomeLines, aiActiveInRoom, api, attachmentHref, chatFaceOf, DEFAULT_CHAT_ROOM, isAiAuthorId, isAiMention, isMyAide, isPeerContinuation, isPendingChatMessage, isStaffShared, loadOlderMessages, parseStaffRoom, peerSenderName, peerSuggestionOf, isFileLinkForm, projectFileOfLink, projectMembers, replyOutputOnScreen, roomOfMessage, splitMentions, stripLeadingGenkiAIMention, translateGroups, uniqueMentionNames, useActiveProjectStore, useAuthStore, useMinLoading, useMixedLangTeam, useProjectsStore, useSmoothText, useStaffStore, useTeamsStore, useToastStore, useTranslateToggle } from "@genkiai-studio/shared";
+import { aideWelcomeLines, aiActiveInRoom, api, attachmentHref, chatFaceOf, DEFAULT_CHAT_ROOM, isAiAuthorId, isMyAide, isPeerContinuation, isPendingChatMessage, isStaffShared, loadOlderMessages, parseStaffRoom, peerSenderName, peerSuggestionOf, isFileLinkForm, projectFileOfLink, replyOutputOnScreen, roomOfMessage, stripLegacyAiPrefix, translateGroups, useActiveProjectStore, useAuthStore, useMinLoading, useMixedLangTeam, useProjectsStore, useSmoothText, useStaffStore, useToastStore, useTranslateToggle } from "@genkiai-studio/shared";
 import type { AttachmentRef, ChatMessage, TranslateGroup } from "@genkiai-studio/shared";
 import { partsToolCount, readReplyParts, replyGroups, tickerText, toolGroupOpen, type ReplyGroup, type ReplyPart } from "@genkiai-studio/shared/reply-parts";
 import { timeShort } from "../common/ui.js";
@@ -162,15 +162,6 @@ export function MessageList({ onSuggest }: { onSuggest?: (text: string) => void 
   const staffRoomId = projectId ? parseStaffRoom(projectId) : null;
   const staffSeat = useStaffStore((s) => (staffRoomId ? s.staffs.find((x) => x.id === staffRoomId) : undefined));
   // `.msgs` 上的 `staff-room` 类只是「这是席位房」的标记（app.css 里现在没有按它排版的规则；壁纸 2026-10-17 删掉）。
-  // @ 高亮名单：与 Composer 的候选**同一口径**（能 @ 出谁，才会给谁加蓝）。
-  // 在列表顶层算一次往下传，而不是每条消息各算一遍。
-  const project = useProjectsStore((s) => s.projects.find((p) => p.id === projectId));
-  const teams = useTeamsStore((s) => s.teams);
-  const activeTeamId = useTeamsStore((s) => s.activeTeamId);
-  const mentionNames = useMemo(
-    () => uniqueMentionNames(projectMembers(project, teams, activeTeamId).map((m) => m.name)),
-    [activeTeamId, project, teams],
-  );
 
   const scrollRef = useRef<HTMLDivElement>(null);
   // 贴底自动滚。判据只认 ref；改它一律经 setPinnedNow（ref 与 state 同时改），不在渲染时从 state 回写。
@@ -510,7 +501,7 @@ export function MessageList({ onSuggest }: { onSuggest?: (text: string) => void 
         />
       );
     }
-    return <MessageRow key={m.id} m={m} prev={foldPrev(messages, i)} langGroup={langGroups?.get(m.id)} mine={m.authorId === me?.id} mentionNames={mentionNames} enter={enters(m)} />;
+    return <MessageRow key={m.id} m={m} prev={foldPrev(messages, i)} langGroup={langGroups?.get(m.id)} mine={m.authorId === me?.id} enter={enters(m)} />;
   });
   const draftSegment = draft?.turnId ? (assistantTextCounts.get(draft.turnId) ?? 0) : 0;
 
@@ -911,7 +902,7 @@ function usePendingMark(m: ChatMessage): boolean {
 }
 
 // export 仅供渲染冒烟（force-mention-render-smoke）直渲一行断言"气泡里看不到 @GenkiAI"——
-// 判据要的是**渲染输出**，只调 stripLeadingGenkiAIMention 辅助函数证明不了这一层
+// 判据要的是**渲染输出**，只调 stripLegacyAiPrefix 辅助函数证明不了这一层
 // （grade#1 R3 CE：把这里改成直渲 m.text，只测辅助函数的冒烟照绿）。生产渲染路径不变。
 export function MessageRow({
   m,
@@ -919,7 +910,6 @@ export function MessageRow({
   prev,
   langGroup,
   mine,
-  mentionNames,
   enter = false,
 }: {
   m: ChatMessage;
@@ -928,7 +918,6 @@ export function MessageRow({
   /** 这一行所属的翻译组（shared `translateGroups`）；列表之外（渲染冒烟）不传 ⇒ 各翻各的。 */
   langGroup?: TranslateGroup;
   mine: boolean;
-  mentionNames: readonly string[];
   /** 列表稳定之后新到的行才带入场动画（`.msg-row.enter`，挂载时定死）；整批上屏的行不带。 */
   enter?: boolean;
 }) {
@@ -940,7 +929,7 @@ export function MessageRow({
   const text = m.text;
   // 2026-09-21 · 「翻译」按钮只给正文消息（tool / system / run / ask / answer 这些提示行不挂）；
   // 人类消息翻的是剥掉开头 @GenkiAI 之后的那段（与渲染同一份字）
-  const humanBody = m.authorId === "assistant" ? m.text : stripLeadingGenkiAIMention(m.text);
+  const humanBody = m.authorId === "assistant" ? m.text : stripLegacyAiPrefix(m.text);
   // 2026-09-27 Ethan · 连发被折叠的续行跟着头部那一行的钮一起翻（整组共用一颗），自己不挂
   const lang = useTranslateToggle(m.projectId, m.kind === "text" ? [humanBody] : [], langGroup);
   const langAnchor = useTranslateAnchor(lang.on, langGroup?.source ?? (m.kind === "text" ? humanBody : ""));
@@ -1002,7 +991,7 @@ export function MessageRow({
       {isAssistant ? (
         <Markdown text={lang.tr(text)} />
       ) : (
-        <PlainText text={humanText} names={mentionNames} />
+        <PlainText text={humanText} />
       )}
     </div>
   );
@@ -1165,26 +1154,7 @@ function iconFor(icon: NoticeIcon) {
   }
 }
 
-/**
- * 普通文本 + @提及低调高亮（聊天软件式）。
- *
- * **只有命中真实成员的 @ 才加蓝**。原先是 `text.split(/(@[\w一-龥·-]+)/g)` —— 谁都不认，
- * 只要 `@` 后跟着字母就上色，于是邮箱 `someone@gmail.com` 里的 `@gmail` 也被染蓝（用户实测报的）。
- * 判据搬进 `shared/composer.ts` 的 `splitMentions`（成员名单最长匹配；输入框自 2026-09-17 起不再补人名，见 auto-input.ts）。
- */
-function PlainText({ text, names }: { text: string; names: readonly string[] }) {
-  const parts = splitMentions(text, names);
-  return (
-    <span style={{ whiteSpace: "pre-wrap" }}>
-      {parts.map((p, i) =>
-        p.mention ? (
-          <span key={i} className={`mention ${isAiMention(p.text) ? "ai" : ""}`}>
-            {p.text}
-          </span>
-        ) : (
-          p.text
-        ),
-      )}
-    </span>
-  );
+/** 人类消息的普通文本：原样显示（保留换行）。@ 人物功能已移除，`@名字` 不再高亮（2026-11-29 Ethan）。 */
+function PlainText({ text }: { text: string }) {
+  return <span style={{ whiteSpace: "pre-wrap" }}>{text}</span>;
 }

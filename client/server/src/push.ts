@@ -13,8 +13,8 @@
  *
  * notifyProject() fans a note out to every device of every
  * visible user **who has not muted the project** — the canonical recipient set
- * is `db.pushTargetsForProject()` (T14). Per-user `notifyUsers()` deliberately
- * bypasses mute: that is the "someone @-mentioned you" channel.
+ * is `db.pushTargetsForProject()` (T14). Per-user `notifyUsers()` does not check
+ * project mute: its callers pick the exact recipients (Assistant-room asks, staff replies).
  *
  * Dual environment: a token is either production (App Store / TestFlight / ad-hoc)
  * or sandbox (a dev-signed build installed straight to a device). We can't tell
@@ -450,11 +450,9 @@ export class PushService {
     void this.dispatch(projectId, note).catch((err) => log.warn("push dispatch failed", { err: err instanceof Error ? err.message : String(err) }));
   }
 
-  /** 按人投递（人类 @ 提及）——只发被点名那几个人的设备，不做项目广播。
-   *  **刻意不过滤项目静音**：静音挡的是项目级广播噪音，「有人 @ 你」是点名通道，
-   *  用户拍板保留（静音 = 降噪，不是失联）。若将来给 notifyUsers 加了别的用途，
-   *  那个调用方需要自己决定要不要按静音过滤。
-   *  可见性由调用方保证（ws-hub 从 usersForProject 里映射目标）；这里只认 userIds。
+  /** 按人投递 —— 只发给调用方指定的那几个人的设备，不做项目广播。
+   *  **不过滤项目静音**：要不要按静音过滤由调用方决定（Assistant 房的卡与回复由调用方减掉静音）。
+   *  可见性也由调用方保证；这里只认 userIds。
    *  载荷仍走 buildProjectPushPayload：自定义数据必须在顶层 `body`，
    *  否则 iOS 上 content.data 恒 undefined、点推送不跳转（bugfind #1 @ c194d01）。 */
   notifyUsers(userIds: readonly string[], projectId: string, note: PushNote): void {

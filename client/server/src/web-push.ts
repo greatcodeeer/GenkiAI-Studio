@@ -88,10 +88,8 @@ export class WebPushService {
     void this.fanout(subs, this.payloadOf(note, projectId)).catch((err) => log.warn("web push dispatch failed", { err: err instanceof Error ? err.message : String(err) }));
   }
 
-  /** 按人投递（人类 @ 提及）——**刻意不过滤项目静音**（与 APNs notifyUsers 同口径：
-   *  静音只挡项目级广播，点名找你照常送）。只发被点名那几个人的浏览器订阅，与 APNs
-   *  `PushService.notifyUsers` 同扇出面、同 PushNote，两通道内容一致。
-   *  可见性由调用方保证（ws-hub 从 usersForProject 里映射目标）。 */
+  /** 按人投递 —— 不过滤项目静音（与 APNs notifyUsers 同口径，静音由调用方决定）。只发调用方指定的那几个人的
+   *  浏览器订阅，与 APNs `PushService.notifyUsers` 同扇出面、同 PushNote，两通道内容一致。可见性由调用方保证。 */
   notifyUsers(userIds: readonly string[], projectId: string, note: PushNote): void {
     if (userIds.length === 0) return;
     const subs = [...new Set(userIds)].flatMap((uid) => this.db.webPushForUser(uid));

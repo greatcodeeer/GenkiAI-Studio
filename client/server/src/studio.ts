@@ -933,7 +933,6 @@ async function main(): Promise<void> {
     db,
     persistMessage: hub.storeMessage,
     publishMessage: hub.publishStoredMessage,
-    onMaterialized: hub.replayMentionSideEffects,
     onChanged: hub.broadcastChatPending,
     // 2026-10-28 · 演示用户的持有消息：每日 AI 预算用完后不再起轮（demo-user.ts）
     // T350 review#55 [1] · 作者此刻已经进不了这间房（被移出团队、Assistant 取消共享、账号没了）⇒ 压着的那条不放出来起轮
@@ -1189,7 +1188,7 @@ async function main(): Promise<void> {
   });
   assistant.reconcileInterruptedReads(registry.list().map((record) => record.id));
 
-  // 非 maintain 阶段的 @GenkiAI → 引擎轮（DESIGN=Plan 模型 / DEVELOP..DEPLOY=Dev 模型；
+  // 非 maintain 阶段的人类消息 → 引擎轮（DESIGN=Plan 模型 / DEVELOP..DEPLOY=Dev 模型；
   // DEVELOP 附带 plan drive 续航链）
   engineChat = new EngineChatRouter({
     notifyIdOf,
