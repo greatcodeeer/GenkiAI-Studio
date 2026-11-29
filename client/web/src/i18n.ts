@@ -1459,6 +1459,7 @@ const en = {
   "run.rootApprovalsGroup": "ROOT APPROVALS",
   "run.rootApprovalsEmpty": "No active root approvals for this project. When the AI asks to run a command as root, an approval card is sent to the owner.",
   "run.rootApprovalsPending": "{n} root request(s) waiting for an answer",
+  "run.rootApprovalsLoadFailed": "Could not load root approvals. Trying again every 30 seconds.",
   "run.rootApprovalOnce": "Once",
   "run.rootApproval1h": "This project · 1 hour",
   "run.rootApproval1d": "This project · 1 day",

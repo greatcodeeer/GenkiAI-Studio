@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { AI_GATEWAY_PRICING_URL, aiBillingTopUpUrl, aiBillingCreditsLabel, api, beginCliAccountAdd, beginCliAccountSignin, chooseAiBilling, cliAccountDisplayName, cliAccountRowName, cliAccountSignedIn, confirmDialog, formatClaudeEffortLabel, refreshAiBillingUsage, refreshMeta, runCliAccountAction, statusDataPending, switchClaudeAccount, useActiveProjectStore, useAiBillingStore, useAuthStore, useCliLoginFlowStore, useConnectionStore, useProjectsStore } from "@genkiai-studio/shared";
+import { AI_GATEWAY_PRICING_URL, aiBillingTopUpUrl, aiBillingCreditsLabel, api, beginCliAccountAdd, beginCliAccountSignin, chooseAiBilling, cliAccountDisplayName, cliAccountRowName, cliAccountSignedIn, confirmDialog, formatClaudeEffortLabel, issueTargetProjectId, refreshAiBillingUsage, refreshMeta, runCliAccountAction, statusDataPending, switchClaudeAccount, useActiveProjectStore, useAiBillingStore, useAuthStore, useCliLoginFlowStore, useConnectionStore, useProjectsStore } from "@genkiai-studio/shared";
 import type { AiBillingMeta, AiBillingMode, BgTask, ClaudeAccountsMeta, ClaudeAccountView, CliAccountProvider, CliAccountQuota, CliAccountsMeta, CliAccountView, CliProviderAccountsMeta, CliUsageProjectRow, SeatRootGrantView, SeatRootOverview } from "@genkiai-studio/shared";
 import { elapsedLabel } from "../common/ui.js";
 import { IcoActivity, IcoRefreshCw, IcoSettingsCog } from "../common/icons.js";
@@ -16,6 +16,8 @@ export function RunStatusPanel() {
   const bgTasks = useActiveProjectStore((s) => s.bgTasks);
   const session = useActiveProjectStore((s) => s.session);
   const projectId = useActiveProjectStore((s) => s.projectId);
+  // ROOT APPROVALS 读的项目：项目房 = 本房；席位房 = 跟随的项目（没有 ⇒ 不出这张卡）。席位房的房间 id 不是项目 id，拿它去读服务端回 404
+  const rootProjectId = useActiveProjectStore(issueTargetProjectId);
   const serviceRestart = useActiveProjectStore((s) => s.serviceRestart);
   const projectLoading = useActiveProjectStore((s) => s.loading);
   // B25 · snapshot 未落地时整个面板体走加载指示（panel-head 的连接态照常显示）——
@@ -162,7 +164,7 @@ export function RunStatusPanel() {
           )}
           <UsageProjectsBlock rows={meta?.cliUsage?.projects} channel={meta?.cliUsage?.projectsChannel ?? "subscription"} />
         </StatusCard>
-        {user?.role === "owner" && projectId ? <RootApprovalsBlock projectId={projectId} now={now} /> : null}
+        {user?.role === "owner" && rootProjectId ? <RootApprovalsBlock projectId={rootProjectId} now={now} /> : null}
         {/* 2026-10-25 · AI 计费方式（API KEY / Subscription）：服务端给了 aiBilling 才画；owner 在这里随时切、看剩余额度。
             Ethan 10-26：CLI 账号配置归在 Subscription 栏下 —— 有 aiBilling 时独立的 CLI ACCOUNTS 卡不再画；老服务端（没有 aiBilling）照旧独立一卡。 */}
         {meta?.aiBilling ? (
@@ -694,7 +696,8 @@ function IcoAcctAdd({ size = 16 }: { size?: number }) {
 
 /**
  * 席位 root 通道的放行（2026-09-25 决议 38）：这个项目生效中的放行（时间窗 / 未用的一次性）+ 最近的 root 请求。
- * 数据从 `/api/seat-root?projectId=` 拉，每 30 s 一次（放行是分钟级的事，不走 WS）；owner 之外的人服务端回 403 ⇒ 整块不出。
+ * 数据从 `/api/seat-root?projectId=` 拉，每 30 s 一次（放行是分钟级的事，不走 WS）；owner 之外的人服务端回 403、没有这个项目回 404 ⇒ 整块不出；
+ * 还没数据时别的失败 ⇒ 说一句读不到（不留菊花）。项目 = `issueTargetProjectId`：席位房读它跟随的项目（房间 id 不是项目 id）。
  * 撤销走 confirmDialog（和账号块同一套），撤了下一次 root 请求会重新弹卡。
  */
 const ROOT_APPROVALS_POLL_MS = 30_000;
@@ -711,18 +714,30 @@ function RootApprovalsBlock({ projectId, now }: { projectId: string; now: number
   const [busy, setBusy] = useState<string | null>(null);
   const [auditOpen, setAuditOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // 还没读到过这个项目的数据时读失败（非 403/404）⇒ 说一句读不到，不留菊花；30 s 的轮询照常，下一次读到就换成数据
+  const [loadFailed, setLoadFailed] = useState(false);
+  const projectRef = useRef(projectId);
+  projectRef.current = projectId;
   const load = async (): Promise<void> => {
+    const pid = projectId;
     try {
-      const out = await api.getSeatRoot(projectId);
+      const out = await api.getSeatRoot(pid);
+      if (projectRef.current !== pid) return;
       setData(out);
       setHidden(false);
+      setLoadFailed(false);
     } catch (err) {
-      // 403 = 不是 owner / Admin 组 ⇒ 这块对这个人不存在；其它错误留上一份数据不闪。
-      if ((err as { status?: number } | null)?.status === 403) setHidden(true);
+      if (projectRef.current !== pid) return;
+      // 403 = 不是 Space owner ⇒ 这块对这个人不存在；404 = 没有这个项目 ⇒ 也不出；其它错误：有上一份数据就留着不闪，没有就说读不到
+      const status = (err as { status?: number } | null)?.status;
+      if (status === 403 || status === 404) setHidden(true);
+      else setLoadFailed(true);
     }
   };
   useEffect(() => {
+    // 换项目不解开隐藏（同 iOS `RootApprovals`）：新项目读成功才解开
     setData(null);
+    setLoadFailed(false);
     void load();
     const timer = setInterval(() => void load(), ROOT_APPROVALS_POLL_MS);
     return () => clearInterval(timer);
@@ -755,7 +770,7 @@ function RootApprovalsBlock({ projectId, now }: { projectId: string; now: number
     <StatusCard title={t("run.rootApprovalsGroup")}>
       {data && data.pending > 0 ? <div className="claude-account-note">{t("run.rootApprovalsPending", { n: data.pending })}</div> : null}
       {!data ? (
-        <Loading />
+        loadFailed ? <div className="claude-account-note">{t("run.rootApprovalsLoadFailed")}</div> : <Loading />
       ) : grants.length === 0 ? (
         <div className="claude-account-note">{t("run.rootApprovalsEmpty")}</div>
       ) : (
