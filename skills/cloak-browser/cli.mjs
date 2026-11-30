@@ -30,6 +30,7 @@ import {
   attachSession,
   navigate,
   captureScreenshot,
+  FULL_PAGE_BUDGET_MS,
   runStep,
   evalValue,
   sanitizeSeed,
@@ -179,6 +180,7 @@ function stepBudgetMs(step) {
     declared =
       typeof w.ms === "number" ? w.ms : typeof w.timeout === "number" ? w.timeout : 10000;
   }
+  if (step.screenshot && step.screenshot.fullPage) declared = FULL_PAGE_BUDGET_MS; // taken in strips (cdp.mjs captureScreenshot)
   return declared + 10000; // margin for connect/attach/eval overhead
 }
 
@@ -234,7 +236,8 @@ async function runFetch(args) {
   const screenshotPath =
     args.screenshot || (format === "screenshot" ? `/tmp/cloak-${Date.now()}.png` : null);
 
-  armWatchdog(navTimeout + waitMs + 15000, "fetch");
+  // a full-page shot is taken in strips (cdp.mjs captureScreenshot): give it its own budget on top
+  armWatchdog(navTimeout + waitMs + 15000 + (format === "screenshot" && fullPage ? FULL_PAGE_BUDGET_MS : 0), "fetch");
   console.error(
     `[cloak] id="${id}" format=${format} lan=${lan} egress=${proxy?.label ?? "direct"} mobile=${mobile}` +
       `${viewport ? ` viewport=${viewport.width}x${viewport.height}` : ""} -> ${navUrl}`

@@ -976,7 +976,7 @@ async function main(): Promise<void> {
     phaseStateOf: (record) => phase.stateOf(record),
     // 轮外收尾（后台任务完成的 CLI 自发总结）回灌 plan-drive 续跑判定——轮外通道的
     // PLAN_CONTINUE 此前无人消费，续跑链静默断（2026-07-20 bugfind #1 根因修复）
-    onOutOfTurnSettled: (record, tail) => engineChat?.onOutOfTurnSettled(record, tail),
+    onOutOfTurnSettled: (record, tail, turnId) => engineChat?.onOutOfTurnSettled(record, tail, turnId),
     // B22：「已接单」灯的第二事实源——Auto-Run 运行态期间 drain 不挂锁 waiter（挂了就是
     // 阶段间隙插队），queued 章改由 mention 的排队/持有事实维持
     externalQueued: (projectId) => engineChat?.hasQueued(projectId) ?? false,

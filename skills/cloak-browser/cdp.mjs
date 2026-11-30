@@ -43,6 +43,7 @@ import { readFileSync, statSync } from "node:fs";
 import { mkdir, writeFile, readFile, rm, stat } from "node:fs/promises";
 import { dirname } from "node:path";
 import { bindBrowserState, brokerBrowserState, persistsState } from "./browser-state.mjs";
+import { PngStripJoiner, pngSize } from "./png.mjs";
 
 if (typeof globalThis.WebSocket !== "function") {
   throw new Error(`cloak-browser needs Node >= 22 (built-in WebSocket); running ${process.version}`);
@@ -818,25 +819,93 @@ export async function navigate(ctx, url, { timeout = 30000, settle = 600 } = {})
 
 // --- screenshots ---------------------------------------------------------------------
 
+// The cloak backend drops the CDP connection (WebSocket close 1006 ⇒ `session_gone`) when one message is larger than
+// about 4 MiB. Measured 2026-11-30 on a 390x8968 CSS px page at mobile DPR 3: a PNG of 1170x21000 px (4.0 MB base64)
+// passed, 1170x22500 px failed, and a JPEG of 1170x26700 px (1.9 MB) passed, so the limit is the message size. A
+// full-page shot is therefore taken in strips and joined into one PNG (png.mjs PngStripJoiner).
+// A strip is bounded by its worst case, not by a typical page: an incompressible RGBA strip is 4 bytes a pixel plus a
+// filter byte a row, and base64 adds a third. 700,000 px ⇒ about 2.8 MB of PNG ⇒ 3.74 MB in the message.
+export const STRIP_MAX_PIXELS = 700_000;
+// About 115 strips. With the per-strip time measured on walle this fits FULL_PAGE_BUDGET_MS, which the CLI adds to its
+// watchdog for a full-page shot (fetch, and a flow or step screenshot with fullPage).
+export const FULL_PAGE_MAX_PIXELS = 80_000_000;
+export const FULL_PAGE_BUDGET_MS = 90_000;
+
+async function capturePng(cdp, sessionId, clip) {
+  const shot = await cdp.send(
+    "Page.captureScreenshot",
+    { format: "png", ...(clip ? { captureBeyondViewport: true, clip } : {}) },
+    sessionId
+  );
+  return Buffer.from(shot.data, "base64");
+}
+
 export async function captureScreenshot(ctx, { name, fullPage = false, path } = {}) {
   const { cdp, sessionId } = ctx;
-  let clip;
+  let buf;
+  let strips = 1;
   if (fullPage) {
     const m = await cdp.send("Page.getLayoutMetrics", {}, sessionId);
     const cs = m.cssContentSize || m.contentSize;
-    clip = { x: 0, y: 0, width: cs.width, height: cs.height, scale: 1 };
+    const total = Math.max(1, Math.ceil(cs.height));
+    const width = Math.max(1, Math.ceil(cs.width));
+    const refuse = (px, scale) => {
+      throw new CloakError(
+        "failed",
+        `full-page screenshot refused: the page is ${width}x${total} CSS px at ${scale} device px per CSS px ` +
+          `(${Math.ceil(px / 1e6)} Mpx, limit ${FULL_PAGE_MAX_PIXELS / 1e6} Mpx). Take a first-screen shot, or scroll and shoot parts.`
+      );
+    };
+    // Each strip is its own beyond-viewport capture. Chrome renders it without changing the page's layout viewport, so
+    // a 100vh section keeps the viewport height and the content below it stays (measured 2026-11-30: strips equal a
+    // single beyond-viewport shot). Resizing the view to the whole page instead stretched such a section over the
+    // page and cut everything under it.
+    // The scale is measured, never assumed (page zoom and the capture surface can differ from devicePixelRatio):
+    //  1. a tiny probe of at most 32x32 CSS px gives a rough scale (10 % margin for its rounding), whatever the scale is;
+    //  2. a page that fits one strip at the rough scale is one capture;
+    //  3. else a full-width calibration strip, bounded with the rough scale, gives the exact scale from its width.
+    // Strips then start and end on whole device-pixel rows: their CSS height is a multiple of the smallest q with
+    // scale*q whole (1 at DPR 1, 2 or 3; 8 at 2.625). Chrome rounds the y and the height of a fractional clip
+    // separately, which dropped a row at each seam (measured 2026-11-30). With no such q within the budget (an odd
+    // zoom such as 110 %), strips use whole CSS rows and a seam can be one device row off: a known limit.
+    const pw = Math.min(width, 32);
+    const ph = Math.min(total, 32);
+    const tiny = pngSize(await capturePng(cdp, sessionId, { x: 0, y: 0, width: pw, height: ph, scale: 1 }));
+    const est = Math.max(tiny.width / pw, tiny.height / ph);
+    const rough = est * 1.1;
+    // the page limit is checked on the measured scale, before any capture bigger than the probe (a reported ratio can be too high or too low)
+    if (width * total * est * est > FULL_PAGE_MAX_PIXELS) refuse(width * total * est * est, est);
+    if (width * total * rough * rough <= STRIP_MAX_PIXELS) {
+      buf = await capturePng(cdp, sessionId, { x: 0, y: 0, width, height: total, scale: 1 });
+    } else {
+      // the calibration strip needs only a 2 % margin: a 32 px probe rounds by at most 1.6 %
+      const calRows = Math.floor(STRIP_MAX_PIXELS / (width * est * est * 1.04));
+      if (calRows < 1) refuse(width * total * est * est, est); // not even one full-width row fits a message
+      const cal = pngSize(await capturePng(cdp, sessionId, { x: 0, y: 0, width, height: Math.min(total, calRows, 8), scale: 1 }));
+      const scale = cal.width / width;
+      if (cal.width * Math.round(total * scale) > FULL_PAGE_MAX_PIXELS) refuse(cal.width * Math.round(total * scale), scale);
+      const whole = (v) => Math.abs(v - Math.round(v)) < 1e-6;
+      let q = 1;
+      while (q < 64 && !whole(scale * q)) q += 1;
+      if (!whole(scale * q) || q * scale * cal.width > STRIP_MAX_PIXELS) q = 1;
+      const stripCss = Math.max(1, Math.floor(STRIP_MAX_PIXELS / (cal.width * scale) / q) * q);
+      const joiner = new PngStripJoiner();
+      for (let y = 0; y < total; y += stripCss) {
+        const h = Math.min(stripCss, total - y);
+        // every row the browser returns is kept: on the exact grid a strip is exactly h*scale rows
+        await joiner.push(await capturePng(cdp, sessionId, { x: 0, y, width, height: h, scale: 1 }));
+      }
+      strips = joiner.count;
+      buf = await joiner.finish();
+    }
+  } else {
+    buf = await capturePng(cdp, sessionId, null);
   }
-  const shot = await cdp.send(
-    "Page.captureScreenshot",
-    { format: "png", captureBeyondViewport: fullPage, ...(clip ? { clip } : {}) },
-    sessionId
-  );
-  const buf = Buffer.from(shot.data, "base64");
   const safe = String(name || `shot-${Date.now()}`).replace(/[^a-z0-9_.-]+/gi, "-");
   const out = path || `${SHOTS_DIR}/${safe}.png`;
   await mkdir(dirname(out), { recursive: true });
   await writeFile(out, buf);
-  return { path: out, bytes: buf.length };
+  return { path: out, bytes: buf.length, strips };
 }
 
 // --- single-step executor ------------------------------------------------------------

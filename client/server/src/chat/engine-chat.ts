@@ -192,8 +192,10 @@ export class EngineChatRouter {
   /** Auto-Run 运行期间落定的 plan-drive 轮外续航尾巴（review#1(B22) major）：生产者在调
    *  onOutOfTurnSettled 前已把 pushTail 清空，直接 return 就是把链静默丢掉——存这儿，
    *  run 收尾由 onRunSettled 重走全套守卫续跑。同一 run 内多次落定取最后一条（链是线性的）。
-   *  与 pending/draining 同为内存态：重启即弃，与 pushTail 本身的生命周期一致。 */
-  private deferredPush = new Map<string, string>();
+   *  与 pending/draining 同为内存态：重启即弃，与 pushTail 本身的生命周期一致。
+   *  turnId = 起这条轮外序列的那一轮（project-session 的 lastTurnId），dueAt = 轮外序列落定的时刻：续航链撞上限那一行
+   *  要报起链轮，chainMs 也从这一刻算起（推迟的等待算在里面）。 */
+  private deferredPush = new Map<string, { tail: string; turnId: string | null; dueAt: number }>();
   /** 2026-09-16 · 在途的可并入轮（runLiveTurn 登记 / 收尾注销；聊天起的前台轮 + 前台 plan 续航轮）：`canAbsorb` 与 `absorbIntoTurn` 只认这张表。 */
   private live = new Map<string, LiveEngineChatTurn>();
   /** 2026-10-10 · 本轮起轮帧给过邮箱段的项目（makePrompt 记、runLiveTurn 收尾清）：并入别人的话撤发起人时据此补一句「邮箱收回」。 */
@@ -518,7 +520,7 @@ export class EngineChatRouter {
    *  （B22：不插队也不失约）。接线在 main.ts 的 broadcastRun 钩子：run 状态每次广播后
    *  复查非活跃即调本方法；无积压/暂停中是 no-op，run 启动的广播（active）根本走不到这里。 */
   onRunSettled(record: ProjectRecord): void {
-    const tail = this.deferredPush.get(record.id);
+    const deferred = this.deferredPush.get(record.id);
     this.deferredPush.delete(record.id);
     // 2026-09-26（chat-queue 冒烟用例 15 改用 Auto-Run 造持有窗口后现形）：main / maintain 项目的 held 批次归对话
     // 助手（`ChatAssistant.onRunSettled` 同一钩子紧随其后、一条一轮投递）。本方法从前不看路由就 kick ⇒ `drain` 第一
@@ -535,10 +537,10 @@ export class EngineChatRouter {
       this.kick(record);
       return;
     }
-    if (tail) {
+    if (deferred) {
       // 被推迟的续航链：重走 onOutOfTurnSettled 全套守卫（runActive 此刻已假；phase 切出
       // develop / 助手占道等其余条件照旧把关，不因为推迟过就享受特权）
-      this.onOutOfTurnSettled(record, tail);
+      this.onOutOfTurnSettled(record, deferred.tail, deferred.turnId, deferred.dueAt);
     }
   }
 
@@ -801,7 +803,7 @@ export class EngineChatRouter {
       };
       // 2026-09-16 · 登记在途的聊天起前台轮：tryHold / absorbIntoTurn 只认这张表（2026-10-07 起续航链的每一轮同样登记，
       // 见 drivePlanChain）。turnId 由 runExclusive 的 onTurnStarted 回填，之前的窄窗一律持有。
-      const { text, absorbedAskers } = await this.runLiveTurn(
+      const { text, absorbedAskers, turnId: startTurnId, endedAt: startEndedAt } = await this.runLiveTurn(
         record,
         makePrompt,
         { get: () => attribution, set: (next) => (attribution = next) },
@@ -855,7 +857,9 @@ export class EngineChatRouter {
       // plan drive 续航链（planDrive 时跑到链 settle，返回最后一轮文本）。链里哪一轮并入了别人的话，那一轮收尾就推给他们
       // （推那一轮的回复），不等整条链 —— 链可能跑几个小时（review 第 18 轮）；起链的人照旧等链收尾那一推
       if (planDrive) this.notifyAbsorbed(record, text, attribution.origin, absorbedOthers);
-      const finalText = planDrive ? await this.drivePlanChain(record, text, directive, attribution, turnRoom, clockPerson, askerIds) : text;
+      const finalText = planDrive
+        ? await this.drivePlanChain(record, text, directive, attribution, turnRoom, clockPerson, askerIds, { origin: "foreground", turnId: startTurnId, dueAt: startEndedAt })
+        : text;
       // engine-chat 回合收尾推送（T5）：每轮收尾一次（非每续跑轮，防 plan-drive
       // 刷屏），tab:"chat" 双通道。结构性只推 engine-chat——orchestrator phase 走独立
       // runExclusive 从不进 drain；前台静音是 iOS 行为（GenkiCore `SystemPush` / `PushRules`；web 没有：client/web/public/sw.js 无条件展示）。
@@ -897,9 +901,14 @@ export class EngineChatRouter {
     clockPerson: ClockPerson | null = null,
     /** 起链那一轮的提问人：等整条链收尾那一推。续航轮里并入的其他人在那一轮收尾就推（notifyAbsorbed）。 */
     starters: readonly string[] = [],
+    /** 起链的入口（drain 的前台链 / 轮外收尾续跑链）、起链那一轮的 turnId 与链该开始的时刻（前台：起链轮收尾；
+     *  轮外：轮外序列落定，Auto-Run 期间推迟的等待算在里面）：撞上限那一行报它们。 */
+    start: { origin: "foreground" | "out-of-turn"; turnId: string | null; dueAt: number } = { origin: "foreground", turnId: null, dueAt: Date.now() },
   ): Promise<string> {
     let round = 0;
     let tail = initialTail;
+    let lastTurnId = start.turnId; // 最后真起过的那一轮
+    let stopped = false; // 某一轮没回成（失败 / 打断 / 引擎锁）：链停在那里，不是撞上限
     // 2026-10-07 Ethan 拍板：前台链（带页）的续航轮同样登记在途轮（判据仍只在 canAbsorb）—— 期间补充的话当场并进这一轮、
     // 本轮回复一起答，链照常按 PLAN_CONTINUE 续。归属整条链共用一份：别人的话并进来撤掉的云浏览器发起人，后面几轮也不再带。
     // 轮外续跑链不带页，runLiveTurn 不登记：话照旧持有，链在这一轮收尾后让位。
@@ -926,12 +935,34 @@ export class EngineChatRouter {
         { get: () => attr, set: (a) => (attr = a) },
         room ? () => room : undefined,
       );
-      if (typeof next.text !== "string") break; // null=收链；ENGINE_LOCKED 同样到此为止（这一轮并入的人不推：没答成）
+      if (next.turnId) lastTurnId = next.turnId;
+      if (typeof next.text !== "string") {
+        stopped = true;
+        break; // null=收链；ENGINE_LOCKED 同样到此为止（这一轮并入的人不推：没答成）
+      }
       this.notifyAbsorbed(record, next.text, attr.origin, next.absorbedAskers.filter((id) => !starters.includes(id)));
       tail = next.text;
     }
-    if (round >= MAX_DRIVE_ROUNDS) {
-      log.warn("plan drive hit round cap", { project: record.id, cap: MAX_DRIVE_ROUNDS });
+    if (round >= MAX_DRIVE_ROUNDS && !stopped) {
+      // 2026-11-30 日志巡检 Bug：这一行是续航链在默认通道里唯一的一行，要读得出是哪条链（起链轮 / 末轮）、跑了多久、
+      // 从哪个入口起的，以及计划是被截断了（末轮仍以 PLAN_CONTINUE 收尾 ⇒ WARN）还是恰好在第 20 轮收住（INFO）。
+      // 第 20 轮没回成（stopped）不算撞上限：那一轮自己有 `engine-chat turn failed` 行。
+      // `origin` = 入口（foreground / out-of-turn，Bug 判据的原词）；起链轮的提问来源另叫 `askOrigin`（聊天起的是 engine-chat，
+      // 定时任务起的是 cron），它在 `engine-chat turn failed` 行上叫 origin。
+      const unfinished = PLAN_CONTINUE_RE.test(tail.trimEnd());
+      const fields = {
+        project: record.id,
+        cap: MAX_DRIVE_ROUNDS,
+        turnId: start.turnId,
+        lastTurnId,
+        rounds: round,
+        chainMs: Date.now() - start.dueAt,
+        unfinished,
+        origin: start.origin,
+        askOrigin: attr.origin,
+      };
+      if (unfinished) log.warn("plan drive hit round cap", fields);
+      else log.info("plan drive hit round cap", fields);
     }
     return tail; // 最后一轮文本 → 收尾推送摘要用
   }
@@ -941,13 +972,13 @@ export class EngineChatRouter {
    *  任务真正收尾的 PLAN_CONTINUE 落在轮外 push 通道，此前只进时间线、不进协议状态机
    *  ——标记发了没人听。这里把轮外通道纳入同一协议：轮外序列终结时对累计文本做同一
    *  尾判，全部守卫通过才补 kick 续航链（条件/round cap 与前台链同源 drivePlanChain）。 */
-  onOutOfTurnSettled(record: ProjectRecord, tail: string): void {
+  onOutOfTurnSettled(record: ProjectRecord, tail: string, turnId: string | null = null, dueAt: number = Date.now()): void {
     if (!PLAN_CONTINUE_RE.test(tail.trimEnd())) return; // 无标记：轮外推送照旧只是时间线消息
     if (!this.routesToEngine(record) || this.deps.phaseOf(record) !== "develop") return; // plan drive 只属 DEVELOP
     if (this.deps.runActive?.(record.id)) {
       // Auto-Run 运行态：续航链不插队，但也**不丢**（review#1(B22) major：pushTail 已被生产者
       // 清空，直接 return = 链静默蒸发）。存 tail，run 收尾 onRunSettled 重走本方法全套守卫。
-      this.deferredPush.set(record.id, tail);
+      this.deferredPush.set(record.id, { tail, turnId, dueAt });
       return;
     }
     if (this.deps.assistantBusy?.(record.id)) return; // 助手全权限轮在场：不抢引擎道
@@ -956,16 +987,16 @@ export class EngineChatRouter {
     if (this.pending.has(record.id) || this.heldOf(record.id).length > 0) return; // 人话排队：人优先
     // 同步段占旗后才起异步链——与 tryHold/kick 的空闲判定原子互斥（单线程，无 await 间隙）
     this.draining.add(record.id);
-    void this.driveFromPush(record, tail);
+    void this.driveFromPush(record, tail, turnId, dueAt);
   }
 
-  private async driveFromPush(record: ProjectRecord, tail: string): Promise<void> {
+  private async driveFromPush(record: ProjectRecord, tail: string, turnId: string | null, dueAt: number): Promise<void> {
     try {
       // directive 置空：原 @ 的语言指示已随前台轮消化，续跑轮语言由 PLAN/项目上下文决定。
       // attribution 同理只剩 `engine-chat`：起链那一轮已经结束，它的 label（谁发的 / 哪个定时
       // 任务）随轮消失了 —— 宁可少说一句，也不要在这里瞎猜一个来源。
       // 不带页 ⇒ 续航轮落 task 页、不可并入（见 runLiveTurn），链本身也就没有要推的人。
-      await this.drivePlanChain(record, tail, "", { origin: "engine-chat" });
+      await this.drivePlanChain(record, tail, "", { origin: "engine-chat" }, undefined, null, [], { origin: "out-of-turn", turnId, dueAt });
     } finally {
       this.draining.delete(record.id);
     }
@@ -1020,8 +1051,13 @@ export class EngineChatRouter {
     prompt: string | (() => string | null),
     attr: { get: () => AskAttribution & BrowserBound; set: (next: AskAttribution & BrowserBound) => void },
     room?: () => string,
-  ): Promise<{ text: string | null | typeof ENGINE_LOCKED; absorbedAskers: string[] }> {
-    if (!room) return { text: await this.runEngineChatTurn(record, prompt, attr.get), absorbedAskers: [] };
+  ): Promise<{ text: string | null | typeof ENGINE_LOCKED; absorbedAskers: string[]; turnId: string | null; endedAt: number }> {
+    // turnId = 这一轮（复活过则是复活轮）真起过的 id；没起成为 null。endedAt = 这一轮收尾的时刻（在等 Codex 回执结算之前）
+    const seen = { turnId: null as string | null };
+    if (!room) {
+      const text = await this.runEngineChatTurn(record, prompt, attr.get, undefined, undefined, seen);
+      return { text, absorbedAskers: [], turnId: seen.turnId, endedAt: Date.now() };
+    }
     const live: LiveEngineChatTurn = {
       turnId: null,
       room,
@@ -1041,9 +1077,10 @@ export class EngineChatRouter {
     };
     this.live.set(record.id, live);
     try {
-      const text = await this.runEngineChatTurn(record, prompt, attr.get, room, live);
+      const text = await this.runEngineChatTurn(record, prompt, attr.get, room, live, seen);
+      const endedAt = Date.now();
       if (live.pendingAppend) await live.pendingAppend;
-      return { text, absorbedAskers: live.absorbedAskers };
+      return { text, absorbedAskers: live.absorbedAskers, turnId: seen.turnId, endedAt };
     } finally {
       this.live.delete(record.id);
       this.mailOffered.delete(record.id);
@@ -1057,6 +1094,8 @@ export class EngineChatRouter {
     room?: () => string,
     /** 2026-09-16 · 在途轮登记（drain 主线那一轮与前台 plan 续航轮都经 runLiveTurn 传；不传 = 不可并入）：起轮回填 turnId。 */
     live?: LiveEngineChatTurn,
+    /** 起轮回填的 turnId 交给调用方（plan drive 续航链撞上限那一行要报起链轮与末轮）。 */
+    seen?: { turnId: string | null },
   ): Promise<string | null | typeof ENGINE_LOCKED> {
     // T171 · 失败行要说得出「是谁的哪一轮、跑了多久」。三样都是**现成的**，此前一样没取：
     //  · turnId —— `runExclusive` 自带 `onTurnStarted` 回调（纯观测，不改控制流）；
@@ -1073,6 +1112,7 @@ export class EngineChatRouter {
         onTurnStarted: (id) => {
           turnId = id;
           if (live) live.turnId = id;
+          if (seen) seen.turnId = id;
         },
       });
     } catch (err) {
@@ -1132,6 +1172,7 @@ export class EngineChatRouter {
             onTurnStarted: (id) => {
               turnId = id;
               if (live) live.turnId = id; // 复活轮同样是聊天起的前台轮：照样可并入
+              if (seen) seen.turnId = id;
             },
           },
         );

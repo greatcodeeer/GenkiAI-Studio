@@ -485,7 +485,7 @@ export interface SessionDeps {
   /** 轮外序列终结（后台任务完成后 CLI 自发收尾等）：上报本序列累计的助手可见文本。
    *  plan-drive 据此补做 PLAN_CONTINUE 续跑判定——轮外通道此前只落时间线、不进协议
    *  状态机，任务收尾标记发了没人听，续跑链静默断（2026-07-20 bugfind #1 根因）。 */
-  onOutOfTurnSettled?: (record: ProjectRecord, tail: string) => void;
+  onOutOfTurnSettled?: (record: ProjectRecord, tail: string, turnId: string | null) => void;
   /** init 帧报出 MCP 缺席时（被 config 跳过 / 起不来 / CLI 没提它）。
    *  聊天播报由本模块自己做；这条是给编排器把它记进当前 item 的 runLog。 */
   onMcpProblems?: (record: ProjectRecord, problems: readonly McpProblem[]) => void;
@@ -2532,7 +2532,10 @@ export class ProjectSessionManager {
         // （plan drive 的唯一合法来源）的轮外收尾才进续跑判定——Auto-Run/review/
         // phase 校正轮的轮外 PLAN_CONTINUE 一律不触发（review#1 major @ dd97acd）
         if (s.lastTurnOrigin !== "engine-chat") return;
-        if (tail) this.deps.onOutOfTurnSettled?.(s.record, tail);
+        // turnId = 起这条轮外序列的那一轮（同一句归属口径）：续航链撞上限那一行报它。
+        // 已知局限（T363 review #1 [3]）：后台任务跑着时又起过一轮、也收尾了，这里的 lastTurnId 是后起的那一轮，不是起后台任务的那一轮
+        // （lastTurnOrigin 同样如此）。CLI 不报是哪一轮起的后台任务；要准，得把后台任务 id 映射到起它的轮，再从轮外序列认出是哪个任务。
+        if (tail) this.deps.onOutOfTurnSettled?.(s.record, tail, s.lastTurnId);
       },
     };
   }

@@ -215,6 +215,7 @@ assert kind：`exists` / `visible`（带 selector|text）、`textContains`（sel
 - `--viewport 768x1024`（不加 `--mobile`）：桌面渲染 + 窄 viewport，适合平板 / 响应式断点测试，deviceScaleFactor 1。
 - `--mobile --viewport 393x852`：叠加，用你指定的尺寸跑移动端模式。
 - 截图自动跟随 viewport：首屏截图就是该 viewport 大小，`--full-page` 按重排后的内容高度。
+- 整页截图分条拍、在本地流式拼成一张 PNG：后端单条 CDP 消息超过约 4 MiB 就断连接（`session_gone`），手机 3 倍像素比的长页一次截完必超。每条按最坏情况限到 70 万像素（不可压缩时 base64 约 3.74 MB）；每条各自 `captureBeyondViewport`，不改视口，100vh 的区块保持视口高度、下面的内容不丢，结果与一次截完逐像素相同。分条时再用一条全宽的标定条按宽度测精确比例（不信 `devicePixelRatio`），各条按整数设备像素行切；连一行都放不进一条的极宽页面直接拒绝。浏览器缩放（Ctrl +）下 CSS 坐标与截图坐标单位不同，整页会截不全，这是已知限制。先截一个最多 32×32 CSS 像素的小块实测比例，整页按实测比例（留 10% 余量）放得进一条时一次截完、原样输出浏览器的 PNG；拼接出来的是 RGBA PNG。整页超过 8000 万像素直接拒绝（`failed`，提示改截首屏或分段截）；CLI 给整页截图另加 90 秒看门狗预算。冒烟：`node fullpage-smoke.mjs`。
 
 ```bash
 node cli.mjs "https://news.ycombinator.com" --mobile --format screenshot

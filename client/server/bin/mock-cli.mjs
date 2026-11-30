@@ -470,6 +470,17 @@ async function handleTurn(prompt) {
   // [mock:quiet=N]（T357）：先静默 N 秒。与 [mock:hold] 一样会随席位房的转写回放，所以只给不再起下一轮的席位用
   const quiet = prompt.match(/\[mock:quiet=(\d+)\]/);
   if (quiet) await sleep(Number(quiet[1]) * 1000);
+  // **测试专用**（2026-11-30）：`mock-drive-fail-at-<pid>`（内容 K）⇒ 第 K 个续航轮一开始就以 error result 失败退出、不吐正文
+  // （测「第 20 轮没回成不算撞上限」；`mock-drive-rounds-<pid>` 见下方续航段）
+  {
+    const k = prompt.match(/\[Plan drive · continuation (\d+)\]/)?.[1];
+    const dir = process.env["STUDIO_DATA_DIR"];
+    const pid = process.env["GENKIAI_PROJECT_ID"];
+    const failFlag = k && dir && pid ? join(dir, `mock-drive-fail-at-${pid}`) : null;
+    if (failFlag && existsSync(failFlag) && Number(k) === Number(readFileSync(failFlag, "utf-8").trim())) {
+      await emitAndExit({ type: "result", subtype: "error_during_execution", is_error: true, num_turns: 1, session_id: sessionId, errors: ["mock boom (drive fail-at)"] }, 1, "mock boom drive fail-at\n");
+    }
+  }
 
   let stallMode = false; // B26 停滞剧本开关（flag 判定在下面的 try 里，循环本体在 try 外）
   let stallShape = "taskoutput"; // 2026-09-21 · flag 文件内容 `poll` ⇒ 回放 CC ≥2.1.277 的等待形状（TaskOutput 已摘）
@@ -1412,6 +1423,16 @@ async function handleTurn(prompt) {
   if (prompt.includes("[mock:drive]")) {
     // plan drive 续航标记（测 DEVELOP 的服务端续航链：续航轮 prompt 不含触发词 → 链自然收束）
     await say("\n\nPLAN_CONTINUE");
+  }
+  // **测试专用**（2026-11-30，续航链撞 20 轮上限那一行）：数据目录里有 `mock-drive-rounds-<pid>`（内容 N）时，
+  // 第 K 个续航轮在 K < N 时也以 PLAN_CONTINUE 收尾 ⇒ 链一直续到第 N 轮（N > 20 ⇒ 撞上限时计划还没走完）。
+  // 走 flag 不走 prompt 标记：续航轮的 prompt 不带聊天上下文，标记传不进来。
+  const contRound = prompt.match(/\[Plan drive · continuation (\d+)\]/);
+  if (contRound) {
+    const dir = process.env["STUDIO_DATA_DIR"];
+    const pid = process.env["GENKIAI_PROJECT_ID"];
+    const flag = dir && pid ? join(dir, `mock-drive-rounds-${pid}`) : null;
+    if (flag && existsSync(flag) && Number(contRound[1]) < Number(readFileSync(flag, "utf-8").trim())) await say("\n\nPLAN_CONTINUE");
   }
 
   // 轮内追加的并入语义：收尾前把轮中到达的 user 帧统一"看见"进同一份终稿（同真 CLI）
