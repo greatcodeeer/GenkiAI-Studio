@@ -116,7 +116,7 @@ AI 的计费二选一，选一种席位就能起：
 - 管理页左栏底部的「Version」块写两行：Current 是正在跑的构建 sha，Latest 是镜像仓库里 `latest`（或你钉的 tag）的构建 sha。Studio 用匿名拉取令牌读镜像的 `org.opencontainers.image.revision` 标签，每 30 分钟查一次。两者不同时 **Update** 键才变成绿色主键。用的是私有镜像仓库，或镜像是没打标签的老版本，这里显示 Unknown（鼠标悬停看原因），键是普通样式。
 - 管理页 **Update** 键会让更新器拉新的 `latest`，重建 `studio` 和 `memory` 两个容器，其他容器不动。更新器不会自己轮询。
 - 手动更新：`docker compose pull && docker compose up -d`。
-- 自动更新：Update 键下面的 **Auto-update** 勾选，只有 owner 能改。打开后 Studio 每 10 分钟查一次镜像仓库。发现新版本且节点空闲（没有在跑的对话轮、没有 Auto-Run）时，它自己走 Update 键那条路：先备份，再打更新器，重启前给 owner 推一条通知。没起成的话 6 小时后再试。镜像私有期间版本查不到，开了也不会动。
+- 自动更新：Update 键下面的 **Auto-update** 勾选，默认开着，只有 owner 能改。开着时 Studio 每 10 分钟看一次版本块（镜像仓库的结果缓存 30 分钟，所以新镜像最晚约 40 分钟后被发现）。发现新版本且节点空闲（没有在跑的对话轮、没有 Auto-Run、Teams 参会机器人不在会里、没有正在转写或归纳的会议录音）时，它自己走 Update 键那条路：先备份，再打更新器，重启前给 owner 推一条通知。没有备份卷的节点不自动更新，用 Update 键手动更新。没起成的话 6 小时后再试。镜像私有期间版本查不到，开了也不会动。
 - 想冻结版本：`.env` 里 `GENKIAI_TAG` 改成某个提交 sha（例如 `7a13739f1fc9`），之后不改它就不升级。
 
 ## 8. 备份与恢复

@@ -298,6 +298,19 @@ export class MeetingPipeline {
 
   constructor(private deps: MeetingDeps) {}
 
+  /**
+   * 正在机器处理的场数（刚收下、转写、归纳、写队列）：自节点自动更新的忙碌判据数它，换容器会砍掉这一段、重启后不续。
+   * 等人勾选的 confirming 不算（可能等很久，不该一直挡住更新）；failed 是终态。
+   */
+  processingCount(): number {
+    let n = 0;
+    for (const projectId of this.live) {
+      const stage = this.states.get(projectId)?.stage;
+      if (stage !== "confirming" && stage !== "failed") n++;
+    }
+    return n;
+  }
+
   stateOf(projectId: string): MeetingState | undefined {
     return this.states.get(projectId);
   }

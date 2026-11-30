@@ -157,7 +157,7 @@ import { BootSettle } from "./boot-settle.js";
 import { BackupService, nodeBackupLayer, slotBackupLayer, type BackupLayer } from "./backup.js";
 import { BackupScheduler } from "./backup-scheduler.js";
 import { NodeAutoUpdater } from "./node-auto-update.js";
-import { autoNodeUpdate, releaseNow } from "./admin-api.js";
+import { autoNodeUpdate, nodeUpdateBusy, releaseNow } from "./admin-api.js";
 import { VAULT_FILES, vaultStatus } from "./vault.js";
 import { platformCallerKeyFor } from "./platform-caller.js";
 import { HostDrainGate } from "./host-drain.js";
@@ -1338,6 +1338,7 @@ async function main(): Promise<void> {
   myVoices.harden();
   const meetbot = new MeetBotManager({
     portTag: cfg.port,
+    draining: () => hostDrain.closed(), // 切换期准入闸关着（Space 自更新 / 自节点自动更新）⇒ 不发起新的参会
     myVoice: (operatorId) => myVoices.speakerOf(operatorId),
     panels,
     project: (projectId) => {
@@ -2857,14 +2858,20 @@ async function main(): Promise<void> {
   // 同源闸的放行名单：publicUrl + STUDIO_ALLOWED_ORIGINS；判据本身（Origin 的宿主 == Host）不靠这张表
   const originAllow = buildOriginAllowlist(cfg, cfg.allowedOrigins.join(","), (entry) => log.warn("ignoring malformed allowed origin", { entry: entry.slice(0, 120) }));
 
-  // 2026-11-04 自节点 · 自动更新（Ethan 方案 B，node-auto-update.ts）：owner 开关在 kv；空闲判据 = Space 自更新同一条 hub.hostBusy()；
+  // 2026-11-04 自节点 · 自动更新（Ethan 方案 B，node-auto-update.ts）：开关在 kv，缺省开着；空闲判据 = hub.hostBusy() + 还没走完的参会 + 正在处理的会议记录；
   // 更新路 = 管理页 Update 键那条（admin-api autoNodeUpdate：pre-update 备份 → 更新器）；换容器前给 owner 推 node_update
   const nodeAutoUpdate = cfg.node
     ? new NodeAutoUpdater({
         db,
         hasUpdater: () => !!cfg.updater,
+        hasBackup: () => !!backup?.enabled(),
+        updateWorkRunning: () => !!backup?.running() || nodeUpdateBusy(),
         release: () => releaseNow(cfg.node?.imageRef ?? null, build.sha),
-        busy: () => hub.hostBusy(),
+        // Space 自更新那一条再加会议：换容器会把还没走完的 Teams 参会、正在转写 / 归纳的会议记录一起砍掉
+        busy: () => {
+          const b = hub.hostBusy();
+          return { autoRuns: b.autoRuns, chats: b.chats + meetbot.activeCount() + meeting.processingCount() };
+        },
         update: () => autoNodeUpdate({ cfg, backup }),
         notify: (body) => void ownerNotify({ kind: "node_update", body }),
         drain: hostDrain, // 直改㉞ 同一把准入闸：判空闲即关、换容器前一直关、没起成才开

@@ -202,12 +202,12 @@ export function AdminPanels({ status, error, reload, section, onNavigate }: { st
   const setAutoUpdate = (enabled: boolean) =>
     run("auto-update", async () => {
       const r = await nodeAdmin.setAutoUpdate(enabled);
-      push({ tone: "info", text: r.autoUpdate.enabled ? t("admin.autoUpdateOn") : t("admin.autoUpdateOff") });
+      push({ tone: "info", text: !r.autoUpdate.enabled ? t("admin.autoUpdateOff") : status?.can.backup ? t("admin.autoUpdateOn") : t("admin.autoUpdateNoBackup") });
     });
 
   const update = () =>
     run("update", async () => {
-      const ok = await confirmDialog({ title: t("admin.updateTitle"), body: t("admin.updateBody"), confirmLabel: t("admin.update") });
+      const ok = await confirmDialog({ title: t("admin.updateTitle"), body: t(status?.can.backup ? "admin.updateBody" : "admin.updateBodyNoBackup"), confirmLabel: t("admin.update") });
       if (!ok) return;
       try {
         let r = await nodeAdmin.update();
@@ -240,12 +240,15 @@ export function AdminPanels({ status, error, reload, section, onNavigate }: { st
   const u: NodeAdminStatus["update"] = s.update ?? { imageRef: null, latestSha: null, available: null, checkedAt: null, error: null, checking: false };
   // 自动更新的一行读数：最近一次尝试（起了 / 没起成）优先，否则最近一拍为什么没动
   const a = s.autoUpdate ?? null;
-  const autoLine = a?.enabled
-    ? a.lastAttempt
-      ? t(a.lastAttempt.result === "started" ? "admin.autoUpdateStarted" : "admin.autoUpdateFailed", { sha: shortSha(a.lastAttempt.sha), when: whenShort(a.lastAttempt.at), detail: a.lastAttempt.detail ?? "" })
-      : a.lastOutcome === "busy"
-        ? t("admin.autoUpdateBusy")
-        : t("admin.autoUpdateIdle", { minutes: String(Math.max(1, Math.round(a.tickMs / 60_000))) })
+  // 没有更新器 ⇒ 勾选不画，读数也不画（自动更新那一拍在 no-updater 就停了，不查镜像仓库）
+  const autoLine = s.updater && a?.enabled
+    ? !s.can.backup || a.lastOutcome === "no-backup"
+      ? t("admin.autoUpdateNoBackup")
+      : a.lastAttempt
+        ? t(a.lastAttempt.result === "started" ? "admin.autoUpdateStarted" : "admin.autoUpdateFailed", { sha: shortSha(a.lastAttempt.sha), when: whenShort(a.lastAttempt.at), detail: a.lastAttempt.detail ?? "" })
+        : a.lastOutcome === "busy"
+          ? t("admin.autoUpdateBusy")
+          : t("admin.autoUpdateIdle", { minutes: String(Math.max(1, Math.round(a.tickMs / 60_000))) })
     : null;
   const snapshots = [...(s.backup?.snapshots ?? [])].sort((a, b) => b.at - a.at).slice(0, 5);
   // 最近一次成功的那份快照：读数格「Last backup」的副文（日期 · 大小；触发源与完整性在快照表里）

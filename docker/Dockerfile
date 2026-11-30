@@ -1,8 +1,9 @@
 # GenkiAI Studio 自节点镜像（部署见 docker/README.md）。构建上下文 = 仓根，文件集由根 .dockerignore 白名单收口：
 #
-#   SHA=$(node docker/check-context.mjs) && docker buildx build -f docker/Dockerfile --build-arg GIT_SHA=$SHA
-#     -t ghcr.io/<owner>/genkiai-studio:$SHA -t ghcr.io/<owner>/genkiai-studio:latest --push .     （一条命令，这里折行）
+#   SHA=$(node docker/check-context.mjs) && docker buildx build -f docker/Dockerfile --platform linux/amd64,linux/arm64
+#     --build-arg GIT_SHA=$SHA -t ghcr.io/<owner>/genkiai-studio:$SHA --push .     （一条命令，这里折行）
 #（check-context.mjs 不过就退 1，&& 拦住构建；它核上下文 = HEAD、文件集 = Space 源码产物的边界，见 docker/README.md）
+# 这里只推 :$SHA。两个镜像都核对过以后再挪 latest，先 memory 后 studio：步骤见 docker/README.md「Building and publishing the images」。
 #
 # 配方只有一份：build 阶段调 client/scripts/host/build-release.sh —— 与 Space 的 cloud-init、自更新、控制机换版
 # 同一份脚本（装 shared/agent/server/web 四个 importer → 构建 → 删源码只留 dist → 必备件断言）。这里不另写构建步骤。

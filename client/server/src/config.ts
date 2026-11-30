@@ -263,7 +263,8 @@ export interface StudioConfig {
    */
   assistDownloadBase: string | null;
   /** 管理页「更新」键打的更新器（`STUDIO_UPDATER_URL` + `STUDIO_UPDATER_TOKEN`；compose 里是 watchtower 的 HTTP API）。null = 不显示更新键。 */
-  updater: { url: string; token: string } | null;
+  /** `timeoutMs` 只给冒烟用（打更新器超时的那条路要在几百毫秒内走到），生产不给 = `UPDATER_TIMEOUT_MS` */
+  updater: { url: string; token: string; timeoutMs?: number } | null;
   /** 自节点进程内备份：`GENKIAI_SNAPSHOTS_DIR` + `GENKIAI_BACKUP_DIR` 都设了 ⇒ 每 12 h 调 genkiai-backup.sh（backup.ts nodeBackupLayer）。只在 node 形态生效。 */
   nodeBackup: { snapshotsDir: string; backupDir: string } | null;
   /**

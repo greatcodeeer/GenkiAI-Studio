@@ -1,6 +1,9 @@
 # GenkiAI 记忆服务镜像（根仓 src/，部署见 docker/README.md）。构建上下文 = 仓根：
 #
-#   docker buildx build -f docker/memory.Dockerfile -t ghcr.io/<owner>/genkiai-memory:<sha> --push .
+#   SHA=$(node docker/check-context.mjs) && docker buildx build -f docker/memory.Dockerfile --platform linux/amd64,linux/arm64
+#     --build-arg GIT_SHA=$SHA -t ghcr.io/<owner>/genkiai-memory:$SHA --push .     （一条命令，这里折行；check-context.mjs 在私有树上退 1）
+#
+# 发布两个架构、先推 :$SHA，核对过再挪 latest（先 memory 后 studio）：完整步骤见 docker/README.md「Building and publishing the images」。
 #
 # 只编 src/**：直接调 tsc，不走根 `pnpm run build`（它的 prebuild 要查 skills/ 与 vendored skill 补丁，那些不进这个镜像）。
 # 已知：@aws-sdk/client-s3 / ioredis / mysql2 仍在根 package.json 的 dependencies 里（src/ 里没有调用方），--prod 也会装上；精简要改依赖表。

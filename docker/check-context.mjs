@@ -15,6 +15,9 @@
  *   ④ 2026-10-30 自节点 review#2 · .dockerignore 自己 = HEAD（白名单是构建边界本身，没提交的一条 `!` 就能放进任意文件；脏了同 ② 口径，
  *      --allow-dirty 只告警）；再按 Docker 的遍历口径把整个上下文走一遍：白名单放进来的每个文件都必须落在上面盘点的路径里
  *      （ARTIFACT_PATHSPEC / EXTRA_PATHS），否则 ①–③ 根本没看过它 ⇒ 退 1。
+ *   ⑥ 2026-11-30 · 公开镜像只从公开树构建：私有源码树跟踪着公开树没有的托管侧文件（Space 主机脚本、专有许可的文档 skill、review 评测数据），
+ *      从那里出的镜像会把它们带进公开的包。判据 = 跟踪着导出脚本 `client/scripts/ops/export-public.mjs`（只在私有树里）⇒ 退 1；
+ *      --allow-dirty（本机试构建、`smoke:docker-context`）只告警。
  *   ⑤ 密钥形状：名单只认 client/server/src/control-paths.ts 的 SECRET_FILE_GLOBS + SECRET_DIR_NAMES（项目文件读出口用的同一张）。
  *      .dockerignore 对每一项都有任一层的排除（`**` 前缀 + 名字）；按 Docker 遍历口径进上下文的文件，路径任一段命中名单（不分大小写）⇒ 退 1 ——
  *      排除写漏了、后面一条 `!` 又放回来了、名字换了大小写，都在这里红，而不是悄悄进镜像。
@@ -208,6 +211,11 @@ if (constList("SECRET_FILE_GLOBS").length === 0 || constList("SECRET_DIR_NAMES")
   const secretSeg = new RegExp(`^(?:${secretNames.map((g) => g.split("*").map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*")).join("|")})$`, "i");
   const shaped = sent.filter((f) => f.split("/").some((seg) => secretSeg.test(seg)));
   if (shaped.length) problems.push(`secret-shaped files would enter the build context (names from control-paths.ts SECRET_FILE_GLOBS / SECRET_DIR_NAMES) (${shaped.length}):\n    ${shaped.slice(0, 20).join("\n    ")}${shaped.length > 20 ? "\n    …" : ""}`);
+}
+
+// ⑥ 私有源码树不出公开镜像（见头注）
+if (git("ls-files", "client/scripts/ops/export-public.mjs").trim()) {
+  (allowDirty ? warnings : problems).push("this is the private source tree: build published images from a clone of the public repository (greatcodeeer/GenkiAI-Studio), or the image carries host scripts, proprietary document skills and review data");
 }
 
 for (const w of warnings) console.error(`check-context: WARN ${w}`);

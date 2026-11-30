@@ -405,6 +405,8 @@ fi
 now_ms() { python3 -c 'import time;print(int(time.time()*1000))'; }
 T0=$(now_ms)
 TS=$(date -u +%Y%m%d-%H%M%S)
+# 快照名精确到秒：同一秒里刚出过一份（上一班刚跑完、这一班紧接着起）就等到下一秒再取名，后一份不盖前一份。锁在手里，没有并发的另一班
+while [[ -e "$SNAP_DIR/studio-$TS.db" ]]; do sleep 1; TS=$(date -u +%Y%m%d-%H%M%S); done
 ID="studio-$TS"
 PART="$SNAP_DIR/.$ID.db.part"
 FINAL="$SNAP_DIR/$ID.db"

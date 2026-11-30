@@ -8,7 +8,7 @@ One `docker compose up -d` runs a complete GenkiAI node on your own server: Stud
 | `memory` | `${GENKIAI_MEMORY_IMAGE}:${GENKIAI_TAG}` (built from `docker/memory.Dockerfile`) | memory service (graph + vectors); embeddings and extraction via Vercel AI Gateway | none |
 | `cloak` | `cloakhq/cloakbrowser:0.6.4@sha256:9e08a8f3…` | cloud browser (CDP on `cloak:9222`) | none |
 | `edge` | `caddy:2.11.7@sha256:36c24ad9…` | HTTPS for `NODE_HOST` (ACME), reverse proxy to `studio:9800` | 80, 443/tcp, 443/udp |
-| `updater` | `containrrr/watchtower:1.7.1@sha256:6dd50763…` | pulls new `studio`/`memory` images when the admin page asks; read-only root filesystem, `no-new-privileges`, all capabilities dropped | none |
+| `updater` | `containrrr/watchtower:1.7.1@sha256:6dd50763…` | pulls new `studio`/`memory` images when Studio asks (the owner presses **Update**, or **Auto-update** finds a newer image while the node is idle); read-only root filesystem, `no-new-privileges`, all capabilities dropped | none |
 | `init` | the Studio image, as root, once per `up` | gives the named volumes to uid 1000 | none |
 
 ## Requirements
@@ -44,7 +44,7 @@ Then sign in to the engine CLIs once (Studio's account page runs `claude` / `cod
 
 - The admin page's left panel ends with a **Version** block: the running build sha and the newest sha the registry holds for `${GENKIAI_IMAGE}:${GENKIAI_TAG}` (compose passes it as `STUDIO_IMAGE_REF`; Studio reads the `org.opencontainers.image.revision` label through the anonymous OCI pull token and caches the answer for 30 minutes). **Update** turns into the green primary button only when the two differ. With a private registry, or for an image built before the label existed, the block shows *Unknown* (hover for the reason) and the button stays plain.
 - Admin page → **Update**: Studio calls the updater (`STUDIO_UPDATER_URL`, Bearer `UPDATER_TOKEN`), which pulls the current `${GENKIAI_TAG}` of the `studio` and `memory` images, recreates those two containers and removes the replaced images. It never polls on its own.
-- **Auto-update** (checkbox under the Update button, owner only): Studio checks the registry every 10 minutes. When a newer image exists and the node is idle (no running turn, no Auto-Run), it runs the same path as the Update button by itself: pre-update backup, then the updater. The owner gets a push before the containers restart. An attempt that did not start is retried after 6 hours. With a private registry the version is unknown, so nothing happens.
+- **Auto-update** (checkbox under the Update button, on by default, only the owner can change it): every 10 minutes Studio reads the Version block (the registry answer is cached for 30 minutes, so a new image shows up within about 40 minutes). When a newer image exists and the node is idle (no running turn, no Auto-Run, no Teams meeting bot in a meeting, no meeting recording being transcribed or summarized), it runs the same path as the Update button by itself: pre-update backup, then the updater. A node without a backup volume does not update by itself; use the Update button there. The owner gets a push before the containers restart. An attempt that did not start is retried after 6 hours. With a private registry the version is unknown, so nothing happens.
 - The updater runs with `--scope genkiai`: it only touches containers labelled both `com.centurylinklabs.watchtower.scope=genkiai` and `com.centurylinklabs.watchtower.enable=true` (`studio` and `memory`), so other containers on the host are never updated, even ones labelled for another watchtower. The scope label is on the `updater` container too, as watchtower requires. An unscoped watchtower elsewhere on the same host stops every other watchtower instance when it starts, this one included; run that one with `--scope none`. Two nodes on one host need two different scopes (change `genkiai` in all four places in `docker-compose.yml`).
 - Manually: `docker compose pull && docker compose up -d`.
 - A moving tag (`latest`) is what makes one-click updates find new versions. Pinning `GENKIAI_TAG` to a commit sha freezes the node until you edit `.env`.
@@ -139,12 +139,21 @@ Build from the repository root on a clean checkout; one commit gives one tag. `c
 
 ```sh
 SHA=$(node docker/check-context.mjs) && \
+docker buildx build -f docker/memory.Dockerfile --platform linux/amd64,linux/arm64 --build-arg GIT_SHA=$SHA \
+  -t ghcr.io/greatcodeeer/genkiai-memory:$SHA --push . && \
 docker buildx build -f docker/Dockerfile --platform linux/amd64,linux/arm64 \
   --build-arg GIT_SHA=$SHA --build-arg PUBLISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
-  -t ghcr.io/greatcodeeer/genkiai-studio:$SHA -t ghcr.io/greatcodeeer/genkiai-studio:latest --push . && \
-docker buildx build -f docker/memory.Dockerfile --platform linux/amd64,linux/arm64 --build-arg GIT_SHA=$SHA \
-  -t ghcr.io/greatcodeeer/genkiai-memory:$SHA -t ghcr.io/greatcodeeer/genkiai-memory:latest --push .
+  -t ghcr.io/greatcodeeer/genkiai-studio:$SHA --push .
 ```
+
+Then test both `:$SHA` images. Move `latest` only after both pass, memory first:
+
+```sh
+docker buildx imagetools create -t ghcr.io/greatcodeeer/genkiai-memory:latest ghcr.io/greatcodeeer/genkiai-memory:$SHA && \
+docker buildx imagetools create -t ghcr.io/greatcodeeer/genkiai-studio:latest ghcr.io/greatcodeeer/genkiai-studio:$SHA
+```
+
+Auto-update compares only the Studio image's revision. If `studio:latest` moves before `memory:latest`, a node that updates in between keeps the old memory image until the next release. A failed build moves no `latest` tag. Before you promote, write down the current digests (`docker buildx imagetools inspect …:latest`). If the Studio promotion fails, run it again. If it keeps failing, point `memory:latest` back to the old digest, so new installs do not mix two releases. A node that updated in that window runs the new memory image with the old Studio image, and its Version block still shows it as current. Press **Update** on that node again after both `latest` tags point to one release.
 
 The registry packages must be public (or every node must `docker login` and mount its credentials into the updater). Cross-architecture builds under QEMU work but are slow (native addons compile under emulation); building each architecture on a native builder is faster.
 

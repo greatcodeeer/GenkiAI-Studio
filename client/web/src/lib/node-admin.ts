@@ -140,7 +140,7 @@ export interface NodeAutoUpdate {
   enabled: boolean;
   tickMs: number;
   lastTickAt: number | null;
-  lastOutcome: "off" | "stopped" | "no-updater" | "unknown" | "up-to-date" | "backoff" | "busy" | "running" | "started" | "failed" | null;
+  lastOutcome: "off" | "stopped" | "no-updater" | "no-backup" | "unknown" | "up-to-date" | "backoff" | "busy" | "running" | "started" | "failed" | null;
   busy: { autoRuns: number; chats: number } | null;
   lastAttempt: { at: number; sha: string; result: "started" | "backup_failed" | "updater_failed"; detail: string | null } | null;
   /** 准入闸此刻由自动更新关着（备份 / 更新器在跑，或已开始、等换容器） */

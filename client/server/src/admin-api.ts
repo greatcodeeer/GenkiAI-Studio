@@ -211,6 +211,7 @@ export function resetAdminApiCaches(): void {
   memoryHealthCache = null;
   memoryHealthInflight = null;
   release = null;
+  updateSettlingUntil = 0;
 }
 
 // ── 2026-10-31 · 左栏「版本」块：问镜像仓库里 `STUDIO_IMAGE_REF`（compose 传的 GENKIAI_IMAGE:GENKIAI_TAG）那一 tag 的构建 sha ──
@@ -279,22 +280,29 @@ export async function fetchLatestRevision(imageRef: string, fetchImpl: typeof fe
     if (!r.ok) throw new Error(`registry ${r.status} for ${new URL(url).pathname}`);
     return r;
   };
+  // 已知限制：只走 ghcr 式的 `/token` 匿名令牌（ghcr.io 与同形的仓库）。别的仓库（Docker Hub 的 auth.docker.io、不发令牌的私服）在这里拿不到 ⇒
+  // 版本查不到 ⇒ 版本块显示查不到、自动更新不动（安全的一侧）。要支持就按 401 回应里的 WWW-Authenticate 去取令牌。
   const tok = (await (await get(`https://${ref.host}/token?service=${encodeURIComponent(ref.host)}&scope=${encodeURIComponent(`repository:${ref.repo}:pull`)}`, {})).json()) as { token?: string };
   if (!tok.token) throw new Error("registry token missing");
   const H = { authorization: `Bearer ${tok.token}`, accept: MANIFEST_ACCEPT };
   let manifest = (await (await get(`https://${ref.host}/v2/${ref.repo}/manifests/${ref.tag}`, H)).json()) as OciManifest;
+  // 只认这台机器能拉的镜像（linux/<本机架构>）：没有就不报 revision（版本块显示查不到，自动更新不动），不拿别的架构顶替
+  const arch = process.arch === "x64" ? "amd64" : process.arch;
   if (Array.isArray(manifest.manifests)) {
-    const arch = process.arch === "x64" ? "amd64" : process.arch;
     const real = manifest.manifests.filter((m) => m.annotations?.["vnd.docker.reference.type"] !== "attestation-manifest");
-    const entry = real.find((m) => m.platform?.os === "linux" && m.platform.architecture === arch) ?? real[0];
-    if (!entry) throw new Error(`no linux/${arch} manifest for ${ref.tag}`);
+    const entry = real.find((m) => m.platform?.os === "linux" && m.platform.architecture === arch);
+    if (!entry) throw new Error(`no linux/${arch} image for ${ref.tag}`);
     manifest = (await (await get(`https://${ref.host}/v2/${ref.repo}/manifests/${entry.digest}`, H)).json()) as OciManifest;
   }
   const cfgDigest = manifest.config?.digest;
   if (!cfgDigest) throw new Error("manifest has no config");
-  const cfgJson = (await (await get(`https://${ref.host}/v2/${ref.repo}/blobs/${cfgDigest}`, H)).json()) as { config?: { Labels?: Record<string, string> } };
+  const cfgJson = (await (await get(`https://${ref.host}/v2/${ref.repo}/blobs/${cfgDigest}`, H)).json()) as { os?: string; architecture?: string; config?: { Labels?: Record<string, string> } };
+  // 单架构清单（不是索引）走到这里时还没核过架构：以镜像配置里的 os / architecture 为准
+  if (cfgJson.os !== "linux" || cfgJson.architecture !== arch) throw new Error(`the image for ${ref.tag} is ${cfgJson.os ?? "?"}/${cfgJson.architecture ?? "?"}, not linux/${arch}`);
   const rev = cfgJson.config?.Labels?.[REVISION_LABEL]?.trim();
   if (!rev) throw new Error(`image has no ${REVISION_LABEL} label`);
+  // 不是至少 7 位的十六进制提交号 ⇒ 当查不到：`sameSha` 不足 7 位一律不相等，短标签会让自动更新每一拍都当成新版本、绕过 6 h 回退
+  if (!/^[0-9a-f]{7,}$/i.test(rev)) throw new Error(`image ${REVISION_LABEL} label is not a commit sha: ${rev.slice(0, 40)}`);
   return rev;
 }
 
@@ -475,40 +483,69 @@ export function sessionActorNow(deps: Pick<HttpDeps, "auth" | "db">, req: Incomi
  * 2026-10-30 自节点 review#2 · 发起人按库重核（读体 / 备份这些 await 的空当里他可能已被删或降级；握手时认的 owner 不再算数）：
  * 库里没了或这一发的票已作废（review#3）⇒ 401，不再是 owner ⇒ 403；还是 owner ⇒ null（调用方接着干）。判与随后的写之间不许再有 await。
  */
+/**
+ * 2026-11-30 · 一次更新（备份 → 打更新器）在途的计数，与「打更新器超时、它可能还在拉镜像 / 换容器」的时限。Update 键与自动更新两个入口共用：
+ * 两个入口都据此不叠第二发（Update 键回 409，自动更新这一拍按忙算；`nodeUpdateBusy`，studio.ts 接进 NodeAutoUpdater 的 `updateWorkRunning`）。
+ * 时限只在超时后挂上（`noteUpdaterPoke`），与自动更新自己的开闸时限同长；更新器回了 2xx（已跑完）或明确失败都不挂，可以马上再按。
+ */
+let updateInFlight = 0;
+let updateSettlingUntil = 0;
+export const UPDATE_SETTLE_MS = 10 * 60_000;
+/** `pokeUpdater` 超时时的 detail：更新器收下了、还在干活 */
+export const UPDATER_STILL_WORKING = "the updater is still working";
+export function nodeUpdateBusy(now: number = Date.now()): boolean {
+  return updateInFlight > 0 || now < updateSettlingUntil;
+}
+/** 记下一发打更新器的结果：超时 ⇒ 挂上时限；其余不挂。 */
+export function noteUpdaterPoke(poke: { ok: boolean; detail: string | null }, now: number = Date.now()): void {
+  if (poke.ok && poke.detail === UPDATER_STILL_WORKING) updateSettlingUntil = now + UPDATE_SETTLE_MS;
+}
+
 /** 更新的两步，管理页 Update 键与自动更新共用：① `pre-update` 备份（没有备份层 ⇒ null）。 */
 async function preUpdateBackup(deps: Pick<HttpDeps, "backup">): Promise<BackupRunResult | null> {
   return deps.backup?.enabled() ? deps.backup.run("pre-update") : null;
 }
 /** ② 打更新器（compose 里的 watchtower HTTP API，Bearer token）。它同步跑完才回：超时 = 还在拉镜像 / 换容器（换的是本容器时本进程会先被停）⇒ 按已开始答。 */
-async function pokeUpdater(updater: { url: string; token: string }): Promise<{ ok: boolean; status: number | null; detail: string | null }> {
+async function pokeUpdater(updater: { url: string; token: string; timeoutMs?: number }): Promise<{ ok: boolean; status: number | null; detail: string | null }> {
   let status: number | null = null;
   let ok = false;
   let detail: string | null = null;
   try {
-    const r = await fetch(updater.url, { method: "POST", headers: { authorization: `Bearer ${updater.token}` }, signal: AbortSignal.timeout(UPDATER_TIMEOUT_MS) });
+    const r = await fetch(updater.url, { method: "POST", headers: { authorization: `Bearer ${updater.token}` }, signal: AbortSignal.timeout(updater.timeoutMs ?? UPDATER_TIMEOUT_MS) });
     status = r.status;
     ok = r.ok;
     if (!ok) detail = (await r.text().catch(() => "")).replace(/\s+/g, " ").trim().slice(0, 200) || `http ${r.status}`;
   } catch (err) {
     if (err instanceof Error && err.name === "TimeoutError") {
       ok = true;
-      detail = "the updater is still working";
+      detail = UPDATER_STILL_WORKING;
     } else detail = (err instanceof Error ? err.message : String(err)).slice(0, 200);
   }
   return { ok, status, detail };
 }
-/** 2026-11-04 · 自动更新那一拍走的路（node-auto-update.ts `deps.update`）：与 Update 键同一对步骤、同一行日志（actor = auto-update）；备份失败不强更。 */
+/** 2026-11-04 · 自动更新那一拍走的路（node-auto-update.ts `deps.update`）：与 Update 键同一对步骤、同一行日志（actor = auto-update）；
+ *  没有备份层或备份失败都不更（Update 键在没有备份层时照样更，那是 owner 手动按的）。 */
 export async function autoNodeUpdate(deps: Pick<HttpDeps, "cfg" | "backup">): Promise<{ ok: boolean; code?: string; detail: string | null }> {
   const updater = deps.cfg.updater;
   if (!updater) return { ok: false, code: "no_updater", detail: "no updater configured" };
-  const backup = await preUpdateBackup(deps);
-  if (backup && !backup.ok) {
-    log.info("node update refused: pre-update backup failed", { actor: "auto-update", detail: backup.detail.slice(0, 200) });
-    return { ok: false, code: "backup_failed", detail: backup.detail.slice(0, 200) };
+  updateInFlight++;
+  try {
+    const backup = await preUpdateBackup(deps);
+    if (!backup) {
+      log.info("node update refused: no backup layer", { actor: "auto-update" });
+      return { ok: false, code: "no_backup", detail: "this node has no backup layer, so there is no pre-update snapshot" };
+    }
+    if (!backup.ok) {
+      log.info("node update refused: pre-update backup failed", { actor: "auto-update", detail: backup.detail.slice(0, 200) });
+      return { ok: false, code: "backup_failed", detail: backup.detail.slice(0, 200) };
+    }
+    const poke = await pokeUpdater(updater);
+    noteUpdaterPoke(poke);
+    log.info("node update requested", { actor: "auto-update", ok: poke.ok, status: poke.status, force: false, backup: { ok: backup.ok, id: backup.entry?.id ?? null }, ...(poke.detail ? { detail: poke.detail } : {}) });
+    return poke.ok ? { ok: true, detail: poke.detail } : { ok: false, code: "updater_failed", detail: poke.detail ?? (poke.status ? `http ${poke.status}` : null) };
+  } finally {
+    updateInFlight--;
   }
-  const poke = await pokeUpdater(updater);
-  log.info("node update requested", { actor: "auto-update", ok: poke.ok, status: poke.status, force: false, backup: backup ? { ok: backup.ok, id: backup.entry?.id ?? null } : null, ...(poke.detail ? { detail: poke.detail } : {}) });
-  return poke.ok ? { ok: true, detail: poke.detail } : { ok: false, code: "updater_failed", detail: poke.detail ?? (poke.status ? `http ${poke.status}` : null) };
 }
 
 function actorDenied(deps: HttpDeps, req: IncomingMessage, res: ServerResponse, actorId: string): true | null {
@@ -608,22 +645,30 @@ export async function handleAdminApi(deps: HttpDeps, req: IncomingMessage, res: 
       // 2026-10-30 自节点 review#2 · 体读完重核一次（备份前），备份跑完再核一次（打更新器前）：两段 await 里都可能被删 / 降级
       const deniedBefore = actorDenied(deps, req, res, user.id);
       if (deniedBefore) return deniedBefore;
-      const backup = await preUpdateBackup(deps);
-      const deniedAfter = actorDenied(deps, req, res, user.id);
-      if (deniedAfter) {
-        log.info("node update refused: actor no longer an owner", { actor: user.id, status: res.statusCode, backup: backup ? { ok: backup.ok, id: backup.entry?.id ?? null } : null });
-        return deniedAfter;
+      // 另一次更新（自动更新那一发，或另一个标签页按的 Update）正在备份 / 打更新器，或上一发打更新器超时、它可能还在干活 ⇒ 不叠第二发
+      if (nodeUpdateBusy()) return json(res, 409, { ok: false, code: "update_running", message: "An update is already running on this node. Try again in a few minutes." });
+      updateInFlight++;
+      try {
+        const backup = await preUpdateBackup(deps);
+        const deniedAfter = actorDenied(deps, req, res, user.id);
+        if (deniedAfter) {
+          log.info("node update refused: actor no longer an owner", { actor: user.id, status: res.statusCode, backup: backup ? { ok: backup.ok, id: backup.entry?.id ?? null } : null });
+          return deniedAfter;
+        }
+        if (backup && !backup.ok && !force) {
+          log.info("node update refused: pre-update backup failed", { actor: user.id, detail: backup.detail.slice(0, 200) });
+          return json(res, 200, { ok: false, code: "backup_failed", message: "The pre-update backup failed; the update did not start.", backup: backupView(backup), updater: null });
+        }
+        const poke = await pokeUpdater(updater);
+        noteUpdaterPoke(poke);
+        log.info("node update requested", { actor: user.id, ok: poke.ok, status: poke.status, force, backup: backup ? { ok: backup.ok, id: backup.entry?.id ?? null } : null, ...(poke.detail ? { detail: poke.detail } : {}) });
+        return json(res, poke.ok ? 200 : 502, { ok: poke.ok, ...(poke.ok ? {} : { code: "updater_failed", message: `The updater did not accept the request (${poke.detail ?? poke.status})` }), backup: backupView(backup), updater: { status: poke.status, detail: poke.detail } });
+      } finally {
+        updateInFlight--;
       }
-      if (backup && !backup.ok && !force) {
-        log.info("node update refused: pre-update backup failed", { actor: user.id, detail: backup.detail.slice(0, 200) });
-        return json(res, 200, { ok: false, code: "backup_failed", message: "The pre-update backup failed; the update did not start.", backup: backupView(backup), updater: null });
-      }
-      const poke = await pokeUpdater(updater);
-      log.info("node update requested", { actor: user.id, ok: poke.ok, status: poke.status, force, backup: backup ? { ok: backup.ok, id: backup.entry?.id ?? null } : null, ...(poke.detail ? { detail: poke.detail } : {}) });
-      return json(res, poke.ok ? 200 : 502, { ok: poke.ok, ...(poke.ok ? {} : { code: "updater_failed", message: `The updater did not accept the request (${poke.detail ?? poke.status})` }), backup: backupView(backup), updater: { status: poke.status, detail: poke.detail } });
     }
 
-    // 2026-11-04 · 自动更新开关（node-auto-update.ts）：owner 打开后 Studio 自己在节点空闲时走 Update 键那条路
+    // 2026-11-04 · 自动更新开关（node-auto-update.ts）：缺省开着，owner 在这里关掉或再打开；开着时 Studio 自己在节点空闲时走 Update 键那条路
     if (path === "/api/node/auto-update" && method === "POST") {
       const auto = deps.nodeAutoUpdate;
       if (!auto) return json(res, 404, { code: "no_auto_update", message: "Automatic updates are not available on this Studio" });

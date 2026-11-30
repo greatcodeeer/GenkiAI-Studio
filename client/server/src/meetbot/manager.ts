@@ -127,6 +127,8 @@ export interface MeetBotDeps {
   broadcast(projectId: string, info: MeetBotInfo | null): void;
   /** 会后：整份记录交给会议流水线。 */
   finish(project: MeetBotProject, operator: MeetBotOperator, transcript: string, durationMs: number): void;
+  /** 切换期准入闸关着（`host-drain.ts`）：本进程马上要被换掉 ⇒ 不发起新的参会。不给 = 无闸。 */
+  draining?(): boolean;
   /** 「我的声音」：这个人的音色槽位代号（`meetbot/my-voice.ts`）。没录过或这台 Studio 不提供 ⇒ null。不给 ⇒ 发起帧里的 `mine` 一律被拒。 */
   myVoice?(operatorId: string): string | null;
   fetchImpl?: typeof fetch;
@@ -312,6 +314,13 @@ export class MeetBotManager {
     return false;
   }
 
+  /** 还没走完的参会场数（在进行中，或还在开浏览器 / 收尾）：整台的上限与自节点自动更新的忙碌判据都数它。 */
+  activeCount(): number {
+    let active = 0;
+    for (const s of this.sessions.values()) if (meetBotLive(s.info) || !(s.bootDone && s.closeDone)) active++;
+    return active;
+  }
+
   infoOf(projectId: string): MeetBotInfo | null {
     return this.sessions.get(projectId)?.info ?? null;
   }
@@ -377,6 +386,7 @@ export class MeetBotManager {
     if (!project) return refuse("no_project", "This project does not exist.");
     const url = teamsMeetingUrl(rawUrl);
     if (!url) return refuse("meetbot_bad_url", "This is not a Teams meeting link.");
+    if (this.deps.draining?.()) return refuse("meetbot_draining", "This Studio is updating and restarts in a moment. Start the meeting again when it is back.");
     // 角色和音色：没给 ⇒ 演讲者和默认音色（旧客户端）。给了但不认识 ⇒ 拒绝，不替人换成别的
     const role = meetBotRole(options.role);
     if (!role) return refuse("meetbot_bad_role", "This Studio does not know this bot role. Update the app, or pick another role.");
@@ -395,9 +405,7 @@ export class MeetBotManager {
     // 上一场还在开浏览器或还在收尾：这个项目先占着，等它走完才能再发起（review#61：反复点开始 / 离开，每一下都会多开一只浏览器）
     if (existing && !(existing.bootDone && existing.closeDone)) return refuse("meetbot_busy", "The previous session is still closing. Try again in a few seconds.");
     // 整台 Studio 的上限：每一场占一只专用的浏览器
-    let active = 0;
-    for (const other of this.sessions.values()) if (meetBotLive(other.info) || !(other.bootDone && other.closeDone)) active++;
-    if (active >= MEETBOT_MAX_SESSIONS) return refuse("meetbot_capacity", `This Studio already runs ${MEETBOT_MAX_SESSIONS} meeting bots. Try again when one of them has left.`);
+    if (this.activeCount() >= MEETBOT_MAX_SESSIONS) return refuse("meetbot_capacity", `This Studio already runs ${MEETBOT_MAX_SESSIONS} meeting bots. Try again when one of them has left.`);
     if (!this.deps.keys.available()) return refuse("meetbot_unavailable", "Teams join is not available on this Studio.");
     const brain = this.deps.brainModel();
     if (brain.provider !== "claude" || !brain.model) return refuse("meetbot_brain_model", "Teams join needs a Claude model as the Assistant standard.");

@@ -96,6 +96,14 @@ export interface BackupRunResult {
 
 export class BackupService {
   private inFlight: Promise<BackupRunResult> | null = null;
+  private inFlightTrigger: BackupTrigger | null = null;
+  /** 在等上一班跑完、还没起的 pre-update（Update 键或自动更新排着的那一发） */
+  private pendingPreUpdate = 0;
+
+  /** 有一班在跑，或有一发 pre-update 排着（自节点自动更新据此等下一拍，不和 Update 键或 cron 那一班挤在一起）。 */
+  running(): boolean {
+    return this.inFlight !== null || this.pendingPreUpdate > 0;
+  }
   private awsCache: { at: number; value: BackupManifest["awsBackup"] } | null = null;
 
   constructor(private deps: BackupDeps) {}
@@ -161,13 +169,26 @@ export class BackupService {
   /**
    * 触发一班（trigger 记进清单）。同时只跑一班：并发调用共享同一个 promise（脚本自己也有锁，
    * 这里挡的是「立即备份」连点）。返回脚本最后一行 JSON 解析出的条目。
+   * 例外：`pre-update` 不借别的班。在跑的那一班（cron / 立即备份）开始于关准入闸之前，漏掉之后写进库的东西，
+   * 所以等它跑完，再出一份新的 pre-update 快照当回退点。两班紧挨着时快照名不会撞：脚本拿着锁选一个没用过的秒（genkiai-backup.sh）。
    */
   run(trigger: BackupTrigger): Promise<BackupRunResult> {
-    if (this.inFlight) return this.inFlight;
+    if (this.inFlight) {
+      if (trigger !== "pre-update" || this.inFlightTrigger === "pre-update") return this.inFlight;
+      this.pendingPreUpdate++;
+      return this.inFlight
+        .catch(() => undefined)
+        .finally(() => {
+          this.pendingPreUpdate--;
+        })
+        .then(() => this.run(trigger));
+    }
     const p = this.runOnce(trigger).finally(() => {
       this.inFlight = null;
+      this.inFlightTrigger = null;
     });
     this.inFlight = p;
+    this.inFlightTrigger = trigger;
     return p;
   }
 
