@@ -1,6 +1,6 @@
 # GenkiAI 自节点 · 部署与测试手册
 
-版本：2026-11-29。对应镜像 `ghcr.io/greatcodeeer/genkiai-studio` 与 `ghcr.io/greatcodeeer/genkiai-memory`，标签 `latest`（瘦身版：编译产物去注释压缩，不带 `*.d.ts` 与随包文档。它指向哪个提交，看管理页的 Version 块），amd64 与 arm64 都有。两个镜像都是公开的，拉取不需要登录。
+版本：2026-11-30。对应镜像 `ghcr.io/greatcodeeer/genkiai-studio` 与 `ghcr.io/greatcodeeer/genkiai-memory`，标签 `latest`（瘦身版：编译产物去注释压缩，不带 `*.d.ts` 与随包文档。它指向哪个提交，看管理页的 Version 块），amd64 与 arm64 都有。两个镜像都是公开的，拉取不需要登录。
 
 一台机器只需要三样东西：Docker、一个域名、仓库 `docker/` 目录里的三个文件。
 
@@ -50,10 +50,10 @@ cp env.example .env
 | 变量 | 必填 | 填什么 |
 |---|---|---|
 | `NODE_HOST` | 是 | 这台机器的域名，例如 `node.example.com`。Studio 的公开地址就是 `https://<NODE_HOST>` |
-| `ACME_EMAIL` | 是 | 你的邮箱。证书到期提醒用，也是 Web Push 的联系地址 |
+| `ACME_EMAIL` | 是 | 你的邮箱，用作证书账号（ACME）的联系邮箱，也是 Web Push 的联系地址 |
 | `UPDATER_TOKEN` | 是 | 一串随机值：`openssl rand -hex 32`。管理页调更新器时用 |
 | `NODE_NAME` | 否 | 节点名，推送标题和 App 节点列表里显示。默认 `genkiai-node` |
-| `PUSH_RELAY_URL` | 否 | **现在留空**。iOS 推送要经中心 relay，等 rsi.am 的 relay 上线了推送口再填 `https://rsi.am`。留空只影响 iOS 推送，浏览器通知（Web Push）照常 |
+| `PUSH_RELAY_URL` | 否 | 成员会用 GenkiAI 的 iPhone App 收通知时填 `https://rsi.am`：iOS 推送经 rsi.am 的中心 relay 转发，节点首启自动注册。留空只影响 iOS 推送，浏览器通知（Web Push）照常 |
 | `GENKIAI_IMAGE` / `GENKIAI_MEMORY_IMAGE` / `GENKIAI_TAG` | 否 | 默认值就是 ghcr 上那两个镜像和 `latest`，不用改 |
 | `CLOAK_MEM_LIMIT` | 否 | 云浏览器的内存上限，默认 `2g` |
 | `UPDATER_DOCKER_API_VERSION` | 否 | 默认 `1.44`，Docker Engine ≥ 25 用；更老的引擎填 `docker version --format '{{.Server.APIVersion}}'` 的输出 |
@@ -100,7 +100,7 @@ owner 登录后直接进管理页，点右上角「Enter Studio」进 Studio（�
 docker compose exec studio node client/server/dist/node-reset-link.js
 ```
 
-它打出一条 15 分钟有效的重置链接。节点有多个 owner 时在命令后面加上账号邮箱指明是谁。打开链接设好新密码后，这个账号原来的登录全部失效。这条命令不是网络入口：能在服务器上跑它的人，本来就能读写数据卷。
+它打出一条 15 分钟有效的重置链接。节点有多个 owner 时在命令后面加上账号的登录名（用户名或邮箱）指明是谁。打开链接设好新密码后，这个账号原来的登录全部失效。这条命令不是网络入口：能在服务器上跑它的人，本来就能读写数据卷。
 
 ## 6. 让 AI 能干活
 
@@ -117,7 +117,7 @@ AI 的计费二选一，选一种席位就能起：
 - 管理页 **Update** 键会让更新器拉新的 `latest`，重建 `studio` 和 `memory` 两个容器，其他容器不动。更新器不会自己轮询。
 - 手动更新：`docker compose pull && docker compose up -d`。
 - 自动更新：Update 键下面的 **Auto-update** 勾选，默认开着，只有 owner 能改。开着时 Studio 每 10 分钟看一次版本块（镜像仓库的结果缓存 30 分钟，所以新镜像最晚约 40 分钟后被发现）。发现新版本且节点空闲（没有在跑的对话轮、没有 Auto-Run、Teams 参会机器人不在会里、没有正在转写或归纳的会议录音）时，它自己走 Update 键那条路：先备份，再打更新器，重启前给 owner 推一条通知。没有备份卷的节点不自动更新，用 Update 键手动更新。没起成的话 6 小时后再试。镜像私有期间版本查不到，开了也不会动。
-- 想冻结版本：`.env` 里 `GENKIAI_TAG` 改成某个提交 sha（例如 `7a13739f1fc9`），之后不改它就不升级。
+- 想冻结版本：`.env` 里 `GENKIAI_TAG` 改成某个 12 位提交 sha（例如 `7a13739f1fc9`，Version 块 Current 显示的就是这种），再执行 `docker compose up -d`。之后不改它就不升级。
 
 ## 8. 备份与恢复
 
@@ -149,7 +149,7 @@ docker run --rm -v genkiai_backups:/b:ro -v "$B":/out debian:bookworm-slim \
 11. `docker compose restart studio` 之后，账号、项目、设置都还在。
 12. 管理页的 Version 块读得到 Latest；有新版本时点 Update，确认拉到并重建（没有新版本时用第 7 节的手动命令走一遍）。
 
-iOS App 这一版的节点入口（节点簿、密码登录、推送登记）还没有出 TestFlight 包，这次先只测浏览器。
+iPhone App 连节点：登录页右下角点 ⓘ（Self-hosted nodes），填 `https://<NODE_HOST>`，点 Connect，再用用户名和密码登录。
 
 ## 10. 常见问题
 
