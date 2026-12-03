@@ -5,7 +5,7 @@
  * 「为我发声」例外：每一次思考是一次不存会话的 `claude -p --no-session-persistence`，上下文由调用方每次带上（会前交代 + 之前的记录）。
  * 原因：续接的会话存在 CLI 的会话文件里，会前交代会跟着落盘。
  *
- *   - 模型和 effort 取 Assistant 的标准（`assistantModelFor()` / `assistantEffortFor()`），由调用方在**每一场会议开始时**现取，这里不写模型名。
+ *   - 模型和 effort 取 Assistant 的标准（活目录的 `assistantModelFor` / `assistantEffortFor`：管理员的 Assistant 设置，没设就是发布默认），由调用方在**每一场会议开始时**现取，这里不写模型名。
  *   - 工具只有读文件和搜索（Read / Glob / Grep），没有命令行。密钥文件按现有的名单拒读（调用方给 deny 规则）。
  *   - 每一次思考拿到的是「上次之后的新句子」，回一个 JSON：要不要说话、要不要改共享画面、要不要在画面上留一句提示。
  *   - 系统提示词按角色分三份（`brainSystemPrompt`）：演讲者画共享画面、被叫到才说话；记录员只在被叫到名字时才被调用；

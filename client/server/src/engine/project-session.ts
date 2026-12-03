@@ -30,6 +30,7 @@ import { seatUserFor, skillStateRootFor } from "../units/identity.js";
 import { expectedMcpServers, mcpConfigJson, primeSeatLibrary, unitLibraryKey } from "./mcp-config.js";
 import { libraryContextSection, libraryFolderRevision } from "../library/folder.js";
 import { domainSeatContext, domainSeatPromptSection, domainSeatSettingsJson, type DomainSeatContext } from "../domains/index.js";
+import { seatEnforcesSettings } from "../domains/seat.js";
 import { entryExists, existingEntries } from "../units/fs.js";
 import { cloudBrowserPromptSection } from "../live-view.js";
 import { libraryPolicy } from "../library/policy.js";
@@ -51,6 +52,7 @@ import { rebuildFacts } from "./rebuild-facts.js";
 import { AskTally, AskWaitClock, type AskAnswerFacts } from "../ask-wait-clock.js";
 import type { AskTurnRef } from "../chat/chat-turns.js";
 import { CodexAppSession } from "./codex-session.js";
+import { GeminiAcpSession } from "./gemini-session.js";
 import type { CodexPluginInstallHost } from "./codex-plugin-install.js";
 import { buildHistoryReplayBlock, buildStudioSystemPrompt, stripProtocolMarkers } from "./prompts.js";
 import { buildSkillsContext } from "./skills-context.js";
@@ -853,7 +855,7 @@ export class ProjectSessionManager {
     try {
       const parsed = JSON.parse(raw) as Partial<CtxState>;
       if (typeof parsed.model === "string") provider = this.providerForModel(parsed.model);
-      else if (this.deps.db.kvGet(`cli-provider:${projectId}`) === "codex") provider = "codex";
+      else provider = this.adoptedProvider(this.deps.db.kvGet(`cli-provider:${projectId}`));
     } catch {
       /* 损坏旧值不迁移，由 hydrate 返回空状态 */
       return;
@@ -1834,8 +1836,8 @@ export class ProjectSessionManager {
     const jt = journalTurnOf(row);
     const facts = jt?.facts ?? {};
     const child = attach();
-    // billing 原样带过去：第二次重启照样读得到（不按此刻的设置重算）
-    const fixed = { provider, model: tag["model"] ?? null, effort: tag["effort"] ?? null, turnKey, pid: tag["pid"] ?? child.pid ?? null, seatFiles: tag["seatFiles"] ?? null, billing: tag["billing"] ?? null };
+    // billing、家（home）与 Gemini 报的实际模型（effectiveModel）原样带过去：第二次重启照样读得到（不按此刻的设置重算）
+    const fixed = { provider, model: tag["model"] ?? null, effort: tag["effort"] ?? null, turnKey, pid: tag["pid"] ?? child.pid ?? null, seatFiles: tag["seatFiles"] ?? null, billing: tag["billing"] ?? null, home: tag["home"] ?? null, ...(tag["effectiveModel"] !== undefined ? { effectiveModel: tag["effectiveModel"] } : {}) };
     const journal = SeatJournal.resume(this.deps.db, child, row, this.journalInit(s, child, fixed));
     s.journal = journal;
     if (turnKey) this.engineKeys.set(record.id, turnKey); // 接回的 CLI 手里是这一枚：它的 ask / cron 回调照常验得过
@@ -1874,6 +1876,17 @@ export class ProjectSessionManager {
         }
         // 空闲的 app-server（两轮之间、账上没有在飞轮）也要接：它的进程身份没有 ambient 轮可取，owner 落成 `adopted:<ch>`
         stream.adopt({ child, journal, base: row.seen_out, replay, threadId, turn: handed, openElicitations: jt?.elicitations ?? [], seatFiles: tag["seatFiles"], ownerTurnId: turnId ?? `adopted:${row.ch}`, billing: tag["billing"] === "platform" });
+      } else if (stream instanceof GeminiAcpSession) {
+        const sessionId = typeof facts["sessionId"] === "string" ? facts["sessionId"] : this.sessionIdForProvider(record.id, "gemini");
+        if (!sessionId) {
+          // No ACP session id on record: updates cannot be matched to a session. Swept like a session that cannot be reattached.
+          journal.close();
+          child.killWithIntent("SIGTERM", "orphan_sweep");
+          void SeatFileSet.adopt({ projectId: record.id }, tag["seatFiles"])?.remove();
+          if (turn) turn.reject(new Error("adopted gemini session has no session id on record"));
+          return true;
+        }
+        stream.adopt({ child, journal, base: row.seen_out, replay, sessionId, turn: handed, seatFiles: tag["seatFiles"], ownerTurnId: turnId ?? `adopted:${row.ch}`, effectiveModel: tag["effectiveModel"], accountId: resumeHomeFromTag(tag["home"])?.account });
       } else {
         // 归因按落账定：平台额度 / 自建端点的进程 ⇒ null（网关 / 端点的拒绝不是 Claude 账号的额度），否则 claude —— 不看此刻的目录与设置
         (stream as CliStreamSession).adopt({ child, journal, base: row.seen_out, replay, turn: handed, seatFiles: tag["seatFiles"], usageProvider: tag["billing"] === "platform" || provider === "custom" ? null : "claude", billing: tag["billing"] === "platform" });
@@ -1976,10 +1989,16 @@ export class ProjectSessionManager {
     };
   }
 
+  /** 这只席位的传输（三选一）：codex ⇒ app-server；gemini ⇒ ACP；claude 与自建端点 ⇒ Claude CLI。mock 引擎一律是回放脚本（Claude 流协议）。 */
+  private sessionClassFor(provider: EngineProvider): typeof CliStreamSession | typeof CodexAppSession | typeof GeminiAcpSession {
+    if (this.deps.cfg.engine === "mock") return CliStreamSession;
+    return provider === "codex" ? CodexAppSession : provider === "gemini" ? GeminiAcpSession : CliStreamSession;
+  }
+
   /** 接回的流：spawn 用的那些参数已经用过了，这里只给解析、看门狗与回调要的那几项。 */
   private adoptedStream(s: ProjState, provider: EngineProvider, model: string | undefined, turnId: string): EngineSession {
     const common = this.engineSeatCommon(s, provider, model, turnId);
-    return this.deps.cfg.engine !== "mock" && provider === "codex" ? new CodexAppSession(common) : new CliStreamSession(common);
+    return new (this.sessionClassFor(provider))(common);
   }
 
   /** 按 runTurn 起轮的样子摆好接回的那一轮（同一个 turnId / 回复消息 / 输出页），返回交给会话的收尾回调。 */
@@ -2110,13 +2129,13 @@ export class ProjectSessionManager {
     // 2026-09-22 · 自建端点的 env 同样停在 spawn 那一刻：管理员改了 endpoint / key ⇒ custom 流下一轮前重建；
     // 2026-10-25 · claude / codex 这格放计费段的版本：owner 切了平台额度 / 订阅、或换了 key ⇒ 下一轮前重建（旧进程还按旧的计费源跑）
     const modelConfigRev = provider === "custom" ? modelConfig().revision() : platformBillingRevision();
-    // W6 · 凭据版本：两家合计，三种 provider 都算（audit @ a1cb56f7 #2 / #4：每个席位都带两家账号凭据 —— 自建端点流也带改名的 claude 令牌与
-    // CODEX_HOME 给独立跑手，它的 endpoint / key 另走 modelConfigRev —— 切任一家的号都重建）
-    const credRev = seatCredentialRevision();
+    // W6 · 凭据版本：按这只席位带的几家算（audit @ a1cb56f7 #2 / #4：每个席位都带 claude + codex 两家账号凭据 —— 自建端点流也带改名的 claude
+    // 令牌与 CODEX_HOME 给独立跑手，它的 endpoint / key 另走 modelConfigRev；gemini 席位再加 gemini —— 切这几家任一家的号都重建）
+    const credRev = seatCredentialRevision(provider);
     // 2026-09-17 · 共享域上下文：每次取流**只算一次**（指纹比对 / 提示段 / --add-dir / --settings 四处同一份）。
     // 主项目入域只拿域目录（挂载 + 提示段，不写 settings；没入域 ⇒ 空上下文、指纹 "none"）—— domains/seat.ts 文件头。
-    // enforceable：claude CLI / mock 引擎会执行 --settings deny；Codex 不读 settings ⇒ 兄弟项目不挂（review #9）。
-    const dctx = await this.domainContextFor(record, provider !== "codex" || cfg.engine === "mock");
+    // enforceable：claude CLI / mock 引擎会执行 --settings deny；Codex / Gemini 不读 settings ⇒ 兄弟项目不挂（review #9）。
+    const dctx = await this.domainContextFor(record, seatEnforcesSettings(provider, cfg.engine));
     // W7（决议 41 ②）· 单元私有 library：先以单元身份扫私有根进缓存（清单 / --add-dir / --mcp-config 同源）；指纹进复用判据
     const unit = unitScopeOf(projectId);
     await primeSeatLibrary(unit);
@@ -2169,10 +2188,12 @@ export class ProjectSessionManager {
     // 补不上 ⇒ 不续（engine/resume-origin.ts 头注释），新会话一报 id 就覆盖它
     let resumeSessionId = this.sessionIdForProvider(projectId, provider) ?? undefined;
     const known = this.resumeOriginOf(projectId, provider, resumeSessionId);
-    const recovered = resumeSessionId ? await recoverResumeOrigin(accountProviderOf(provider), resumeSessionId, { projectId }, known) : null;
+    // 三家同一条路：gemini 的帧只发给声明了 `account.locate-session` 与 `account.gemini` 的接入端（recoverResumeOrigin 里把关），否则 `agent_unsupported` ⇒ 不续
+    const accountProvider = accountProviderOf(provider);
+    const recovered = !resumeSessionId ? null : await recoverResumeOrigin(accountProvider, resumeSessionId, { projectId }, known);
     const origin = recovered?.origin ?? null;
     if (origin && origin !== known) this.deps.db.kvSet(`cli-session-origin:${provider}:${projectId}`, encodeResumeOrigin(origin.id, origin, origin.savedAt));
-    const pin = pinSeatAccount(accountProviderOf(provider));
+    const pin = pinSeatAccount(accountProvider);
     const home = resumeHomeOf(pin, { projectId });
     if (recovered?.reason) {
       log.info("resume skipped: origin unknown", { projectId, turnId, provider, sessionId: resumeSessionId, accountId: home.account, reason: recovered.reason });
@@ -2269,13 +2290,15 @@ export class ProjectSessionManager {
     // 2-7 · 席位侧工具（MCP config 里的 ask-user-server、PATH 里的 genkiai-*）按接入端报的包目录拼：与规则路径同一时刻、同一条链路
     const tools = seatToolPathsFor(cfg, { projectId: record.id });
 
-    const Session = cfg.engine === "mock" || provider !== "codex" ? CliStreamSession : CodexAppSession;
+    const Session = this.sessionClassFor(provider);
     const stream: EngineSession = new Session({
       // 身份 / 相位 / 目录 / 模型 / 额度归因 / 停滞看门狗 / 轮内追加门 / 插件确认卡 / 回调：与接回的流同一份（engineSeatCommon）
       ...this.engineSeatCommon(s, provider, model, turnId),
       systemPrompt,
       boundedContext: true,
       addDirs,
+      // Gemini seats do not mount the company Library (gemini-session.ts `libraryDir`)
+      ...(provider === "gemini" ? { libraryDir: cfg.libraryRoot } : {}),
       settings,
       resumeSessionId,
       resumeOrigin: resumeSessionId ? origin : null,
@@ -2579,14 +2602,14 @@ export class ProjectSessionManager {
    * 队列空着时 Status 的 ctx 行就永远停在「—」。子项目聊天轮本身就是引擎轮所以没这个洞。
    *
    * 槽按**发帧的 Chat 流**的 provider 归（`ev.provider`，assistant 按 `want.provider` 带上）：custom（自建端点）同样是
-   * CLI 流式路径 ⇒ 归 custom 槽；其余归 claude（codex 聊天走 app-server 不经此路径，万一带 codex 也按 CLI 传输归 claude）。
+   * CLI 流式路径 ⇒ 归 custom 槽；gemini 的对话流（ACP 会话自己报用量）归 gemini 槽；其余归 claude（codex 聊天走 app-server 不经此路径，万一带 codex 也按 CLI 传输归 claude）。
    * 不按 `effectiveProvider`（那是 Design/Dev 引擎席的）——audit @ edfc7a7a F2：Dev=claude + Chat=custom 时自建模型的
    * 用量曾写进 `ctx:claude:<pid>` 并当 Claude 上下文展示，反过来 Claude 聊天用量写进 custom 槽，而且是落盘的。
    * 与引擎轮交错时 last-writer-wins —— 该行语义本就是「最近一轮会话的占用」。
    */
   chatCtx(record: ProjectRecord, ev: ChatCtxReport): void {
     const s = this.stateOf(record);
-    const slot: EngineProvider = ev.provider === "custom" ? "custom" : "claude";
+    const slot: EngineProvider = ev.provider === "custom" || ev.provider === "gemini" ? ev.provider : "claude";
     this.updateProviderCtx(s, slot, (ctx) => {
       if (ev.kind === "usage") {
         ctx.usedTokens = ev.contextTokens;

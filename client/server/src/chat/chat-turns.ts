@@ -97,17 +97,25 @@ export type TurnAttribution = AskAttribution & { jobId?: string } & BrowserBound
 /** `attributionOf` 交给 ask 注册路的来源：有一轮在跑就多带 `turnRef`，其余与 `AskAttribution` 相同（卡上只取 origin/label/askerId）。 */
 export type ServerAskAttribution = AskAttribution & { turnRef?: AskTurnRef };
 
-/** `issue()` 交回给调用方的把手：env 里要发的那枚 key + 退出时的注销。 */
+/** 绑在一把键上的担保扣住开关与封口（vouch-credential.ts 文件头「扣住」「封口」）。没给担保凭据表时三个都是空操作。 */
+export interface VouchGate {
+  hold(): void;
+  open(): void;
+  seal(): void;
+}
+
+/** `issue()` 交回给调用方的把手：env 里要发的那枚 key + 退出时的注销 + 这把 key 的担保扣住开关（只有 Gemini 席用）。 */
 export interface ChatTurnLease {
   key: string;
   release(): void;
+  vouchGate: VouchGate;
 }
 
 export class ChatTurnRegistry {
   private byKey = new Map<string, ChatTurnEntry>();
 
   /** `vouch`：担保凭据表（vouch-credential.ts）—— 租约释放即这枚 nonce 退役，它领过的那枚秘密一起作废。冒烟可不给。 */
-  constructor(private readonly vouch?: { forget(key: string): void }) {}
+  constructor(private readonly vouch?: { forget(key: string): void; hold(key: string): void; open(key: string): void; seal(key: string): void }) {}
 
   /** 起一个对话席子进程：发一枚 nonce（进 `GENKIAI_TURN_KEY`），返回带注销的把手。
    *  `attribution` = 这一轮是被什么带起来的（定时任务 / 某人在聊天里说话），省略 = `chat`。 */
@@ -126,8 +134,19 @@ export class ChatTurnRegistry {
       mail: null,
     });
     let released = false;
+    const vouch = this.vouch;
     return {
       key,
+      // 租约释放后不再扣、不再封：`forget` 已经清掉这把键，再 hold / seal 会留下一条永不解除的记录
+      vouchGate: {
+        hold: () => {
+          if (!released) vouch?.hold(key);
+        },
+        open: () => vouch?.open(key),
+        seal: () => {
+          if (!released) vouch?.seal(key);
+        },
+      },
       release: () => {
         if (released) return;
         released = true;

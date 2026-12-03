@@ -11,11 +11,14 @@
  * - 刷新/换端之后把还在跑的登录会话接回模态（add 上下文已丢 ⇒ 按 signin 接回，收场不误删）。
  */
 import { create } from "zustand";
-import type { AiBillingMeta, CliAccountMutation, CliAccountProvider, CliAccountsMeta, CliAccountView } from "./types.js";
+import { CLI_ACCOUNT_PROVIDERS, cliAccountGroup, cliAccountRows, type AiBillingMeta, type CliAccountMutation, type CliAccountProvider, type CliAccountsMeta, type CliAccountView } from "./types.js";
 import { cliAccountSignedIn, metaSessionGuard, sameMetaSession, mutateCliAccounts, useAuthStore } from "./stores.js";
 import { accountPromptSuppressed } from "./ai-billing.js";
 
 // ── 「需要引导」判定（T132 R3：单源、缺省为假）────────────────────────────────
+
+/** 引导要求各有 ≥1 个已登录账号的那两家。 */
+const SETUP_PROVIDERS: readonly CliAccountProvider[] = ["claude", "codex"];
 
 /**
  * 还欠着设置的 provider 名单（Meng 2026-08-27：判定改**按 provider 分账**——绑完 claude
@@ -23,13 +26,13 @@ import { accountPromptSuppressed } from "./ai-billing.js";
  * 它名下**每一个**账号都 `cliAccountSignedIn` 为假（名单为空也算——现实里注册表永远 seed
  * `primary`，「零账号」真正的样子是"有账号但全红"）。meta 未到 / 旧服务端没有 cliAccounts
  * 一律为空：首帧不许闪现。**不按 tenant / hostname / local 之类环境信号加门**。
+ * 只看 claude 与 codex：Gemini 是可选的，没有 Gemini 账号不算欠着设置。
  */
 export function cliProvidersNeedingSetup(meta: CliAccountsMeta | null | undefined): CliAccountProvider[] {
   if (!meta) return [];
   const out: CliAccountProvider[] = [];
-  for (const provider of ["claude", "codex"] as const) {
-    const group = provider === "claude" ? meta.claude : meta.codex;
-    if ((group?.accounts ?? []).every((a) => !cliAccountSignedIn(a))) out.push(provider);
+  for (const provider of SETUP_PROVIDERS) {
+    if ((cliAccountGroup(meta, provider)?.accounts ?? []).every((a) => !cliAccountSignedIn(a))) out.push(provider);
   }
   return out;
 }
@@ -77,16 +80,13 @@ export function clearCliAccountError(): void {
 /** flow 指向的账号视图（从当前 meta 查）；账号没了（别处删掉）⇒ null。 */
 export function cliLoginFlowAccount(flow: CliLoginFlow | null, meta: CliAccountsMeta | null | undefined): CliAccountView | null {
   if (!flow || !meta) return null;
-  const group = flow.provider === "claude" ? meta.claude : meta.codex;
-  return group?.accounts.find((a) => a.id === flow.id) ?? null;
+  return cliAccountGroup(meta, flow.provider)?.accounts.find((a) => a.id === flow.id) ?? null;
 }
 
 /** 有没有还在跑的登录会话（host 据此每 2s 轻轮询 cliAccounts）。 */
 export function cliLoginActive(meta: CliAccountsMeta | null | undefined): boolean {
   if (!meta) return false;
-  return [...(meta.claude?.accounts ?? []), ...(meta.codex?.accounts ?? [])].some(
-    (a) => a.login && a.login.status !== "success" && a.login.status !== "failed",
-  );
+  return cliAccountRows(meta).some(({ account: a }) => a.login && a.login.status !== "success" && a.login.status !== "failed");
 }
 
 /** 单个注册表动作：busy/error 进 store，应答 meta 由 mutateCliAccounts 落 auth store。 */
@@ -136,8 +136,7 @@ export function beginCliAccountSignin(provider: CliAccountProvider, account: { i
  */
 export async function beginCliAccountSetup(provider: CliAccountProvider): Promise<void> {
   const meta = useAuthStore.getState().meta?.cliAccounts;
-  const group = provider === "claude" ? meta?.claude : meta?.codex;
-  const empty = (group?.accounts ?? []).find((a) => !cliAccountSignedIn(a));
+  const empty = (cliAccountGroup(meta, provider)?.accounts ?? []).find((a) => !cliAccountSignedIn(a));
   if (empty) {
     beginCliAccountSignin(provider, empty);
     return;
@@ -145,7 +144,7 @@ export async function beginCliAccountSetup(provider: CliAccountProvider): Promis
   await beginCliAccountAdd(provider);
 }
 
-/** claude 授权码回贴。 */
+/** 授权码回贴（claude 与 gemini）。 */
 export function submitCliLoginCode(code: string): void {
   const { flow } = useCliLoginFlowStore.getState();
   if (!flow) return;
@@ -178,9 +177,8 @@ export function reconcileCliLoginFlow(meta: CliAccountsMeta | null | undefined):
     return;
   }
   if (!meta) return;
-  for (const provider of ["claude", "codex"] as const) {
-    const group = provider === "claude" ? meta.claude : meta.codex;
-    const live = group?.accounts.find((a) => a.login && a.login.status !== "success" && a.login.status !== "failed");
+  for (const provider of CLI_ACCOUNT_PROVIDERS) {
+    const live = cliAccountGroup(meta, provider)?.accounts.find((a) => a.login && a.login.status !== "success" && a.login.status !== "failed");
     if (live) {
       useCliLoginFlowStore.setState({ flow: { provider, id: live.id, mode: "signin" } });
       return;

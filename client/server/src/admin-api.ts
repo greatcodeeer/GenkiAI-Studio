@@ -23,6 +23,7 @@ import type { HostStats } from "@genkiai-studio/shared/host-stats";
 import type { BackupRunResult } from "./backup.js";
 import { readClaudeAccounts } from "./claude-account.js";
 import { readCodexAccounts } from "./codex-account.js";
+import { readGeminiAccounts } from "./gemini-account.js";
 import { memberLimitMessage, requestOriginOf, type HttpDeps } from "./http.js";
 import type { LiveViewManager } from "./live-view.js";
 import { NODE_DEFAULT_LANG_KV, nodeDefaultLang } from "./lang-detect.js";
@@ -96,7 +97,7 @@ export interface NodeAdminStatus {
   memory: { url: string | null; health: NodeMemoryHealth | null };
   cloak: { host: string; port: number };
   agent: { machineId: string; state: string; since: number | null; neverConnected: boolean } | null;
-  cli: { claude: CliSummary; codex: CliSummary };
+  cli: { claude: CliSummary; codex: CliSummary; gemini?: CliSummary };
   backup: BackupManifest | null;
   users: NodeAdminUser[];
   invites: Array<Pick<InviteInfo, "id" | "email" | "invitedByName" | "createdAt" | "claimedAt" | "teamId"> & { expiresAt?: number | null }>;
@@ -310,9 +311,12 @@ function cliSummary(): NodeAdminStatus["cli"] {
   try {
     const c = readClaudeAccounts();
     const x = readCodexAccounts();
+    const g = readGeminiAccounts();
     return {
       claude: { active: c.active, accounts: c.accounts.map((a) => ({ id: a.id, label: a.label, email: a.email, exists: a.exists, loggedIn: a.loggedIn ?? null })) },
       codex: { active: x.active, accounts: x.accounts.map((a) => ({ id: a.id, label: a.label, email: a.email, exists: a.exists, loggedIn: a.loggedIn ?? null })) },
+      // Gemini 可缺席：接入端不管它（旧接入端 / UID 隔离的机器）时没有这一格
+      ...(g.accounts.length ? { gemini: { active: g.active, accounts: g.accounts.map((a) => ({ id: a.id, label: a.label, email: a.email, exists: a.exists, loggedIn: a.loggedIn })) } } : {}),
     };
   } catch {
     return { claude: { active: "", accounts: [] }, codex: { active: "", accounts: [] } };

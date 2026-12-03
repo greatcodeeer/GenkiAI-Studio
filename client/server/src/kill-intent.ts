@@ -31,6 +31,7 @@ const log = createLogger("kill");
 export type KillSource =
   | "seat_tree_kill"            // 会话自己的升级杀（cancel/idle/stall 的落地手段，CliStreamSession）
   | "codex_tree_kill"           // 同上，codex app-server 席
+  | "gemini_tree_kill"          // 同上，Gemini ACP 席
   | "orphan_sweep"              // 1-3 · 接入端会话对账：清单里 Studio 不认识的会话（没有落账 / 不是认得的预览）⇒ 整棵树收掉 + release
   | "restart_studio"            // 协调重启：给 Studio 自己发 SIGINT
   | "host_update"               // 自更新流程的子进程超时

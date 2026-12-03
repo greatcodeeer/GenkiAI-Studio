@@ -567,7 +567,7 @@ export class StudioApi {
     return this.req<ClaudeAccountsMeta & { restarting: boolean }>("POST", "/api/claude-account", { id });
   }
 
-  /** 多账号注册表（claude + codex）动作面。**owner-only**（服务端拒）；switch 即时生效（W6：注入重跑 +
+  /** 多账号注册表（claude / codex / gemini）动作面。**owner-only**（服务端拒）；switch 即时生效（W6：注入重跑 +
    *  凭据版本，`restarting` 恒 false），add/remove/rename 只动注册表文件。
    *  add 的应答带 `added`（新账号 id）——Add 的产品形态是"加号 → 居中登录引导"，
    *  调用方拿它接力起 login 会话（旧服务端没有该字段 ⇒ undefined，调用方按无接力处理）。 */
@@ -605,7 +605,8 @@ export class StudioApi {
     return this.req("GET", "/api/space/models");
   }
 
-  /** 2026-09-22 · Model configuration：整份提交（claude / codex / customs[] 一起校验、一起落盘）。`customs[].apiKey` 只往上走，回来只有 hasKey；已存端点回传 `id`，key 才对得上。 */
+  /** 2026-09-22 · Model configuration：整份提交（claude / codex / customs[] 一起校验、一起落盘）。`customs[].apiKey` 只往上走，回来只有 hasKey；已存端点回传 `id`，key 才对得上。
+   *  `gemini` 与 `assistant` 可缺席：缺席 = 服务端原样保留已存的值；`assistant: null` = 跟随出厂默认。 */
   saveSpaceModelConfig(input: SpaceModelConfigInput): Promise<{ models: SpaceModelConfigView }> {
     return this.req("PUT", "/api/space/models", input);
   }

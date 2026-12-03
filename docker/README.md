@@ -4,7 +4,7 @@ One `docker compose up -d` runs a complete GenkiAI node on your own server: Stud
 
 | Service | Image | Role | Published ports |
 |---|---|---|---|
-| `studio` | `${GENKIAI_IMAGE}:${GENKIAI_TAG}` (built from `docker/Dockerfile`) | Studio server + web UI; runs the machine agent and every seat CLI (`claude`, `codex`, `uvx`) in the same container | none (behind `edge`) |
+| `studio` | `${GENKIAI_IMAGE}:${GENKIAI_TAG}` (built from `docker/Dockerfile`) | Studio server + web UI; runs the machine agent and every seat CLI (`claude`, `codex`, `gemini`, `uvx`) in the same container | none (behind `edge`) |
 | `memory` | `${GENKIAI_MEMORY_IMAGE}:${GENKIAI_TAG}` (built from `docker/memory.Dockerfile`) | memory service (graph + vectors); embeddings and extraction via Vercel AI Gateway | none |
 | `cloak` | `cloakhq/cloakbrowser:0.6.4@sha256:9e08a8f3…` | cloud browser (CDP on `cloak:9222`) | none |
 | `edge` | `caddy:2.11.7@sha256:36c24ad9…` | HTTPS for `NODE_HOST` (ACME), reverse proxy to `studio:9800` | 80, 443/tcp, 443/udp |
@@ -38,7 +38,7 @@ One `docker compose up -d` runs a complete GenkiAI node on your own server: Stud
 5. Create the first account. On first boot Studio writes a one-time setup token: `docker compose logs studio | grep setup-token` shows where, `docker compose exec studio cat /data/setup-token` prints it. Open `https://<NODE_HOST>`, enter the token, and create the owner account with a username (2-32 lowercase letters, digits, `.` `_` `-`; an e-mail address works too) and a password. The token file is deleted once the owner exists. An owner lands on the admin page after sign-in and reaches Studio with **Enter Studio** (`/studio`). Other members land on Studio. The admin page's **Members** section also sets the default language for new members. Until an owner sets it, new members get the owner's language. Existing members keep their own. Invite everyone else from the admin page: **Create invite link** gives a one-time link (valid 7 days); the new member opens it and chooses their own username and password. No e-mail addresses are involved. A pending invite can be revoked from the same table.
 6. Forgotten passwords. An owner opens the admin page's member list and clicks **Reset password**: Studio prints a one-time reset link (valid 24 hours, works once) that the owner hands to the member, who opens it and sets a new password. Owners never set or see anyone's password. If the only owner is locked out, run `docker compose exec studio node client/server/dist/node-reset-link.js` on the server: it prints a 15-minute reset link for the owner (add the account's login name, a username or e-mail address, when the node has several owners). Using a reset link signs out every existing session of that account.
 
-Then sign in to the engine CLIs once (Studio's account page runs `claude` / `codex` logins inside the container; credentials live in the `genkiai-home` volume), and paste a Vercel AI Gateway key on the admin page — Studio writes it to `/data/gateway.key`, which the memory service reads for embeddings and extraction.
+Then sign in to the engine CLIs once (Studio's account page runs `claude` / `codex` / `gemini` logins inside the container; credentials live in the `genkiai-home` volume), and paste a Vercel AI Gateway key on the admin page — Studio writes it to `/data/gateway.key`, which the memory service reads for embeddings and extraction.
 
 ## Update
 
@@ -68,7 +68,7 @@ Projects, staff workspaces, CLI logins and the memory store are **not** in that 
 | Volume | Contents |
 |---|---|
 | `genkiai_tenant` | projects, staff workspaces, installed skills, the company library and shared area |
-| `genkiai_genkiai-home` | the `genkiai` user's home: `claude` / `codex` logins, caches |
+| `genkiai_genkiai-home` | the `genkiai` user's home: `claude` / `codex` / `gemini` logins, caches |
 | `genkiai_memory-data` | the memory service's `/app/data`: `graph.db`, the `lancedb` vector tables, `memory-service.secret` (the key Studio uses to call it) |
 
 Back them up together, with your host's disk/volume snapshots or as tarballs while their writers are stopped (stopping `memory` is what makes the `graph.db` / `lancedb` copy consistent):
@@ -125,7 +125,7 @@ docker compose start memory studio
 - **Codex sandbox.** `codex exec --sandbox` (reviewer / bug-finder seats) relies on Linux namespaces that Docker's default seccomp and AppArmor profiles usually refuse. If codex seats fail with sandbox errors, either relax the `studio` service (`security_opt: ["seccomp=unconfined", "apparmor=unconfined"]` — weakens container isolation) or run codex without its own sandbox; the container is then the boundary.
 - **Host kernel.** The containers share the host's kernel, so kernel flaws are the host's to patch. CVE-2026-98432 (a remote, unauthenticated use-after-free in the IPv4 TCP handshake) is fixed only by a kernel update and a reboot; the reported root exploit needs an MPTCP listener. The MPTCP switch is per network namespace and every new namespace starts with it on, so the host's setting does not reach the containers: `docker-compose.yml` sets `net.mptcp.enabled: 0` on every service that has its own network (`x-kernel-hardening`). After you take a compose file with that line, run `docker compose up -d` so the containers are recreated, then check each one from the host with `sudo nsenter -t "$(docker inspect -f '{{.State.Pid}}' <container>)" -n cat /proc/sys/net/mptcp/enabled` (expect `0`; some images, such as watchtower, have no shell or `cat`, so read it from the host). Set it on the host as well (for example `net.mptcp.enabled=0` in `/etc/sysctl.d/99-genkiai.conf`) unless you use MPTCP.
 - **Remote Assist** binaries (`genkiai-assist` for Windows, Linux and macOS) are built into the image and served by the node itself at `https://<NODE_HOST>/dl/`.
-- **Engine CLI versions** are pinned in the image (`CLAUDE_CODE_VERSION`, `CODEX_VERSION` build args) and do not self-update; a new image brings new versions.
+- **Engine CLI versions** are pinned in the image (`CLAUDE_CODE_VERSION`, `CODEX_VERSION`, `GEMINI_CLI_VERSION` build args) and do not self-update; a new image brings new versions.
 - **pnpm** is preinstalled through Corepack at the version pinned in `client/package.json` (`packageManager`, hash-checked at build time) into a read-only `COREPACK_HOME=/usr/local/share/corepack`, so Studio's verification runs and web previews work offline. A project whose `packageManager` pins a different pnpm version cannot download it there; run that project's commands with `COREPACK_HOME=$HOME/.cache/node/corepack`.
 - **Docker API version.** watchtower 1.7.1 defaults to Docker API 1.25, which Docker Engine 29+ rejects; compose sets `DOCKER_API_VERSION=1.44` (`UPDATER_DOCKER_API_VERSION` in `.env`). On an engine older than 25 set it to the value of `docker version --format '{{.Server.APIVersion}}'`.
 
@@ -157,7 +157,7 @@ Auto-update compares only the Studio image's revision. If `studio:latest` moves 
 
 The registry packages must be public (or every node must `docker login` and mount its credentials into the updater). Cross-architecture builds under QEMU work but are slow (native addons compile under emulation); building each architecture on a native builder is faster.
 
-Optional build args of the Studio image: `CLAUDE_CODE_VERSION` (default 2.1.325), `CODEX_VERSION` (0.169.0), `UV_VERSION` (0.11.17, same as Spaces) with `UV_SHA256_AMD64` / `UV_SHA256_ARM64` (the release tarball is checked against these before it is unpacked; change all three together), `RELEASE_REASON`. Base images and third-party images are pinned by tag and multi-arch digest; to upgrade one, change the tag and the digest together. The Studio image is built by `client/scripts/host/build-release.sh`, the same recipe Spaces use, on Node 24.18.1 (Node ≥ 24.19 headers make better-sqlite3 abort; do not bump the base images).
+Optional build args of the Studio image: `CLAUDE_CODE_VERSION` (default 2.1.325), `CODEX_VERSION` (0.169.0), `GEMINI_CLI_VERSION` (0.72.0), `UV_VERSION` (0.11.17, same as Spaces) with `UV_SHA256_AMD64` / `UV_SHA256_ARM64` (the release tarball is checked against these before it is unpacked; change all three together), `RELEASE_REASON`. Base images and third-party images are pinned by tag and multi-arch digest; to upgrade one, change the tag and the digest together. The Studio image is built by `client/scripts/host/build-release.sh`, the same recipe Spaces use, on Node 24.18.1 (Node ≥ 24.19 headers make better-sqlite3 abort; do not bump the base images).
 
 The memory image compiles only `src/` with `tsc`. `@aws-sdk/client-s3`, `ioredis` and `mysql2` are still in the root `dependencies` (no caller in `src/`), so they are installed into the image until the dependency table is trimmed. Its default `config.json` is `docker/memory.config.json`; mount your own at `/app/config.json` to change models. What the default sets:
 

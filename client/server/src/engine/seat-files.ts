@@ -36,11 +36,13 @@ import type { TenantCtx } from "./tenant-env.js";
 
 const log = createLogger("seat-files");
 
-/** 席位读的文件名（一只进程一个目录，名字固定）：CLI 的 `--mcp-config` / `--settings`、review CLI 的 `GENKIAI_MODEL_CATALOG_PATH`。 */
-export type SeatFileName = "mcp-config.json" | "settings.json" | "model-catalog.json";
+/** 席位读的文件名（一只进程一个目录，名字固定）：CLI 的 `--mcp-config` / `--settings`、review CLI 的 `GENKIAI_MODEL_CATALOG_PATH`；
+ *  Gemini 席的两份在子目录 `.gemini/` 下：这个目录本身就是 Gemini 席的家目录（`GEMINI_CLI_HOME`，接入端补齐账号状态的链接），
+ *  `.gemini/settings.json` 是它的用户设置、`.gemini/GEMINI.md` 是全局上下文文件（席位提示词，进模型的 system instruction）。 */
+export type SeatFileName = "mcp-config.json" | "settings.json" | "model-catalog.json" | ".gemini/settings.json" | ".gemini/GEMINI.md";
 export interface SeatFile {
   name: SeatFileName;
-  /** Studio 渲染好的全文（JSON）。 */
+  /** Studio 渲染好的全文（JSON；`GEMINI.md` 是 Markdown）。 */
   content: string;
 }
 
@@ -244,6 +246,11 @@ export class SeatFileSet {
     return `${this.machineDir}/${name}`;
   }
 
+  /** 这个目录本身在工作机上的路径（Gemini 席把它当家目录）；接回来的集合 ⇒ null。 */
+  get machineRoot(): string | null {
+    return this.machineDir;
+  }
+
   /**
    * 覆盖写已有的一份（热重载 settings）；这个集合里没有它 / 已删 ⇒ false。**先写临时名、再 rename**（1-8 review minor 8）：原地截断再写，
    * 会热重载的 CLI 在两步之间读到的是空文件 / 半份 JSON（deny 规则在那一瞬间整份缺席）。临时名随机、独占创建，同目录内 rename 原子。
@@ -280,6 +287,11 @@ export class SeatFileSet {
   private async put(name: SeatFileName, content: string): Promise<void> {
     const p = join(this.dir, name);
     const fs = unitFsFor(p);
+    // 子目录里的那几份（`.gemini/…`）：子目录与配置目录同一个模式
+    if (dirname(p) !== this.dir) {
+      await fs.mkdir(dirname(p), { recursive: true, mode: this.modes.dir });
+      if (needsChmod(this.modes.dir)) await fs.chmod(dirname(p), this.modes.dir);
+    }
     await fs.writeFile(p, content, { mode: this.modes.file });
     if (needsChmod(this.modes.file)) await fs.chmod(p, this.modes.file);
   }

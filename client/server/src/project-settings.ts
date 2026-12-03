@@ -4,7 +4,7 @@ import { MODEL_CATALOG, followRetiredModelId, modelsFor, effortsFor, effortForMo
 import { normalizeEffortSetting, resolveClaudeEffort } from "@genkiai-studio/shared/effort";
 import type { StudioDb } from "./db.js";
 import type { StudioConfig } from "./config.js";
-import { currentCatalog, MERGED_CATALOG_FILE, modelConfig } from "./model-config.js";
+import { currentCatalog, MERGED_CATALOG_FILE, modelConfig, providerOf, selectableCatalog } from "./model-config.js";
 import { DESIGN_MODEL_WHITELIST } from "./models.js";
 import type { SeatFile } from "./engine/seat-files.js";
 
@@ -108,12 +108,21 @@ export function settingsChangeScope(before: Partial<ProjectModelSettings>, next:
 }
 /** Validate the complete candidate before any write; absent PATCH keys preserve overrides.
  *  A retired shipped id (`RETIRED_MODEL_IDS`) is accepted and stored as its successor: a client that still runs an older
- *  catalog keeps sending the old id for a while (Ethan 2026-11-10, Fable 5.1 → 5.2), and that must not turn into `bad_model`. */
+ *  catalog keeps sending the old id for a while (Ethan 2026-11-10, Fable 5.1 → 5.2), and that must not turn into `bad_model`.
+ *  Gemini models are valid for Design / Dev / Chat only (`modelsFor`): Review and the two subagent minimums answer `bad_model`.
+ *  A Gemini model has no effort tiers, so an effort override on its role is stored as NULL (effective effort "") instead of
+ *  answering `bad_effort`: a client that switches the model alone keeps sending the effort it had.
+ *  A model that differs from the stored value must be in `selectableCatalog()` (a host that cannot run Gemini answers
+ *  `bad_model` for a new Gemini choice); the stored value itself is checked against the live catalog. */
 export function parseProjectSettings(body: unknown, cfg: StudioConfig, before: ProjectModelSettings = EMPTY_MODEL_SETTINGS):
   { settings: ProjectModelSettings; error?: never } | { error: "bad_model" | "bad_effort"; settings?: never } {
   const input = body && typeof body === "object" ? body as Record<string, unknown> : {};
-  const settings = normalizeStoredProjectSettings(before, cfg);
+  const stored = normalizeStoredProjectSettings(before, cfg);
+  const settings = { ...stored };
   const defaults = projectDefaults(cfg);
+  // A new choice must be selectable on this host (`selectableCatalog`); the value the project already stores stays valid
+  // against the live catalog, so saving other fields of a project that keeps a model this host cannot run does not fail.
+  const selectable = selectableCatalog();
   for (const role of PROJECT_MODEL_ROLES) {
     for (const key of [role.model, role.effort]) {
       if (!Object.prototype.hasOwnProperty.call(input, key)) continue;
@@ -122,7 +131,12 @@ export function parseProjectSettings(body: unknown, cfg: StudioConfig, before: P
       settings[key] = typeof raw === "string" ? (key === role.effort ? normalizeEffortSetting(raw) : followRetiredModelId(raw.trim())) || null : null;
     }
     const model = settings[role.model] || defaults[role.defaultModel];
-    if (settings[role.model] && !modelsFor(role.id, currentCatalog()).some((m) => m.id === model)) return { error: "bad_model" };
+    const choices = settings[role.model] === stored[role.model] ? currentCatalog() : selectable;
+    // Only an override is checked. An inherited instance default (STUDIO_MODEL, STUDIO_PLAN_MODEL, STUDIO_CHAT_MODEL) is not
+    // checked against `selectableCatalog()`: a Gemini default on a host that cannot run Gemini gives a seat start that fails
+    // with the agent's ENOTSUP reason.
+    if (settings[role.model] && !modelsFor(role.id, choices).some((m) => m.id === model)) return { error: "bad_model" };
+    if (providerOf(model) === "gemini") settings[role.effort] = null;
     const effort = settings[role.effort];
     if (effort && !effortsFor(model, currentCatalog()).includes(normalizeEffortSetting(effort))) return { error: "bad_effort" };
   }

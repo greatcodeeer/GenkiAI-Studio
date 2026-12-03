@@ -146,6 +146,13 @@ const SKILL_HIDDEN_DEFAULT = new Set(["alpha-vantage", "ark-trades", "crypto-hol
 const SKILL_NOT_APPLICABLE = new Set<string>([]);
 /** 内置/保留 MCP slug：自定义不得占用（genkiai-staff 是 staff 席变体追加的系统 server）。 */
 const MCP_RESERVED = new Set(["genkiai-ask-user", "matlab", "genkiai-staff", "elevenlabs"]);
+/**
+ * 自定义 MCP 新建 / 编辑时拒收的前缀：`genkiai-` 归 Studio 自己的 server（engine/mcp-config.ts 构造）。宿主待遇（Studio 的 env、
+ * `trust`、只读席位放行）只按构造处给的名单发（`hostMcpServerNames`），不按前缀；这里拒收是免得清单里出现看着像系统 server 的条目。
+ * 已经存着的这种条目照常加载，只是从来拿不到宿主待遇。
+ */
+const MCP_RESERVED_PREFIX = "genkiai-";
+const RESERVED_PREFIX_ERROR = { error: `Slugs starting with "${MCP_RESERVED_PREFIX}" are reserved for Studio's own MCP servers`, code: "reserved_slug" } as const;
 
 const SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
@@ -945,6 +952,7 @@ export class LibraryPolicyService {
     if (!root) return { error: "Custom MCP entries are unavailable on this host", code: "no_custom_root" };
     const slug = input.slug.trim();
     if (!SLUG_RE.test(slug)) return { error: "Slug must be lowercase letters/digits/dots/dashes (max 64)", code: "bad_slug" };
+    if (slug.startsWith(MCP_RESERVED_PREFIX)) return { ...RESERVED_PREFIX_ERROR };
     const command = input.command?.trim();
     if (!command) return { error: "Command is required", code: "bad_command" };
     const args = Array.isArray(input.args) ? input.args.map(String).filter((a) => a.length > 0) : [];
@@ -1052,6 +1060,7 @@ export class LibraryPolicyService {
     input: { slug: string; command: string; args?: string[]; env?: Record<string, string>; keepEnv?: string[]; description?: string },
     ctx: LibraryCtx,
   ): Promise<{ ok: true } | { error: string; code: string }> {
+    if (input.slug.trim().startsWith(MCP_RESERVED_PREFIX)) return { ...RESERVED_PREFIX_ERROR };
     const entry = this.panelEntry("mcp", input.slug.trim(), ctx, true);
     if ("error" in entry) return entry;
     const command = input.command?.trim();

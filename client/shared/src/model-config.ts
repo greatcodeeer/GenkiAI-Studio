@@ -12,13 +12,15 @@
  */
 import { MODEL_CATALOG, MODEL_PROVIDERS, type ModelOption, type ModelProvider } from "./models.js";
 
-// `MODEL_PROVIDERS`（claude / codex / custom 穷举）自 audit @ 2deeb563 F1 起声明在 models.ts（db.ts 的 kv 清理与 New Chat 都读它）；这里只用，不再另声明。
+// `MODEL_PROVIDERS`（claude / codex / gemini / custom 穷举）自 audit @ 2deeb563 F1 起声明在 models.ts（db.ts 的 kv 清理与 New Chat 都读它）；这里只用，不再另声明。
 /** Providers whose lists come from the shipped catalog when unedited. */
-export const CATALOG_PROVIDERS = ["claude", "codex"] as const;
+export const CATALOG_PROVIDERS = ["claude", "codex", "gemini"] as const;
 export type CatalogProvider = (typeof CATALOG_PROVIDERS)[number];
 
 /** Effort tiers the page offers as toggles. claude = the Claude CLI `--effort` enum (low…max); codex = the app-server's
- *  reasoning levels (the catalog's union). A **custom** endpoint has no toggle row (2026-09-22 night, Ethan: "the effort
+ *  reasoning levels (the catalog's union). **gemini** has no tiers at all (the Gemini CLI takes no effort parameter):
+ *  its toggle row is empty, its models carry `efforts: []` and the seats pass no effort.
+ *  A **custom** endpoint has no toggle row (2026-09-22 night, Ethan: "the effort
  *  here should all be typed by hand — different models take none or other values"): its list is free text, one value at
  *  a time (`CUSTOM_EFFORT_PATTERN`, at most `CUSTOM_EFFORT_MAX`), stored verbatim in typed order, may be **empty**
  *  (= the seats send no `--effort`; 2026-09-22 pm), and each value reaches the Claude CLI verbatim as `--effort <value>`.
@@ -28,6 +30,7 @@ export type CatalogProvider = (typeof CATALOG_PROVIDERS)[number];
 export const EFFORT_CHOICES: Record<ModelProvider, readonly string[]> = {
   claude: ["low", "medium", "high", "xhigh", "max"],
   codex: ["low", "medium", "high", "xhigh", "max", "ultra"],
+  gemini: [],
   custom: [],
 };
 /** A typed custom effort value: letters, digits, `.` `_` `-`; no leading `-` (the settings' `-N` shorthand must not collide); 1–32 chars. */
@@ -91,10 +94,26 @@ export interface ModelProviderCorrection {
   to: CatalogProvider;
 }
 
+/** The administrator's Assistant choice as the page reads it. `custom: false` = following the release default
+ *  (`model` / `effort` are then what the release default resolves to). */
+export interface AssistantModelSetting {
+  model: string;
+  /** "" when the model has no effort tiers. */
+  effort: string;
+  custom: boolean;
+}
+/** What the page writes back for the Assistant: a model from `modelsFor("staff")` of the live catalog and one of its efforts. */
+export interface AssistantModelInput {
+  model: string;
+  effort: string;
+}
+
 /** What the Space configuration page reads. */
 export interface SpaceModelConfigView {
   claude: ProviderModelConfig;
   codex: ProviderModelConfig;
+  /** The Gemini model list. Its `efforts` is always empty. */
+  gemini: ProviderModelConfig;
   customs: CustomEndpointConfig[];
   /** Shipped-catalog lists (the page shows a "Catalog" tag while a provider still matches them; no Reset button since 2026-09-22 pm). */
   defaults: Record<CatalogProvider, ProviderModelConfig>;
@@ -106,18 +125,25 @@ export interface SpaceModelConfigView {
   shadowed: string[];
   providerCorrections?: ModelProviderCorrection[];
   effortChoices: Record<ModelProvider, readonly string[]>;
+  /** The model and effort every Assistant runs. */
+  assistant: AssistantModelSetting;
   updatedAt: number | null;
 }
-/** What the page writes back — the whole list of custom endpoints replaces the stored one (absent = leave it alone). */
+/** What the page writes back — the whole list of custom endpoints replaces the stored one (absent = leave it alone).
+ *  `gemini` and `assistant` are optional: absent = leave the stored value alone (a client that predates them sends
+ *  neither); `assistant: null` = follow the release default. */
 export interface SpaceModelConfigInput {
   claude: ProviderModelConfig;
   codex: ProviderModelConfig;
+  gemini?: ProviderModelConfig;
   customs: CustomEndpointInput[];
+  assistant?: AssistantModelInput | null;
 }
 /** The server's stored shape minus the secrets (each endpoint's apiKey lives beside it, server-only). `null` = follow the catalog. */
 export interface StoredProviderLists {
   claude: ProviderModelConfig | null;
   codex: ProviderModelConfig | null;
+  gemini: ProviderModelConfig | null;
   customs: StoredCustomEndpoint[];
 }
 /** The card's "Test" button (2026-09-22 pm): the server probes the endpoint the way the Claude CLI would reach it.
@@ -140,8 +166,9 @@ export interface CustomEndpointTestResult {
   detail: string;
 }
 
-/** Canonical effort order for a provider: the choices' order, unknown tiers dropped. `custom` has no choices — its typed
- *  values are kept verbatim (trimmed, de-duplicated, typed order); whether each is acceptable is `customEffortError`. */
+/** Canonical effort order for a provider: the choices' order, unknown tiers dropped (`gemini` has no choices, so its
+ *  list is always empty). `custom` has no choices either — its typed values are kept verbatim (trimmed, de-duplicated,
+ *  typed order); whether each is acceptable is `customEffortError`. */
 export function orderEfforts(provider: ModelProvider, efforts: readonly string[]): string[] {
   if (provider === "custom") return [...new Set(efforts.map((e) => e.trim()).filter(Boolean))];
   const wanted = new Set(efforts);
@@ -155,7 +182,7 @@ export function customEffortError(raw: string): string | null {
   return CUSTOM_EFFORT_PATTERN.test(s) ? null : "Effort values use letters, digits and . _ - only (up to 32 characters, no leading -).";
 }
 
-/** The shipped catalog's lists for a provider (model order preserved; efforts = union in canonical order). */
+/** The shipped catalog's lists for a provider (model order preserved; efforts = union in canonical order, empty for `gemini`). */
 export function catalogProviderConfig(provider: CatalogProvider, base: readonly ModelOption[] = MODEL_CATALOG): ProviderModelConfig {
   const models = base.filter((m) => m.provider === provider);
   return {
@@ -190,8 +217,9 @@ export function customEndpointFor<T extends { endpoint: string; models: readonly
 /**
  * The live catalog = shipped catalog ⊕ this configuration. Per provider the configured list wins (labels and
  * `defaultFor` are taken from the shipped entry when the id is known); pinned ids are re-added if a list dropped
- * them (the server rejects such a save, this is the belt to that suspender). Custom models come last, endpoint by
- * endpoint (each endpoint's own effort list; an id already taken by an earlier provider / endpoint is skipped).
+ * them (the server rejects such a save, this is the belt to that suspender). A configured list with no efforts takes
+ * the shipped catalog's tiers for that provider, which for `gemini` is the empty list. Custom models come last, endpoint
+ * by endpoint (each endpoint's own effort list; an id already taken by an earlier provider / endpoint is skipped).
  */
 export function mergeModelCatalog(config: Partial<StoredProviderLists> | null | undefined, base: readonly ModelOption[] = MODEL_CATALOG, pinned: readonly string[] = pinnedModelIds([], base)): ModelOption[] {
   const out: ModelOption[] = [];

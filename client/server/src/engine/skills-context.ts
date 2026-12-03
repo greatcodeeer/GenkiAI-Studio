@@ -55,7 +55,7 @@ Important reminders — review & bugfinder (trigger on SEMANTIC INTENT, not keyw
  * 猜出来的往往是一张并不存在的"安装卡"。现在落点在租户根的 library-custom 下、席位写得进（隔离开着时是自己单元的私有根），这一段把路径与格式说清楚。
  * 两个根都取不到（母舰/开发态没配）就整段不注入，绝不给一条走不通的指路。
  */
-export function buildLibraryInstallContext(provider: "claude" | "codex" = "claude", unit: string | null = null, toMachine?: PromptPathOf): string {
+export function buildLibraryInstallContext(provider: "claude" | "codex" | "gemini" = "claude", unit: string | null = null, toMachine?: PromptPathOf): string {
   const policy = libraryPolicy();
   const at = toMachine ?? ((p: string) => p);
   // 5-2 · 段里点名的四个根都是席位在它那台机器上写的路径（经 toMachine）；任何一个拼不出 ⇒ 整段不注入（不给走不通的指路）
@@ -80,6 +80,7 @@ export function buildLibraryInstallContext(provider: "claude" | "codex" = "claud
   // 席位用内置 `request_plugin_install` 发起，Studio 把它变成聊天里的确认卡（engine/codex-plugin-install.ts）。
   // Claude 没有这条通道，"没有安装卡"那句对它仍然成立 —— 两段不能混：给 Codex 席说"没有卡"，它就会
   // 像 olaf369 那样把自己工具的回执解释成"平台的卡坏了"。
+  // Gemini（与 Claude 一样）没有 curated 插件通道：装 skill / MCP 就是上面两次写文件，收尾用同一句「没有安装卡」。
   const closing =
     provider === "codex"
       ? `Codex curated plugins (Figma, GitHub, Notion, … — the \`<recommended_plugins>\` list you are given) are a separate channel: call your built-in \`request_plugin_install\` tool **once** and wait. Studio turns that request into a confirmation card in this chat (only the Space owner/admin can answer it); if the plugin needs authorization, Studio then posts an authorization link and a second card. Do not retry \`request_plugin_install\` in a loop and never say a "plugin install card failed to render" — the card is this chat's ask card, and a declined card is a human decision. Anything that is not a curated plugin (a custom MCP server, a skill) is installed by the two file writes above.`

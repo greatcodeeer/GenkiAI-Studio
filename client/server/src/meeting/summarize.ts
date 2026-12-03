@@ -8,21 +8,22 @@
  * 一次性 CLI 调用拿不到 tool-use 约束，只能在解析侧兜住。解析不出 → 抛错，由流水线
  * 落成 failed 并在聊天里说明，绝不静默当成"没有调整方案"。
  *
- * 模型路由按型号前缀：`gpt-*` 走 `codex exec`（终稿用 `--output-last-message` 落文件，
- * 它的 stdout 混着会话预告，正则捞终稿必然脆），其余走 `claude -p`（stdout 即终稿）。
+ * 模型路由按活目录给的 provider（`oneShotRoute`）：Codex 模型走 `codex exec`（终稿用 `--output-last-message` 落文件，
+ * 它的 stdout 混着会话预告，正则捞终稿必然脆），Claude / 自建端点走 `claude -p`（stdout 即终稿），
+ * Gemini 模型改跑出厂缺省 Dev 模型（Gemini CLI 只由席位经 ACP 驱动）。传输（自建端点的 env、平台额度的网关 env / Codex 覆盖参数 / key）
+ * 按真正跑的那个模型由 `oneShotTransport` 给，与异常分诊同一份。
  * 两种 argv 形状都在 2026-07-30 实测跑通过。
  */
 import { killTenant, tenantSpawn, type TenantCtx } from "../engine/exec.js";
-import { ISOLATED_SETTINGS_CLI_ARGS, NO_MCP_CLI_ARGS } from "../engine/cli-session.js";
 import { seatMachinePath } from "../engine/seat-files.js";
-import { join } from "node:path";
-import { unitFsFor, unitTmpDirFor } from "../units/fs.js";
+import { unitFsFor } from "../units/fs.js";
 import type { QueueItemType, UserLang } from "@genkiai-studio/shared/types";
 import { checkQueueDetails, checkQueueTitle } from "@genkiai-studio/shared/limits";
 import { createLogger } from "../log.js";
 import { languageName } from "../chat/lang.js";
 import { guardChildStdin } from "../child-stdin.js";
 import { apiErrorInOutput, withTransientRetry } from "./transient.js";
+import { oneShotClaudeArgs, oneShotCodexEffortArgs, oneShotLastMessageFile, oneShotRoute, oneShotTransport } from "../anomaly-triage.js";
 
 const log = createLogger("meeting-sum");
 
@@ -44,15 +45,20 @@ export interface MeetingSummary {
 }
 
 /** 一次性 CLI 调用：prompt 走 stdin，返回终稿全文。 */
-async function runOneShot(ctx: TenantCtx, prompt: string, model: string, effort: string, cwd: string | null, portTag: number): Promise<string> {
-  const isCodex = model.startsWith("gpt");
+async function runOneShot(ctx: TenantCtx, prompt: string, devModel: string, devEffort: string, cwd: string | null, portTag: number): Promise<string> {
+  // CLI by the model's catalog provider; a Gemini Dev model runs on the release default Dev model (`oneShotRoute`).
+  const { model, effort, cli } = oneShotRoute(devModel, devEffort);
+  const isCodex = cli === "codex";
+  const transport = oneShotTransport(model, cli);
   // 2026-09-24 uid 隔离（决议 31 ⑦）：codex 以负载单元身份写 last-message ⇒ 落该单元的 TMPDIR（关着 = 平台 tmpdir()），读 / 删经 unitFsFor
-  const lastMessageFile = isCodex ? join(unitTmpDirFor(ctx), `genkiai-meeting-${process.pid}-${Date.now().toString(36)}.txt`) : null;
+  const lastMessageFile = isCodex ? oneShotLastMessageFile(ctx, "meeting") : null;
   const bin = isCodex ? "codex" : "claude";
   const args = isCodex
     ? [
         "exec",
         "-m", model,
+        ...oneShotCodexEffortArgs(effort),
+        ...transport.codexArgs,
         "--skip-git-repo-check",
         // 不留会话文件 + 只读沙箱：这一轮纯文本归纳，不该有任何写盘/执行能力
         "--ephemeral",
@@ -61,8 +67,13 @@ async function runOneShot(ctx: TenantCtx, prompt: string, model: string, effort:
         "-o", seatMachinePath(ctx, lastMessageFile!),
         "-",
       ]
-    // R8-T3-1 · 不吃席位写得到的 settings 源（项目 .claude/settings*.json 的 hooks / env），见 ISOLATED_SETTINGS_CLI_ARGS
-    : ["-p", "--model", model, ...NO_MCP_CLI_ARGS, ...ISOLATED_SETTINGS_CLI_ARGS, ...(effort ? ["--effort", effort] : [])];
+    // R8-T3-1 · 不吃席位写得到的 settings 源；无内置工具、不落会话文件，见 oneShotClaudeArgs
+    : oneShotClaudeArgs(model, effort);
+  // last-message 文件每条出口都删：成功 / 非零退出 / 超时 / error 走 promise 的 finally；超时后晚到的 close 再删一次（被杀前可能刚写下）。
+  // 起不来（tenantSpawn 抛）时 codex 没跑过，没有文件。
+  const removeLastMessage = async (): Promise<void> => {
+    if (lastMessageFile) await unitFsFor(lastMessageFile).rm(lastMessageFile, { force: true }).catch(() => undefined);
+  };
 
   // W2：走执行缝；W7：oneshot 同样带租户身份；1-1 起经接入端起（起不来在这里抛，与从前 error 支同一个结局）
   const child = await tenantSpawn(ctx, bin, args, {
@@ -70,8 +81,8 @@ async function runOneShot(ctx: TenantCtx, prompt: string, model: string, effort:
     stdio: ["pipe", "pipe", "pipe"],
     // 自有进程组：超时可以整树收割，且绝不波及网关自身的进程组（本仓明令禁止组杀共享组）
     detached: true,
-    env: { ...process.env, CLAUDECODE: undefined, DISABLE_AUTOUPDATER: "1", GENKIAI_STUDIO_PORT: String(portTag) }, // DISABLE_AUTOUPDATER：R8-SC-2，见 cli-session
-  });
+    env: { ...process.env, CLAUDECODE: undefined, DISABLE_AUTOUPDATER: "1", GENKIAI_STUDIO_PORT: String(portTag), ...transport.env }, // DISABLE_AUTOUPDATER：R8-SC-2，见 cli-session
+  }, transport.seatSecrets);
   return new Promise<string>((resolvePromise, reject) => {
     // 超时路径会 SIGKILL 整个进程组，而 prompt（整场会议记录）那次写往往还在半路 ⇒ 异步
     // EPIPE。失败语义已由下面的 timer/close/error 覆盖，这里只挡住它外溢成进程级异常。
@@ -100,16 +111,14 @@ async function runOneShot(ctx: TenantCtx, prompt: string, model: string, effort:
       reject(e);
     });
     child.on("close", async (code) => {
-      if (settled) return;
+      if (settled) {
+        await removeLastMessage();
+        return;
+      }
       settled = true;
       clearTimeout(timer);
       let text = out;
-      if (lastMessageFile) {
-        text = await unitFsFor(lastMessageFile).readFile(lastMessageFile, "utf-8").catch(() => "");
-        await unitFsFor(lastMessageFile).rm(lastMessageFile, { force: true }).catch(() => {
-          /* 临时文件清理失败不影响结果 */
-        });
-      }
+      if (lastMessageFile) text = await unitFsFor(lastMessageFile).readFile(lastMessageFile, "utf-8").catch(() => "");
       if (code !== 0 && !text.trim()) {
         reject(new Error(`${bin} exited with ${code}${err.trim() ? `: ${err.trim().slice(-400)}` : ""}`));
         return;
@@ -128,7 +137,7 @@ async function runOneShot(ctx: TenantCtx, prompt: string, model: string, effort:
     });
     child.stdin.write(prompt);
     child.stdin.end();
-  });
+  }).finally(removeLastMessage);
 }
 
 /**

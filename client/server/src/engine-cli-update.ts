@@ -21,6 +21,8 @@
  *     （主包与各平台子包都没有 install 脚本，`npm view … scripts` 实测为空 ⇒ --ignore-scripts 不缺东西）。落点是 npm 全局 bin（`npm prefix -g` + /bin，
  *     母舰 /opt/homebrew/bin）。引擎按 Studio 进程的 PATH 解析裸名，而那个 PATH 是起 pm2 app 的 shell 烤进去的（ecosystem 不设 PATH），顺序不归这里管：
  *     PATH 上排在 npm bin 前面的另一份（如 standalone 的 ~/.local/bin/codex）会压住新装的这份 ⇒ ④ 报 warn，终局行带 verdict:"shadowed" 与两条路径。
+ *   · gemini 是 npm 全局装（`npm install -g --ignore-scripts @google/gemini-cli@<ver>`，落点同 codex：`npm prefix -g` + /bin/gemini）。
+ *     它是可选的第三个引擎：PATH 上**没有** gemini ⇒ 装冷静期选出的那一版（claude / codex 缺了只报 warn、不盲装）；有 ⇒ 与 codex 同一条更新规则。没有底线版本。
  * 两种安装都是「并排落新版本 + 换软链」⇒ 正在跑的席位继续用旧二进制，下一次 spawn 才换（`tool-contract.ts` 的 cliBinIdentity 已覆盖翻版）。
  */
 // 4-4：这个模块只管母舰，在 Studio 本机跑（exec-seam 守卫白名单）。协议里只有 `agent.update`（接入端包），没有搬引擎 CLI 的帧：拆分形态的工作机
@@ -34,7 +36,7 @@ import { createLogger } from "./log.js";
 
 const log = createLogger("engine-cli-update");
 
-/** 与 root 助手的 CLI_STEP_TIMEOUT 同值：两步最坏 2 × (30s 元数据 + 240s 安装)，封在一次 Restart services 之内。 */
+/** 与 root 助手的 CLI_STEP_TIMEOUT 同值：三个 CLI 最坏 3 × (30s 元数据 + 240s 安装)，封在一次 Restart services 之内。 */
 const STEP_TIMEOUT_MS = 240_000;
 const VERSION_TIMEOUT_MS = 10_000;
 /** `npm view` 取发布时间表（codex 的表约 0.5 MB）。 */
@@ -47,6 +49,15 @@ const TAIL_CAP = 600;
 export const CLI_MIN_RELEASE_AGE_MS = 72 * 3_600_000;
 export const CLAUDE_NPM_PACKAGE = "@anthropic-ai/claude-code";
 export const CODEX_NPM_PACKAGE = "@openai/codex";
+export const GEMINI_NPM_PACKAGE = "@google/gemini-cli";
+
+/** 母舰自更新管的引擎 CLI，按这个顺序逐个跑（每个 CLI 的失败只影响它自己）。 */
+export type EngineCli = "claude" | "codex" | "gemini";
+export const ENGINE_CLIS: readonly EngineCli[] = ["claude", "codex", "gemini"];
+/** 引擎 spawn 的二进制（裸名按 PATH 解析）。冒烟换成假路径。 */
+export type EngineCliBins = Record<EngineCli, string>;
+const DEFAULT_BINS: EngineCliBins = { claude: "claude", codex: "codex", gemini: "gemini" };
+const NPM_PACKAGE: Record<EngineCli, string> = { claude: CLAUDE_NPM_PACKAGE, codex: CODEX_NPM_PACKAGE, gemini: GEMINI_NPM_PACKAGE };
 /**
  * Codex CLI 的底线：低于 0.159.1 时 Codex sol 档每轮 400，报错文本还像账号问题（`gpt-6.1-sol` 那一代实测）。
  * 现行两档 `gpt-6.2-sol` / `gpt-6.2-astra` 在 0.169.0 上实跑通过。0.159.1 到 0.168.x 没有测过，所以底线没有抬。
@@ -119,15 +130,22 @@ export function pickCooldownVersion(meta: NpmReleaseMeta, installedRaw: string, 
 /**
  * 装确切版本的命令（冒烟钉死形状：没有 shell、没有 `curl | sh`、没有 `@latest` / 范围 / tag）。`version` 只会是 pickCooldownVersion 选出的 x.y.z。
  * claude：原生安装器按版本装（母舰是原生安装）；codex：npm 全局装确切版本，--ignore-scripts（包没有 install 脚本，见文件头）。
+ * gemini：同 codex。@google/gemini-cli 的 package.json 没有任何 scripts，CLI 是自带的 bundle/，没有必需依赖；只有 optionalDependencies 里的
+ * 原生模块（@lydell/node-pty 各平台预编译包、node-pty、@github/keytar）。--ignore-scripts 下需要 install 脚本才能编出来的那几个（node-pty 的
+ * node-gyp、keytar 的预编译下载）装不全：CLI 动态 import 失败就退回 —— shell 工具改用 child_process（core `getPty` 返回 null），
+ * 凭据改存文件（席位本来就设 GEMINI_FORCE_FILE_STORAGE=true）。
  */
-export function installCommand(cli: "claude" | "codex", version: string, bins: { claude: string; codex: string }): [string, string[]] {
+export function installCommand(cli: EngineCli, version: string, bins: Pick<EngineCliBins, "claude">): [string, string[]] {
   if (!STABLE_RE.test(version)) throw new Error(`refusing to install non-exact version '${version}'`);
-  return cli === "claude" ? [bins.claude, ["install", version]] : ["npm", ["install", "-g", "--ignore-scripts", `${CODEX_NPM_PACKAGE}@${version}`]];
+  return cli === "claude" ? [bins.claude, ["install", version]] : ["npm", ["install", "-g", "--ignore-scripts", `${NPM_PACKAGE[cli]}@${version}`]];
 }
 
 export interface EngineCliUpdateResult {
   status: "ok" | "warn";
-  /** `engine CLIs status=ok|warn claude 'a' -> 'b', codex 'c' -> 'd'` —— 与 root 助手的状态行同形 */
+  /**
+   * `engine CLIs status=ok|warn claude 'a' -> 'b', codex 'c' -> 'd', gemini 'e' -> 'f'` —— 与 root 助手的状态行同形。
+   * 读它的地方（接入端 update.ts、host-update-wiring.ts）只认 `engine CLIs status=ok|warn` 这个前缀，两个 CLI 的旧行照样认得。
+   */
   line: string;
   /** T311 ① · 任一 CLI 的版本变了（读不出前后版本的崩溃路径不带）；重启的 kill intent 行经 `prep.cliChanged` 带出 */
   changed?: boolean;
@@ -180,7 +198,7 @@ export interface CliProbe {
   /** PATH 上全部同名可执行文件，按 PATH 顺序、去重；`bin` 带 `/` ⇒ 只看它自己 */
   pathHits(bin: string): string[];
   realpath(path: string): string | null;
-  installTarget(cli: "claude" | "codex"): Promise<string | null>;
+  installTarget(cli: EngineCli): Promise<string | null>;
 }
 
 /** 普通文件且可执行。断链 / 目录 / 没有 x 位都不算 —— execvp 也会跳过它们找下一段。 */
@@ -216,19 +234,21 @@ export function cliProbe(run: CliStepRunner, pathEnv: () => string = () => proce
       if (cli === "claude") return join(homedir(), ".local", "bin", "claude");
       const r = await run("npm", ["prefix", "-g"], VERSION_TIMEOUT_MS).catch(() => null);
       const prefix = r?.ok ? (r.stdout.trim().split("\n")[0] ?? "") : "";
-      return prefix.startsWith("/") ? join(prefix, "bin", "codex") : null;
+      return prefix.startsWith("/") ? join(prefix, "bin", cli) : null;
     },
   };
 }
 
 /**
- * 更新命令的环境：剥掉席位级的配置目录。安装器不该读写某个席位的配置（从前 codex 安装脚本还把 `CODEX_HOME` 当**包目录**的根 ——
- * 带着某个席位的 CODEX_HOME 跑会把新版本装进那个席位的配置目录）。pm2 起的 Studio 本来就没有这两个变量，这里只是钉死。
+ * 更新命令的环境：剥掉席位级的配置目录（账号家）。安装器不该读写某个席位的配置（从前 codex 安装脚本还把 `CODEX_HOME` 当**包目录**的根 ——
+ * 带着某个席位的 CODEX_HOME 跑会把新版本装进那个席位的配置目录；`GEMINI_CLI_HOME` 换掉的是 gemini 眼里的整个家目录）。
+ * pm2 起的 Studio 本来就没有这三个变量，这里只是钉死。
  */
 function updateEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: "/tmp" };
   delete env["CLAUDE_CONFIG_DIR"];
   delete env["CODEX_HOME"];
+  delete env["GEMINI_CLI_HOME"];
   return env;
 }
 
@@ -272,7 +292,8 @@ export const runStep: CliStepRunner = (command, args, timeoutMs) =>
   });
 
 /**
- * 跑一次。**永不抛**：任何一步失败都折成 `status: "warn"`。`bins` 缺省 = 引擎 spawn 的那两个二进制（裸名，按 PATH 解析 —— 与接入端解析的是同一份）——
+ * 跑一次。**永不抛**：任何一步失败都折成 `status: "warn"`。每个 CLI 各自收尾：一个 CLI 的步骤抛错只记成它自己的事实，后面的 CLI 照跑。
+ * `bins` 缺省 = 引擎 spawn 的那三个二进制（裸名，按 PATH 解析 —— 与接入端解析的是同一份）——
  * 前后版本量的必须是席位真正会起的那个，装到了别处（PATH 上另有一份压在前面）就会如实显示成「版本没变」并报 warn。
  * 每段一条终局行：ok ⇒ `engine CLI self-update ok {line, changed}`（字段不变）；降级 ⇒ `engine CLI self-update degraded {line, clis}` 一条 WARN，
  * 按 CLI 的诊断（元数据取不到、选不出版本、安装失败、装了但引擎量到的不是它）都是 `clis.<cli>` 里的事实（CliFacts），不再各打一条。
@@ -281,7 +302,7 @@ export const runStep: CliStepRunner = (command, args, timeoutMs) =>
  */
 export async function updateEngineClis(
   run: CliStepRunner = runStep,
-  bins: { claude: string; codex: string } = { claude: "claude", codex: "codex" },
+  bins: EngineCliBins = DEFAULT_BINS,
   now: () => number = Date.now,
   probe: CliProbe = cliProbe(run),
 ): Promise<EngineCliUpdateResult> {
@@ -291,7 +312,7 @@ export async function updateEngineClis(
   };
   const exact = (raw: string): string | null => triple(raw)?.join(".") ?? null;
   /** ④ 的取证：PATH 上的每一份、引擎命中的那份、这次装到的那份，以及据此判的 verdict。 */
-  const evidence = async (cli: "claude" | "codex", target: string): Promise<Pick<CliFacts, "verdict" | "resolved" | "installedTo" | "pathHits">> => {
+  const evidence = async (cli: EngineCli, target: string): Promise<Pick<CliFacts, "verdict" | "resolved" | "installedTo" | "pathHits">> => {
     const pathHits: CliBinFact[] = [];
     for (const path of probe.pathHits(bins[cli])) pathHits.push({ path, realpath: probe.realpath(path), version: await version(path) });
     const resolved = pathHits[0] ?? null;
@@ -312,68 +333,79 @@ export async function updateEngineClis(
   // 一段一个 span（client/ARCHITECTURE.md「级别由 log.ts 的 span 角色给」）：过程行 stage（debug），终局行 end() 恰一次
   const span = log.span("engine CLI self-update");
   try {
-    const before = { claude: await version(bins.claude), codex: await version(bins.codex) };
+    const before: Record<EngineCli, string> = { claude: await version(bins.claude), codex: await version(bins.codex), gemini: await version(bins.gemini) };
     const after = { ...before };
-    const clis: Partial<Record<"claude" | "codex", CliFacts>> = {};
+    const clis: Partial<Record<EngineCli, CliFacts>> = {};
 
-    for (const cli of ["claude", "codex"] as const) {
+    for (const cli of ENGINE_CLIS) {
       const t0 = Date.now();
       const stepMs = (): number => Date.now() - t0;
-      const pkg = cli === "claude" ? CLAUDE_NPM_PACKAGE : CODEX_NPM_PACKAGE;
-      // ① 发布时间表（只读查询，不执行包里任何东西）
-      const metaStep = await run("npm", ["view", pkg, "time", "versions", "dist-tags", "--json"], META_TIMEOUT_MS);
-      let meta: NpmReleaseMeta | null = null;
-      if (metaStep.ok) {
-        try {
-          meta = JSON.parse(metaStep.stdout) as NpmReleaseMeta;
-        } catch {
-          meta = null;
+      let target: string | undefined;
+      try {
+        // ① 发布时间表（只读查询，不执行包里任何东西）
+        const metaStep = await run("npm", ["view", NPM_PACKAGE[cli], "time", "versions", "dist-tags", "--json"], META_TIMEOUT_MS);
+        let meta: NpmReleaseMeta | null = null;
+        if (metaStep.ok) {
+          try {
+            meta = JSON.parse(metaStep.stdout) as NpmReleaseMeta;
+          } catch {
+            meta = null;
+          }
         }
-      }
-      if (!meta || typeof meta !== "object") {
-        status = "warn";
-        clis[cli] = { outcome: "metadata_unavailable", stepMs: stepMs(), tail: metaStep.tail };
-        continue;
-      }
-      // ② 冷静期选版；③ 不比装着的新就不动
-      const pick = pickCooldownVersion(meta, before[cli], now());
-      if (!pick.version) {
-        // T260(3) · 「已是最新」不占默认通道；选不出 / 装着的读不出 ⇒ 降级（不动 ≠ 不可见），事实进终局行
-        if (pick.reason === "up_to_date") {
-          span.stage(`${cli} up to date`, { why: pick.why });
-          clis[cli] = { outcome: "up_to_date", stepMs: stepMs() };
-        } else {
+        if (!meta || typeof meta !== "object") {
           status = "warn";
-          clis[cli] = { outcome: "not_updated", stepMs: stepMs(), reason: pick.reason, why: pick.why };
+          clis[cli] = { outcome: "metadata_unavailable", stepMs: stepMs(), tail: metaStep.tail };
+          continue;
         }
-        continue;
-      }
-      const [command, args] = installCommand(cli, pick.version, bins);
-      // T260(3) · 变了只许 `engine CLI self-update ok` 一行 info（带前后版本）；装哪一版、为什么选它走 debug，失败的全尾巴进降级终局行
-      span.stage(`${cli} installing pinned ${pick.version}`, { why: pick.why, command: [command, ...args].join(" ") });
-      const step = await run(command, args, STEP_TIMEOUT_MS);
-      after[cli] = await version(bins[cli]);
-      if (!step.ok) {
+        // ② 冷静期选版；③ 不比装着的新就不动。gemini 是可选的：PATH 上一份都没有 ⇒ 按「装着 0.0.0」选，即装冷静期里最新的那一版
+        const missing = cli === "gemini" && !before.gemini && probe.pathHits(bins.gemini).length === 0;
+        const pick = pickCooldownVersion(meta, missing ? "0.0.0" : before[cli], now());
+        if (missing && pick.version) pick.why = `${bins.gemini} not on PATH ⇒ installing ${pick.version} (${pick.why.replace(/ > installed 0\.0\.0$/, "")})`;
+        if (!pick.version) {
+          // T260(3) · 「已是最新」不占默认通道；选不出 / 装着的读不出 ⇒ 降级（不动 ≠ 不可见），事实进终局行
+          if (pick.reason === "up_to_date") {
+            span.stage(`${cli} up to date`, { why: pick.why });
+            clis[cli] = { outcome: "up_to_date", stepMs: stepMs() };
+          } else {
+            status = "warn";
+            clis[cli] = { outcome: "not_updated", stepMs: stepMs(), reason: pick.reason, why: pick.why };
+          }
+          continue;
+        }
+        target = pick.version;
+        const [command, args] = installCommand(cli, pick.version, bins);
+        // T260(3) · 变了只许 `engine CLI self-update ok` 一行 info（带前后版本）；装哪一版、为什么选它走 debug，失败的全尾巴进降级终局行
+        span.stage(`${cli} installing pinned ${pick.version}`, { why: pick.why, command: [command, ...args].join(" ") });
+        const step = await run(command, args, STEP_TIMEOUT_MS);
+        after[cli] = await version(bins[cli]);
+        if (!step.ok) {
+          status = "warn";
+          clis[cli] = { outcome: "install_failed", stepMs: stepMs(), target: pick.version, tail: step.tail };
+          continue;
+        }
+        span.stage(`${cli} install ${pick.version} ok`, { tail: step.tail.slice(-200) });
+        clis[cli] = { outcome: "installed", stepMs: stepMs(), target: pick.version };
+        // ④ 装完核验引擎解析到的就是这一版（覆盖「装成功但引擎用的那个二进制坏了 / 不见了 / 被 PATH 前面另一份压住」，哪一种由降级时的取证判）
+        if (exact(after[cli]) !== pick.version) status = "warn";
+      } catch (err) {
+        // 这个 CLI 的某一步抛了（runner 起不来进程之类）：记成它自己的事实，下一个 CLI 照跑
         status = "warn";
-        clis[cli] = { outcome: "install_failed", stepMs: stepMs(), target: pick.version, tail: step.tail };
-        continue;
+        const tail = err instanceof Error ? err.message : String(err);
+        clis[cli] = target ? { outcome: "install_failed", stepMs: stepMs(), target, tail } : { outcome: "metadata_unavailable", stepMs: stepMs(), tail };
       }
-      span.stage(`${cli} install ${pick.version} ok`, { tail: step.tail.slice(-200) });
-      clis[cli] = { outcome: "installed", stepMs: stepMs(), target: pick.version };
-      // ④ 装完核验引擎解析到的就是这一版（覆盖「装成功但引擎用的那个二进制坏了 / 不见了 / 被 PATH 前面另一份压住」，哪一种由降级时的取证判）
-      if (exact(after[cli]) !== pick.version) status = "warn";
     }
 
-    if (!after.claude || !after.codex) status = "warn";
+    if (!after.claude || !after.codex || !after.gemini) status = "warn";
     const codexBelowFloor = !!after.codex && semverBelow(after.codex, CODEX_MIN_VERSION);
     if (codexBelowFloor) status = "warn";
 
-    const line = `engine CLIs status=${status} claude '${before.claude || "?"}' -> '${after.claude || "?"}', codex '${before.codex || "?"}' -> '${after.codex || "?"}'${codexBelowFloor ? ` (codex < ${CODEX_MIN_VERSION}: gpt-6.2-sol turns will fail with 400)` : ""}`;
-    // T260(3) · 按变化打：两版本都没动 ⇒ debug（本窗 3 次重启 3 条"2.1.278 -> 2.1.278"）；任一变了 ⇒ info。degraded 仍 WARN。
-    const changed = before.claude !== after.claude || before.codex !== after.codex;
+    const pair = (cli: EngineCli): string => `${cli} '${before[cli] || "?"}' -> '${after[cli] || "?"}'`;
+    const line = `engine CLIs status=${status} ${ENGINE_CLIS.map(pair).join(", ")}${codexBelowFloor ? ` (codex < ${CODEX_MIN_VERSION}: gpt-6.2-sol turns will fail with 400)` : ""}`;
+    // T260(3) · 按变化打：版本都没动 ⇒ debug（本窗 3 次重启 3 条"2.1.278 -> 2.1.278"）；任一变了 ⇒ info。degraded 仍 WARN。
+    const changed = ENGINE_CLIS.some((cli) => before[cli] !== after[cli]);
     if (status === "ok") span.end("engine CLI self-update ok", { line, changed }, changed ? undefined : { fold: true });
     else {
-      for (const cli of ["claude", "codex"] as const) {
+      for (const cli of ENGINE_CLIS) {
         const f = clis[cli];
         if (f?.target && (f.outcome === "installed" || f.outcome === "install_failed")) Object.assign(f, await evidence(cli, f.target));
       }

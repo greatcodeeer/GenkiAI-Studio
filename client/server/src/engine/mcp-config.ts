@@ -75,7 +75,7 @@ function buildMcpServers(cfg: McpConfigInputs, unit: string | null = null, tools
   // Space 级 ElevenLabs key（elevenlabs-key.ts 是唯一读取口）：与策略层的生效判据同一口径 —— 没 key 它就不在生效集合里
   const elevenKey = loadElevenLabsKey(cfg.dataDir);
   for (const entry of libraryPolicy().effectiveMcp({ matlabConfigured: !!matlabRemote, elevenlabsConfigured: elevenKey !== null }, unit)) {
-    if (entry.slug === "genkiai-ask-user") {
+    if (entry.slug === ASK_USER_MCP_SLUG) {
       out[entry.slug] = askUserEntry(paths);
     } else if (entry.slug === "matlab") {
       // 走 config.ts 里那个可导出的 builder，不在这里手抄一遍拼串（review #1 @ `4f63db17`）——
@@ -90,6 +90,23 @@ function buildMcpServers(cfg: McpConfigInputs, unit: string | null = null, tools
     }
   }
   return out;
+}
+
+/** 这里用 ask-user-server 脚本构造的几台 server 的名字（宿主 server）。 */
+const ASK_USER_MCP_SLUG = "genkiai-ask-user";
+const STAFF_MCP_SLUG = "genkiai-staff";
+
+/**
+ * 一个变体的 config 里**宿主 server** 的名字 = 这个文件用 `askUserEntry` 构造的那几台（engine：genkiai-ask-user；staff 再加
+ * genkiai-staff；aide 再加 genkiai-memory）。宿主待遇（Studio 的 env、`trust`、只读席位放行、权限自动答）只按这份名单发，从不按
+ * `genkiai-` 前缀：自定义 / 私有条目即使叫 `genkiai-…` 也不在里面（变体之外的同名条目也不算 —— engine 变体里的 `genkiai-memory`
+ * 是别人的定义）。与 config 内容同一处出：构造处改了，名单跟着改。
+ */
+export function hostMcpServerNames(variant: McpConfigVariant = "engine"): ReadonlySet<string> {
+  const names = [ASK_USER_MCP_SLUG];
+  if (variant === "staff" || variant === "aide") names.push(STAFF_MCP_SLUG);
+  if (variant === "aide") names.push(AIDE_MEMORY_MCP_SLUG);
+  return new Set(names);
 }
 
 /**
@@ -150,7 +167,7 @@ export async function primeSeatLibrary(unit: string | null): Promise<void> {
 function buildStaffMcpServers(cfg: McpConfigInputs, unit: string | null = null, tools?: SeatToolPaths): Record<string, unknown> {
   return {
     ...buildMcpServers(cfg, unit, tools),
-    "genkiai-staff": askUserEntry(toolsOr(cfg, tools), { GENKIAI_STAFF_TOOLS: "1" }),
+    [STAFF_MCP_SLUG]: askUserEntry(toolsOr(cfg, tools), { GENKIAI_STAFF_TOOLS: "1" }),
   };
 }
 

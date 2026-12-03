@@ -7,7 +7,7 @@
  *   studio → account.login { id, ch, provider, accountId }              → { pid, mode, dir, bin, pty }
  *   agent  → account.login-event { ch, kind, text, … }                   （链接 / 设备码 / 提示 / 错误 / 终局）
  *   studio → account.login-input { ch, text } · account.login-cancel { ch }   （通知）
- *   studio → account.usage { id, provider|null }                        → { fetchedAt, claude:{id:额度}, codex:{id:额度}, providers }
+ *   studio → account.usage { id, provider|null }                        → { fetchedAt, claude:{id:额度}, codex:{id:额度}, gemini:{}, providers }
  *   studio → account.probe { id, accountId, tokenIssuedAt, model, effort|null } → { status, headers }   （setup-token 账号的 1 token 探测，Assistant 席那一对模型 / effort）
  *   studio → account.token-rejected { id, accountId, tokenIssuedAt }     → { marked, providers } （席位吃到 401）
  *   studio → account.locate-session { id, provider, sessionId }          → { found: {accountId, savedAt} | null } （没有来处的 resume id 落在哪个账号）
@@ -20,21 +20,26 @@
  *   只在席位启动时重写。所以 master 的 access token 由这里在到期前刷新；它变了之后（提前刷新、探针里 codex 到期自刷、第一次登录、重新登录）codex 凭据版本 +1，
  *   Studio 从下一份视图看到（`account.usage` 的回执也带），活着的席位在下一轮前重建、副本跟着重写。
  *
+ * Gemini 账号（`provider:"gemini"`）：注册表、登录、切号、会话定位都在这里，没有额度读数（`account.usage` 的 `gemini` 恒为空表）。只有席位以接入端自己的身份跑的
+ * 机器才管 Gemini（seat.ts `seatsRunAsAgent`：隔离关着、没有另设的固定席位用户）—— 登录目录与席位家由接入端以 0700 建，单元或固定席位用户进不去。
+ * 别的机器：不声明 `ACCOUNT_GEMINI_CAPABILITY`、视图里没有 `gemini`、点名 gemini 的请求一律 ENOTSUP、gemini 席位拒起（`geminiUnsupported` 说原因）。
+ *
  * 登录会话绑在起它的那条链路上：链路一断就收掉（Studio 的会话视图在它自己的内存里，换了 Studio 进程没人接得回 —— 与从前 Studio 关停时
  * `stopAllCliLogins` 同一个结局，不留等 stdin 的 CLI）。
  */
 import { existsSync } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
+import { open, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { FrameLink } from "@genkiai-studio/shared/agent-link";
-import { ACCOUNT_CAPABILITIES, type AccountLoginEventFrame, type AccountProvider, type AccountQuota, type AccountSessionLocation, type AccountTokenRejectedResult, type AccountUsage } from "@genkiai-studio/shared/agent-protocol";
+import { ACCOUNT_CAPABILITIES, ACCOUNT_GEMINI_CAPABILITY, type AccountLoginEventFrame, type AccountProvider, type AccountQuota, type AccountSessionLocation, type AccountTokenRejectedResult, type AccountUsage } from "@genkiai-studio/shared/agent-protocol";
 import type { Channel } from "./agent.js";
 import { LoginSession } from "./account-login.js";
+import { prepareGeminiSeatHome } from "./gemini-seat-home.js";
 import { AccountRegistry, codexMasterFacts, registryLocationFromEnv, type CodexEntry, type CodexMasterFacts } from "./account-registry.js";
 import { ClaudeUsage, codexRefreshDue, fetchCodexAccountQuota, refreshCodexLogin, type CodexChildWatch, type UsageDeps } from "./account-usage.js";
 import type { InternalChild, InternalSpawnSpec } from "./internal-spawn.js";
 import type { Logger } from "./log.js";
-import { SEAT_RUNNER_CLAUDE_TOKEN_ENV, type SeatCredentialOpts, type SeatCtx } from "./seat.js";
+import { SEAT_RUNNER_CLAUDE_TOKEN_ENV, seatsRunAsAgent, type SeatCredentialOpts, type SeatCtx } from "./seat.js";
 
 /** 链路断着时替登录事件攒的上限（S5）：只有链路眨眼的那一下用得上，攒满丢最老的。 */
 const PENDING_EVENTS_MAX = 256;
@@ -90,6 +95,12 @@ export function loginUsesToken(env: NodeJS.ProcessEnv, isolation: boolean): bool
 
 const errWith = (code: string, message: string): Error => Object.assign(new Error(message), { code });
 
+/** Gemini 在这台机器上用不了的那一句（账号请求与 gemini 席位 spawn 同一句）：UID 隔离 / 席位以另一个 OS 用户跑。 */
+const GEMINI_UNIT_UNSUPPORTED = "Gemini seats are not supported on UID-isolated hosts yet";
+const GEMINI_SEAT_USER_UNSUPPORTED = "Gemini seats are not supported on hosts that run seats as another OS user yet";
+/** Gemini 会话文件的开头只读这么多（第一行是带 `sessionId` 的元数据）。 */
+const GEMINI_SESSION_HEAD_BYTES = 4096;
+
 /**
  * 席位用哪一行账号：`tag.account` 指名了本提供方 ⇒ 就是它；注册表里已经没有（Studio 钉住之后被删）⇒ 抛 ESTALE、这一次不起 ——
  * 换成活跃账号起，会话落进别的账号目录，Studio 却按钉的账号记 resume 来处（T295 Grade A1）。没指名 ⇒ 活跃账号。
@@ -115,6 +126,37 @@ async function codexRolloutMtime(root: string, sessionId: string): Promise<numbe
   return null;
 }
 
+/**
+ * Gemini 的会话文件：`<home>/.gemini/tmp/<项目短名>/chats/session-<时刻>-<id 前 8 位>.jsonl`（旧版 `.json`），开头记着完整的 `sessionId`。
+ * 文件名只有前 8 位，所以读开头一小段核对完整 id（只读元数据那一段，不读对话）。
+ */
+async function geminiSessionMtime(root: string, sessionId: string): Promise<number | null> {
+  const list = (dir: string): Promise<string[]> => readdir(dir).catch(() => [] as string[]);
+  const short = sessionId.slice(0, 8);
+  const idField = new RegExp(`"sessionId"\\s*:\\s*"${sessionId}"`);
+  let best: number | null = null;
+  for (const project of await list(root)) {
+    const chats = join(root, project, "chats");
+    for (const f of await list(chats)) {
+      if (!f.startsWith("session-") || !(f.endsWith(`-${short}.jsonl`) || f.endsWith(`-${short}.json`))) continue;
+      const file = join(chats, f);
+      const fh = await open(file, "r").catch(() => null);
+      if (!fh) continue;
+      try {
+        const { buffer, bytesRead } = await fh.read(Buffer.alloc(GEMINI_SESSION_HEAD_BYTES), 0, GEMINI_SESSION_HEAD_BYTES, 0);
+        if (!idField.test(buffer.toString("utf8", 0, bytesRead))) continue;
+      } catch {
+        continue;
+      } finally {
+        await fh.close().catch(() => undefined);
+      }
+      const at = await fileMtime(file);
+      if (at !== null && (best === null || at > best)) best = at;
+    }
+  }
+  return best;
+}
+
 function seatAccountRow<T extends { id: string }>(provider: AccountProvider, s: { accounts: T[]; active: string }, opts: SeatCredentialOpts): T {
   const want = opts.account?.provider === provider ? opts.account.id : null;
   if (want === null) return s.accounts.find((a) => a.id === s.active)!;
@@ -125,7 +167,9 @@ function seatAccountRow<T extends { id: string }>(provider: AccountProvider, s: 
 
 export class AccountChannel implements Channel {
   readonly prefix = "account";
-  readonly capabilities: readonly string[] = ACCOUNT_CAPABILITIES;
+  readonly capabilities: readonly string[];
+  /** 这台机器不管 Gemini 时，gemini 请求与 gemini 席位拒绝的原因（隔离 / 固定席位用户各一句）。 */
+  private readonly geminiUnsupported: string;
   readonly registry: AccountRegistry;
   private readonly usage: ClaudeUsage;
   private readonly logins = new Map<string, { session: LoginSession; link: FrameLink }>();
@@ -143,7 +187,10 @@ export class AccountChannel implements Channel {
   private readonly codexHomeTail = new Map<string, Promise<void>>();
 
   constructor(private readonly opts: AccountChannelOptions) {
-    this.registry = new AccountRegistry(registryLocationFromEnv(opts.env, opts.agentDir), opts.log);
+    // Gemini 只在席位以接入端自己的身份跑的机器上管（见文件头）：能力名、视图里的 gemini 段、请求的闸、gemini 席位的凭据四处同一个开关
+    this.registry = new AccountRegistry(registryLocationFromEnv(opts.env, opts.agentDir), opts.log, { gemini: seatsRunAsAgent(opts.env, opts.isolation) });
+    this.geminiUnsupported = opts.isolation ? GEMINI_UNIT_UNSUPPORTED : GEMINI_SEAT_USER_UNSUPPORTED;
+    this.capabilities = this.registry.geminiEnabled ? [...ACCOUNT_CAPABILITIES, ACCOUNT_GEMINI_CAPABILITY] : ACCOUNT_CAPABILITIES;
     this.usage = new ClaudeUsage(this.registry.claudeDefaultDir, opts.usage);
     this.adoptHandover(opts.handover);
   }
@@ -164,12 +211,13 @@ export class AccountChannel implements Channel {
     for (const [home, state] of pairs) this.codexSeen.set(home, state);
   }
 
-  /** 启动一次：迁移旧注册表、收回决议 48 之前的 codex 共享残留（home 0710 / auth.json 0660 交给 gk-cred + 活跃链接；审 6f5a25ba #1）。
-   *  失败只记日志 —— 账号面坏了不该拦接入端起来。 */
+  /** 启动一次：迁移旧注册表、收回决议 48 之前的 codex 共享残留（home 0710 / auth.json 0660 交给 gk-cred + 活跃链接；审 6f5a25ba #1）、
+   *  放回上一个接入端在 gemini 登录中途搁开的凭据。失败只记日志 —— 账号面坏了不该拦接入端起来。 */
   start(): void {
     try {
       this.registry.migrate();
       this.registry.reclaimLegacyCodexShares();
+      this.registry.restoreGeminiSetAsides();
     } catch (err) {
       this.opts.log.warn("account registry start-up step failed", { err: err instanceof Error ? err.message : String(err) });
     }
@@ -336,6 +384,9 @@ export class AccountChannel implements Channel {
    *   席位 stage2 / 单元 node 跑手的 `--import` 预载以单元身份落成 CODEX_HOME/auth.json 0600；
    * - 宿主身份的 claude 席位与 node 跑手（review）同样定 CODEX_HOME = 活跃 codex 账号：它们里面再起的 codex（review skill 的
    *   reviewer）不定就落到刻意留空的缺省目录 `~/.codex`、当场 401；
+   * - gemini：只有宿主身份 —— `GEMINI_CLI_HOME` = 这只进程的席位家（`tag.geminiHome`：账号状态链进去，见 gemini-seat-home.ts），没带席位家 ⇒ 账号的家目录
+   *   （总是显式给：缺省域 `~/.gemini` 刻意留空、不是席位身份，种子账号一也不在那里），凭据一律走文件（不进系统钥匙串、不走加密文件）；席位自己在 shell 里跑
+   *   review / bugfinder 的 cli.mjs，所以和 codex 席位一样两家凭据都带。单元身份 ⇒ 抛 ENOTSUP、这一次不起（单元的家目录里没有 Gemini 的凭据）；
    * - node 跑手里再起的是 claude 还是 codex 由项目的 Review 行定（review / bugfinder 都按 provider 分派）⇒ 两家凭据都给
    *   （audit @ 84a0f226 #2：以前只给 codex，Review 行选 Claude 时宿主起的跑手没有登录）；codex 席位同款：席位自己在 shell 里跑这三个 skill 的
    *   cli.mjs，跑手只继承席位的 env（audit @ 270f9ba6 #1：以前 codex 席位只给 codex 的，Dev 选 Codex、Review 选 Claude 时席位起的 Claude 跑手
@@ -346,8 +397,22 @@ export class AccountChannel implements Channel {
     if (ctx.projectId?.startsWith("cli-login:")) return null;
     if (bin === "claude") return { ...this.codexSeatEnv(opts), ...this.claudeSeatEnv(opts) };
     if (bin === "codex" || bin === "node") return { ...this.codexSeatEnv(opts), ...this.claudeSeatEnvIfAny(opts) };
+    if (bin === "gemini") {
+      // 先取 gemini 的：单元身份在这里就拒，不先去动另外两家的凭据
+      const gemini = this.geminiSeatEnv(opts);
+      return { ...this.codexSeatEnv(opts), ...this.claudeSeatEnvIfAny(opts), ...gemini };
+    }
     return null;
   };
+
+  /** 带了席位家（`tag.geminiHome`，gemini-seat-home.ts）⇒ 先把账号状态链进去，`GEMINI_CLI_HOME` = 席位家；没带（别的调用方 / 旧 Studio）⇒ 账号家目录。 */
+  private geminiSeatEnv(opts: SeatCredentialOpts): Record<string, string | null> {
+    if (opts.scope === "unit") throw errWith("ENOTSUP", GEMINI_UNIT_UNSUPPORTED);
+    if (!this.registry.geminiEnabled) throw errWith("ENOTSUP", this.geminiUnsupported);
+    const acc = seatAccountRow("gemini", this.registry.gemini(), opts);
+    const home = opts.geminiHome ? prepareGeminiSeatHome(opts.geminiHome, acc.home) : acc.home;
+    return { GEMINI_CLI_HOME: home, GEMINI_FORCE_FILE_STORAGE: "true", GEMINI_FORCE_ENCRYPTED_FILE_STORAGE: null };
+  }
 
   /** codex 席位与 node 跑手用：指名的 claude 账号已不在 ⇒ 照样抛 ESTALE（不换账号）；根本没有 claude 账号 ⇒ 空（席位 / 跑手里起 codex 不受影响）。 */
   private claudeSeatEnvIfAny(opts: SeatCredentialOpts): Record<string, string | null> {
@@ -381,7 +446,8 @@ export class AccountChannel implements Channel {
 
   /**
    * 没有来处的 resume id（T295 之前存下的 / 接回的流记下的）落在哪个账号的家目录：claude `<目录>/projects/<任一项目>/<id>.jsonl`，
-   * codex `<home>/sessions/<年>/<月>/<日>/rollout-<时刻>-<id>.jsonl`。几处都有 ⇒ 最后写入的那个。只 stat、不读内容；sessionId 已过 SHAPES（没有 `/` `.`）。
+   * codex `<home>/sessions/<年>/<月>/<日>/rollout-<时刻>-<id>.jsonl`，gemini 见 `geminiSessionMtime`。几处都有 ⇒ 最后写入的那个。claude / codex 只 stat、
+   * 不读内容；sessionId 已过 SHAPES（只有字母数字与连字符，没有 `/` `.`）。
    */
   private async locateSession(provider: AccountProvider, sessionId: string): Promise<AccountSessionLocation | null> {
     let best: AccountSessionLocation | null = null;
@@ -393,8 +459,10 @@ export class AccountChannel implements Channel {
         const projects = join(a.configDir, "projects");
         for (const d of await readdir(projects).catch(() => [] as string[])) seen(a.id, await fileMtime(join(projects, d, `${sessionId}.jsonl`)));
       }
-    } else {
+    } else if (provider === "codex") {
       for (const a of this.registry.codex().accounts) seen(a.id, await codexRolloutMtime(join(a.home, "sessions"), sessionId));
+    } else {
+      for (const a of this.registry.gemini().accounts) seen(a.id, await geminiSessionMtime(join(a.home, ".gemini", "tmp"), sessionId));
     }
     return best;
   }
@@ -434,6 +502,7 @@ export class AccountChannel implements Channel {
   // ─── 请求 ────────────────────────────────────────────────────────────────
 
   async request(t: string, id: string, f: Record<string, unknown>, link: FrameLink): Promise<void> {
+    if (f["provider"] === "gemini" && !this.registry.geminiEnabled) throw errWith("ENOTSUP", this.geminiUnsupported);
     switch (t) {
       case "account.list":
         link.reply(id, { providers: this.registry.view() });
@@ -507,7 +576,7 @@ export class AccountChannel implements Channel {
     return { pid: session.pid ?? 0, mode: session.mode, dir: session.dir, bin: session.bin, pty: session.pty };
   }
 
-  /** 额度取数：文件凭据的 claude 账号 + 全部 codex 账号并发（单飞：Studio 的 5 分钟缓存之外再挡一层重叠请求）。 */
+  /** 额度取数：文件凭据的 claude 账号 + 全部 codex 账号并发（单飞：Studio 的 5 分钟缓存之外再挡一层重叠请求）。Gemini 账号没有额度读数：只问 gemini ⇒ 什么都不取。 */
   private collectUsage(provider: AccountProvider | null): Promise<AccountUsage> {
     if (provider === null && this.usageInflight) return this.usageInflight;
     const task = this.fetchUsage(provider).finally(() => {
@@ -518,14 +587,14 @@ export class AccountChannel implements Channel {
   }
 
   private async fetchUsage(provider: AccountProvider | null): Promise<AccountUsage> {
-    const claudeRows = provider === "codex" ? [] : this.registry.claude().accounts.filter((a) => !a.token);
-    const codexRows = provider === "claude" ? [] : this.registry.codex().accounts;
+    const claudeRows = provider === null || provider === "claude" ? this.registry.claude().accounts.filter((a) => !a.token) : [];
+    const codexRows = provider === null || provider === "codex" ? this.registry.codex().accounts : [];
     const [claude, codex] = await Promise.all([
       Promise.all(claudeRows.map(async (a) => [a.id, await this.usage.fetch(a.configDir)] as [string, AccountQuota])),
       // T206 · key 穿线进探针：kill 留痕与 Studio 的 `quota collection failed` 行按同一个 key 互查
       Promise.all(codexRows.map((a) => this.codexQuotaRow(a))),
     ]);
-    return { fetchedAt: Date.now(), claude: Object.fromEntries(claude), codex: Object.fromEntries(codex) };
+    return { fetchedAt: Date.now(), claude: Object.fromEntries(claude), codex: Object.fromEntries(codex), ...(this.registry.geminiEnabled ? { gemini: {} } : {}) };
   }
 
   /** setup-token 账号的探测：令牌戳对不上（重新签入换了令牌）⇒ ESTALE，不拿新令牌替旧读数格探。 */

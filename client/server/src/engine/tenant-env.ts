@@ -19,10 +19,10 @@ export function instanceWorkloadCtx(workload: "cli-version" | "account-usage" | 
   return { projectId: `instance:${workload}` };
 }
 
-/** **与宿主等值也必须转发**的键：租户身份（`CODEX_HOME` / `CLAUDE_CONFIG_DIR`）与浏览器抑制
+/** **与宿主等值也必须转发**的键：租户身份（`CODEX_HOME` / `CLAUDE_CONFIG_DIR` / `GEMINI_CLI_HOME`）与浏览器抑制
  *  （`BROWSER`，T135）。调用方惯用 `{...process.env, EXTRA}`，值恰好等于宿主时普通增量规则
  *  会把它整条丢掉 —— 这张白名单是「显式声明」的契约，local 形态下同样由调用方遵守。 */
-export const TENANT_IDENTITY_ENV: readonly string[] = ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "BROWSER"];
+export const TENANT_IDENTITY_ENV: readonly string[] = ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME", "BROWSER"];
 
 /** 等值也必须转发的全集 = 身份键 + 席位 env 的 CDP 网关追加项（`cloak-gateway.ts` `seatEnvFor`：工作机上的网关地址 + 本单元 token）。
  *  控制面自己的 `process.env` 里也有 `CLOAK_HOST` / `CLOAK_PORT`（studio.ts `exportCloakUpstreamEnv` 写给本机接入端的上游地址；拆分形态的槽位

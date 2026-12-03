@@ -84,9 +84,12 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 # 引擎 CLI：cloud-init 装的是当天 latest（不钉）；镜像里钉版本（缺省 = 母舰 2026-11-18 在用、过了 72 h 冷静期的那一版；Codex 0.169.0 实跑过 `gpt-6.2-sol` 与 `gpt-6.2-astra`，更低的版本没有测过这两档），升级 = 换 build arg 重出镜像。
 # 容器里不自更新：DISABLE_AUTOUPDATER 关 claude 的自更新（npm 全局目录归 root，genkiai 本来也写不了）。
+# gemini（可选引擎）：--ignore-scripts —— 包没有 install 脚本；只少了可选原生模块（node-pty / keytar）的编译，CLI 退回 child_process 与文件存储。它的自更新只在交互界面里跑，npm 全局目录归 root，容器里不会自更新。
 ARG CLAUDE_CODE_VERSION=2.1.325
 ARG CODEX_VERSION=0.169.0
+ARG GEMINI_CLI_VERSION=0.72.0
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" "@openai/codex@${CODEX_VERSION}" \
+ && npm install -g --ignore-scripts "@google/gemini-cli@${GEMINI_CLI_VERSION}" \
  && npm cache clean --force
 # uv（内置 ElevenLabs MCP 经 uvx 起）：与 cloud-init 的 TENANT_UV_VERSION 同一版、同一个落点。不走 `curl … | sh`（构建期执行网上取来的脚本）：
 # 直接取官方发布的二进制压缩包，按这里钉死的 sha256 核过才解 —— 哈希取自同一版的 `<包>.sha256`，已下载实算核对过。

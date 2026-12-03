@@ -3,7 +3,7 @@
  *
  * 为什么不走 proc.spawn 的会话表：Studio 的对账（1-3）只认自己起、自己落过账的会话 —— 接入端内部的进程出现在 `proc.list` 里会被当无主会话收掉；
  * 它们也不需要偏移、ack、重附（登录会话随起它的链路走，探针 25 s 就收）。
- * 为什么还要过席位规则：起的仍是席位二进制（claude / codex），命令表、身份（固定席位用户的 sudo -u）、env 白名单（seatEnv：继承来的
+ * 为什么还要过席位规则：起的仍是席位二进制（claude / codex / gemini），命令表、身份（固定席位用户的 sudo -u）、env 白名单（seatEnv：继承来的
  * CLAUDE_CODE_OAUTH_TOKEN、平台密钥都进不去）、pty 中继一样不少 —— 与 Studio 请求的 spawn 同一份 `planSpawn`，只是不装凭据钩子：账号通道自己定目录，
  * 登录的环境里本来就不许有令牌。
  * 收尾：`terminate` = 先落一行 kill intent（T191），整棵树 TERM → 5 s → 对「TERM 目标 ∪ 重读的树」补 KILL（与 proc.ts 同一份 kill-tree.ts；补刀不因领头先退
@@ -18,7 +18,7 @@ import type { Logger } from "./log.js";
 import type { LedgerRecord } from "./proc.js";
 import { escalationTargets, signalTree, survivingMembers, type KillTree } from "./kill-tree.js";
 import { findExecutable, PTY_DEFAULT_TERM, ptyDataFrame, ptySpec, wrapInRelay, type PtyRelay } from "./pty.js";
-import { KILL_ESCALATION_MS, planSpawn, resolveEngineBin, SEAT_ENV_FD, seatHostFromEnv, spawnBaseEnv, type SeatCtx, type SeatProbe } from "./seat.js";
+import { isEngineBin, KILL_ESCALATION_MS, planSpawn, resolveEngineBin, SEAT_ENV_FD, seatHostFromEnv, spawnBaseEnv, type SeatCtx, type SeatProbe } from "./seat.js";
 import type { UnitLookup } from "./units.js";
 // 常态收尾的意图（T195：额度探针每轮健康收尾一次 —— 写成 INFO 就是每几分钟一行噪音，真超时与健康收尾在日志里逐字同形）落 debug；
 // 其余（超时 / 失败 / 登录被收掉）照旧 INFO。判据是 shared `isRoutineKillIntent`（T309：与 Studio kill-intent.ts、proc.ts 同一份集合）：降噪不降取证 —— 行照写，只是级别。
@@ -42,9 +42,11 @@ const ROUTINE_SPAWN_CTX: ReadonlySet<string> = new Set(["instance:account-usage"
 
 export interface InternalSpawnSpec {
   ctx: SeatCtx;
-  /** 裸名 `claude` / `codex`（按本机 PATH 解析）或绝对路径（codex 探针的兜底安装位）。 */
+  /** 裸名 `claude` / `codex` / `gemini`（按本机 PATH 解析）或绝对路径（codex 探针的兜底安装位）。 */
   cmd: string;
   args: string[];
+  /** 工作目录（工作机上的绝对路径）；不给 ⇒ 接入端自己的。gemini 登录给账号的家目录。 */
+  cwd?: string;
   /** 相对接入端进程环境的增量（与 proc.spawn 的 env 同义）。 */
   env: Record<string, string>;
   /** 要从底 env 里删掉的键（缺省账号目录 = 「身份变量不设」；继承来的令牌）。 */
@@ -79,11 +81,11 @@ export interface InternalSpawnDeps {
 /** 起一个内部 CLI；规则拒 / pty 不可用 / 命令不在 ⇒ 抛（带 errno 风格 code，账号通道原样回给 Studio）。 */
 export function spawnInternal(spec: InternalSpawnSpec, deps: InternalSpawnDeps): InternalChild {
   if (spec.pty && !deps.ptyRelay) throw Object.assign(new Error("stdio \"pty\" is not available on this machine (capability proc.pty not declared: the pty relay needs python3)"), { code: "EVERSION" });
-  const cmd = spec.cmd === "claude" || spec.cmd === "codex" ? resolveEngineBin(spec.cmd) : spec.cmd;
+  const cmd = isEngineBin(spec.cmd) ? resolveEngineBin(spec.cmd) : spec.cmd;
   const base = spawnBaseEnv(deps.env, spec.env);
   for (const k of spec.unset ?? []) delete base[k];
   if (spec.pty && !base["TERM"]) base["TERM"] = PTY_DEFAULT_TERM;
-  let plan = planSpawn({ ctx: spec.ctx, cmd, args: spec.args, cwd: null, env: base, secrets: null }, seatHostFromEnv(deps.env, deps.askUrl, deps.isolation), { unitOf: deps.unitOf, allowed: deps.probe });
+  let plan = planSpawn({ ctx: spec.ctx, cmd, args: spec.args, cwd: spec.cwd ?? null, env: base, secrets: null }, seatHostFromEnv(deps.env, deps.askUrl, deps.isolation), { unitOf: deps.unitOf, allowed: deps.probe });
   if (spec.pty) {
     if (!findExecutable(plan.command, plan.env["PATH"] ?? "/usr/bin:/bin")) throw Object.assign(new Error(`spawn ${plan.command} ENOENT`), { code: "ENOENT" });
     plan = wrapInRelay(plan, deps.ptyRelay!, ptySpec(spec.pty));

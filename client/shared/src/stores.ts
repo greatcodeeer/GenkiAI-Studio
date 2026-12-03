@@ -54,6 +54,7 @@ import type {
   ClaudeAccountId,
   CliAccountMutation,
   CliAccountQuota,
+  CliAccountsMeta,
   ServerMeta,
   SessionInfo,
   StepsDoc,
@@ -4120,6 +4121,11 @@ export async function switchClaudeAccount(id: ClaudeAccountId): Promise<{ ok: bo
   }
 }
 
+/** `/api/cli-accounts` 应答里属于 `cliAccounts` 的那几格（应答还带 `restarting` / `added`，不进 meta）。`gemini` 服务端发了才带。 */
+function cliAccountsMetaOf(out: CliAccountsMeta): CliAccountsMeta {
+  return { updatedAt: out.updatedAt, claude: out.claude, codex: out.codex, ...(out.gemini ? { gemini: out.gemini } : {}) };
+}
+
 /**
  * 多账号注册表动作（owner-only，服务端复核）。switch 与 T54 同一条路：即时生效、不重启（W6）；
  * add/remove/rename 只动注册表。
@@ -4131,7 +4137,7 @@ export async function mutateCliAccounts(mutation: CliAccountMutation): Promise<{
   try {
     const out = await api.mutateCliAccounts(mutation);
     if (!sameSession()) return { ok: false };
-    const cliAccounts = { updatedAt: out.updatedAt, claude: out.claude, codex: out.codex };
+    const cliAccounts = cliAccountsMetaOf(out);
     useAuthStore.setState((s) => ({ meta: s.meta ? cliUsageForActiveAccounts({ ...s.meta, cliAccounts }) : s.meta }));
     if (mutation.action === "switch") void refreshMeta();
     // add 的应答带新账号 id（2026-08-21）：调用方用它接力起居中登录引导。
@@ -4147,7 +4153,7 @@ export async function refreshCliAccounts(): Promise<void> {
   try {
     const out = await api.getCliAccounts();
     if (!sameSession()) return;
-    const cliAccounts = { updatedAt: out.updatedAt, claude: out.claude, codex: out.codex };
+    const cliAccounts = cliAccountsMetaOf(out);
     // 服务端自己换了人（quota-heal）时，账号面先到 ⇒ 旧账号的读数同样当场变空
     useAuthStore.setState((s) => ({ meta: s.meta ? cliUsageForActiveAccounts({ ...s.meta, cliAccounts }) : s.meta }));
   } catch {
@@ -4167,7 +4173,7 @@ export async function refreshCliAccounts(): Promise<void> {
  * 用户看到一个"正常"的账号却永远没有读数。凭据死了就是没登录。
  */
 export function cliAccountSignedIn(
-  account: { email: string | null; quota: CliAccountQuota | null; hasToken?: boolean; tokenExpiresAt?: number | null },
+  account: { email: string | null; quota: CliAccountQuota | null; hasToken?: boolean; tokenExpiresAt?: number | null; signedIn?: boolean },
   now = Date.now(),
 ): boolean {
   if (isCredentialFailure(account.quota?.error)) return false;
@@ -4177,7 +4183,8 @@ export function cliAccountSignedIn(
   // review#5 #1 · 持令牌的账号只看令牌：到期就是没登录 —— 席位拿到的是 env 令牌（CLI 里它压过文件凭据），
   // 邮箱还留着也救不了；不能落到下一行按邮箱判成「已登录」。
   if (account.hasToken === true) return account.tokenExpiresAt == null || account.tokenExpiresAt > now;
-  return !!account.email || account.quota?.ok === true;
+  // gemini 行不读额度、邮箱也可能读不到：服务端带来的 `signedIn`（接入端的 `loggedIn`）就是登录证据。不认这一条，Add 流程会把刚登录成功的 Google 账号当「没登录」删掉。
+  return account.signedIn === true || !!account.email || account.quota?.ok === true;
 }
 
 /** 账号行显示名：自定义昵称优先；自动名（"Account N"）视为未设昵称 ⇒ 回落邮箱。 */

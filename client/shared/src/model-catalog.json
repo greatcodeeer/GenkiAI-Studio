@@ -57,6 +57,18 @@
         "max",
         "ultra"
       ]
+    },
+    {
+      "id": "gemini-3.1-pro-preview",
+      "label": "Gemini 3.1 Pro",
+      "provider": "gemini",
+      "efforts": []
+    },
+    {
+      "id": "gemini-3.5-flash",
+      "label": "Gemini 3.5 Flash",
+      "provider": "gemini",
+      "efforts": []
     }
   ],
   "defaults": {

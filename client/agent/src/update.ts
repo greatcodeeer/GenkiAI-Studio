@@ -50,8 +50,11 @@ function sha256Hex(bytes: Buffer): string {
 export const UPDATE_DIR = "update";
 /** install-agent.sh 的上限：解一个几 MiB 的 tar、逐文件算 sha256，几秒的事；慢盘也不该过 5 分钟。root 助手同步（取一次包 + 幂等 migrate）同一上限。 */
 const INSTALL_TIMEOUT_MS = 5 * 60_000;
-/** 引擎 CLI 更新的上限：助手里每步 `timeout 240`，最坏是 claude update、npm 兜底、codex、uv 四步再加探测，约 17 分钟（classic 那条路的 apply 上限同值）。 */
-const ENGINE_CLI_TIMEOUT_MS = 20 * 60_000;
+/**
+ * 引擎 CLI 更新的上限：助手里每步 `timeout 240`，最坏是 claude update、npm 兜底、codex、gemini、uv 五步（各 240 秒）再加十来次 10 秒的版本探测，约 22 分钟。
+ * 只在每一步都超时的最坏情形才用得满；用满时 run() 收掉 sudo、记一条 WARN（没有状态行），助手写的日志照旧在 /var/log/genkiai-cli-update.log。
+ */
+const ENGINE_CLI_TIMEOUT_MS = 25 * 60_000;
 /** 装包脚本与装好的本体在 `<GENKIAI_LOCAL_ROOT>` 下的位置（与 install-agent.sh / run-agent.sh 同一张表）。 */
 export const INSTALLER_NAME = "install-agent.sh";
 export const CURRENT_AGENT_LINK = "current-agent";
@@ -74,7 +77,10 @@ function restoreLink(path: string, target: string | null): void {
   renameSync(tmp, path);
 }
 
-/** root 助手 genkiai-engine-cli-update 的状态行（取输出里最后一条）；没有 = null。 */
+/**
+ * root 助手 genkiai-engine-cli-update 的状态行（取输出里最后一条）；没有 = null。只认前缀 `engine CLIs status=ok|warn`，后面的版本段不解析：
+ * 三个 CLI 的新行（`…, codex 'c' -> 'd', gemini 'e' -> 'f' (log: …)`）与旧助手两个 CLI 的行都认得。
+ */
 export function engineCliStatusLine(out: string): { status: "ok" | "warn"; line: string } | null {
   const line = out
     .split("\n")

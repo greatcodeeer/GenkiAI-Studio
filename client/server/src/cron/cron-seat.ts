@@ -28,6 +28,8 @@ import { internalAskUrlFor } from "../config.js";
 import { expectedMcpServers, mcpConfigJson, primeSeatLibrary } from "../engine/mcp-config.js";
 import { CliStreamSession, type CancelReason, type EngineSession } from "../engine/cli-session.js";
 import { CodexAppSession } from "../engine/codex-session.js";
+import { GeminiAcpSession } from "../engine/gemini-session.js";
+import { seatEnforcesSettings } from "../domains/seat.js";
 import type { CodexPluginInstallHost } from "../engine/codex-plugin-install.js";
 import type { ChatTurnLease, ChatTurnRegistry } from "../chat/chat-turns.js";
 import { libraryPolicy } from "../library/policy.js";
@@ -35,7 +37,7 @@ import { unitScopeOf } from "../units/registry.js";
 import { domainSeatContext, domainSeatPromptSection, domainSeatSettingsJson, type DomainSeatContext, type DomainSeatDeps } from "../domains/index.js";
 import { MAIN_PROJECT_ID } from "../projects.js";
 import { providerForModel, type ModelProvider } from "../models.js";
-import { cliUsageProviderOf, currentCatalog, customTransportEnv } from "../model-config.js";
+import { cliUsageProviderOf, currentCatalog, customTransportEnv, transportOf } from "../model-config.js";
 import { redactSecrets } from "@genkiai-studio/shared/redact";
 import { newId } from "../ids.js";
 import { AskTally, AskWaitClock } from "../ask-wait-clock.js";
@@ -663,8 +665,8 @@ export class CronSeat {
     await primeSeatLibrary(unit);
     const skillsDirs = [cfg.skillsRoot, ...libraryPolicy().customSkillsRoots(unit)];
     // 2026-09-17 · 共享域上下文：一次性会话每次 spawn 现算一份（挂载 / --settings / 提示段同源）；主项目只拿域目录。
-    // enforceable：claude CLI / mock 引擎会执行 --settings deny；Codex 不读 settings ⇒ 兄弟项目不挂（review #9）。
-    const dctx = await this.domainContextFor(projectId, provider !== "codex" || cfg.engine === "mock");
+    // enforceable：claude CLI / mock 引擎会执行 --settings deny；Codex / Gemini 不读 settings ⇒ 兄弟项目不挂（review #9）。
+    const dctx = await this.domainContextFor(projectId, seatEnforcesSettings(provider, cfg.engine));
     // 拆分 1-7：「在不在」经 entryExists / existingEntries（按父目录身份经 unitFsFor 问，与从前 existsSync 同权限面）
     const addDirs = [
       ...(await existingEntries(skillsDirs)),
@@ -683,8 +685,10 @@ export class CronSeat {
     // 2-7 · 席位侧工具（MCP config 里的 ask-user-server、PATH 里的 genkiai-*）按接入端报的包目录拼：与规则路径同一时刻、同一条链路
     const tools = seatToolPathsFor(cfg, { projectId });
     const allowedMcp = [ASK_USER_TOOL, QUEUE_ITEMS_TOOL, CRON_ITEMS_TOOL, ...(projectId === MAIN_PROJECT_ID ? [FILE_BUG_TOOL] : [])];
-    const Session = provider !== "codex" ? CliStreamSession : CodexAppSession;
-    const silenceWatch = provider !== "codex" ? claudeSeatSilenceWatch() : null;
+    // 传输三选一：codex ⇒ app-server；gemini ⇒ ACP；claude 与自建端点 ⇒ Claude CLI（只有它吃 `--tools` / `--allowedTools` 与静默包络）
+    const claudeTransport = transportOf(provider) === "claude";
+    const Session = provider === "codex" ? CodexAppSession : provider === "gemini" ? GeminiAcpSession : CliStreamSession;
+    const silenceWatch = claudeTransport ? claudeSeatSilenceWatch() : null;
     const session: EngineSession = new Session({
       projectId,
       currentTurnId: () => (this.turns.get(projectId) === entry ? entry.turnId : null),
@@ -698,11 +702,15 @@ export class CronSeat {
       addDirs,
       settings,
       model: devModel,
+      // Gemini 一个进程把 settings 里的 ask-user 服务起两次（gemini-session.ts `vouchGate`）：只有它要扣住担保凭据；Claude / Codex 席只起一次，不给
+      ...(provider === "gemini" ? { vouchGate: lease.vouchGate, libraryDir: cfg.libraryRoot } : {}),
       // audit @ 2deeb563 F0 · effort 按活目录归一（自建模型 / 裁剪后的名单）
       effort: effortForModel(devModel, normalizeEffortSetting(this.deps.devEffortOf?.(projectId) ?? cfg.effort), currentCatalog()),
       // audit @ 2deeb563 F2 · 额度归因：自建端点 ⇒ null（撞限只落日志，不进切号 / 重启的自愈闸）；Codex 传输忽略
       usageProvider: cliUsageProviderOf(provider),
-      idleTimeoutMs: silenceWatch?.idleTimeoutMs ?? CODEX_TURN_IDLE_TIMEOUT_MS,
+      // Gemini 不给这一格 ⇒ 会话自己的 45 min：ACP agent 在一次工具调用期间不发任何事件（开始一条、结束一条），
+      // Codex 的 180 s 会把跑得久的命令当成卡死
+      ...(silenceWatch ? { idleTimeoutMs: silenceWatch.idleTimeoutMs } : provider === "codex" ? { idleTimeoutMs: CODEX_TURN_IDLE_TIMEOUT_MS } : {}),
       // T250 · 停滞阈值沿用 cli-session 默认（30min，与别的席同值）；只认 STUDIO_STALL_MS 这一个全局覆盖口（冒烟缩秒）。
       stallTimeoutMs: stallTimeoutOverrideMs(),
       // T250 · **只有 cron 席**开「后台任务产出算进展」：夜巡 sweep 以后台任务逐条流出结果，agent 只能阻塞等
@@ -720,7 +728,7 @@ export class CronSeat {
       // cron 轮的一切产出钉任务页（与 hub 里「cron 的卡钉任务页」同一口径；这张卡 origin 是 local、那条规则认不出它，得自己钉）
       pluginHostRoom: () => TASK_ROOM,
       pluginHostQuietUnread: true, // 2026-09-22 · 定时任务的插件安装留痕也不打对勾（与 postCronTaskLog / postCronTaskNotice 同口径）
-      ...(provider !== "codex" && !fullAccess
+      ...(claudeTransport && !fullAccess
         ? { toolsWhitelist: [...READONLY_TOOLS, ...allowedMcp], allowedTools: ["WebSearch", "WebFetch", ...allowedMcp] }
         : {}),
       extraDisallowedTools: [...EXTRA_DISALLOWED],

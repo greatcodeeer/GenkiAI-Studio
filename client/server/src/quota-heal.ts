@@ -20,6 +20,8 @@ const log = createLogger("quota-heal");
  *
  * **换人不重启（W6 + 2-8）**：`switchCliAccount` 当场改镜像的活跃账号 + 凭据版本 +1（新起的席位带新账号的 `tag.account`，令牌由接入端本地并入），
  * 接入端随后落注册表；活流按版本重建，跑着的那一轮不打断（与 `/api/cli-accounts` 的 switch 同一条路）。
+ *
+ * **Gemini 不换人**：它的账号没有额度读数，按上面的归属纪律一个候选都认不出来 —— 选人恒为 null、换人恒拒，撞限的 run 停在原账号上等人续跑。
  */
 
 /** 认定"还有余量"的水位。100% 是打满，95 以上按打满算——切过去立刻又被拒毫无意义。 */
@@ -65,7 +67,7 @@ export function pickAccountWithHeadroom(
   snapshot = cachedAccountsQuota(),
   now = Date.now(),
 ): HealCandidate | null {
-  if (!snapshot) return null;
+  if (!snapshot || provider === "gemini") return null;
   const state = provider === "claude" ? readClaudeAccounts() : readCodexAccounts();
   const quotas = provider === "claude" ? snapshot.claude : snapshot.codex;
   const candidates: HealCandidate[] = [];
@@ -108,6 +110,7 @@ export interface SwitchResult {
  * 跑着的那一轮不打断。被切走的那个记进撞限记忆（令牌账号选人靠它）。2-8：身份核对读镜像，切换由接入端落注册表（镜像先换、接入端后确认）。
  */
 export function switchActiveAccount(provider: CliUsageProvider, _repoRoot: string, accountId: string, now = Date.now()): SwitchResult {
+  if (provider === "gemini") return { ok: false, from: "", message: "Gemini accounts are not switched automatically" };
   const before = provider === "claude" ? readClaudeAccounts() : readCodexAccounts();
   if (!before.accounts.some((a) => a.id === accountId)) return { ok: false, from: before.active, message: `Unknown ${provider} account: ${accountId}` };
   if (before.active === accountId) return { ok: false, from: before.active, message: "already active" };

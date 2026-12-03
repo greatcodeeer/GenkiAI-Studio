@@ -1,5 +1,5 @@
 import { pinRoleDefaultsOnce, repairStoredProjectSettings, reviewSettings, subagentFloorSection } from "./project-settings.js";
-import { initModelConfig, providerOf } from "./model-config.js";
+import { currentCatalog, initModelConfig, providerOf, setUnavailableProviderGate } from "./model-config.js";
 import { AiBilling } from "./ai-billing.js";
 /**
  * GenkiAI Studio 网关入口 — 装配全部部件，HTTP + WS 同端口。
@@ -17,7 +17,7 @@ import { assertExecMode, loadConfig, platformSkillsDir, platformVaultRoot, start
 import { setControlPlanePaths } from "./control-paths.js";
 import { portHeldByLiveListener } from "./boot-port-guard.js";
 import { claudeConfigSummary } from "./claude-account.js";
-import { activeClaudeAccountId, attachAccountsStore, exportAccountImportEnv, refreshAccounts, watchAgentAccounts } from "./cli-credentials.js";
+import { activeClaudeAccountId, attachAccountsStore, exportAccountImportEnv, providerUnsupportedOnHost, refreshAccounts, watchAgentAccounts } from "./cli-credentials.js";
 import { configureObservedQuota } from "./claude-quota-observed.js";
 import { configureTokenLedger, usageLeaders } from "./token-ledger.js";
 import { activeDemoBudget, DemoBudget, setActiveDemoBudget } from "./demo-user.js";
@@ -282,6 +282,8 @@ async function main(): Promise<void> {
   // 2026-09-22 · Space 的 Model configuration（管理员编的 claude/codex 名单 + 自建端点）：**必须早于 openDb** ——
   // 启动迁移按活目录判哪些项目覆写合法，先开库会把钉着自建模型的项目抹回默认。env 默认四档与目录角色默认一起钉住。
   const modelConfig = initModelConfig({ dataDir: cfg.dataDir, instanceDefaults: () => [cfg.model, cfg.planModel, cfg.chatModel, cfg.reviewModel], allowPrivateHost: () => !cfg.relay, probeWindowsOnChange: true });
+  // 接入端连着却没声明 Gemini 能力 ⇒ 可选目录里没有 Gemini 模型（两端选择器、新选的 model）；没连着不算（`providerUnsupportedOnHost`）
+  setUnavailableProviderGate(providerUnsupportedOnHost);
   // T224 · 上一个进程的生死账（alive-marker.ts）：非 clean 的上一份 ⇒ WARN previous process died unclean；
   // 然后本进程接管标记并起心跳。放在一切之前 —— 这一行必须早于 `gateway started`。
   const build = readBuildVersion(cfg.repoRoot);
@@ -1374,8 +1376,9 @@ async function main(): Promise<void> {
     brainThink: cfg.engine === "mock" ? mockBrainThink : claudeBrainThink,
     // 会议大脑的模型和 effort = Assistant 的标准，每一场开始时现取（owner：这是一个标准，标准调整时会议大脑跟着变）
     brainModel: () => {
-      const model = assistantModelFor();
-      return { model, effort: assistantEffortFor(), provider: providerOf(model) };
+      const catalog = currentCatalog();
+      const model = assistantModelFor(catalog);
+      return { model, effort: assistantEffortFor(catalog), provider: providerOf(model) };
     },
     // 会议大脑的拒读规则（meetbot/deny.ts）：密钥文件的名单；主项目另拒平台自己的目录、config.json 与数据库文件；
     // Studio 的数据目录与 Assistant 的席位根落在项目根之内时也拒。会议里任何人都能对它说话，所以按最严的一档给

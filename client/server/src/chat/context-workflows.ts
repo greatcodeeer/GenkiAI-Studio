@@ -25,7 +25,7 @@ function workflow(name: ChatWorkflowName, description: string, body: string): Ch
   return { name, description, content, version: createHash("sha256").update(content).digest("hex").slice(0, 16) };
 }
 
-export function buildChatWorkflows(opts: { provider: "claude" | "codex"; fullAccess: boolean; unit?: string | null; toMachine?: PromptPathOf }): ChatWorkflow[] {
+export function buildChatWorkflows(opts: { provider: "claude" | "codex" | "gemini"; fullAccess: boolean; unit?: string | null; toMachine?: PromptPathOf }): ChatWorkflow[] {
   const workflows = [
     workflow("attachments", "Deliver requested downloadable project files as attachment chips.", OUTBOUND_ATTACHMENT_PROMPT),
   ];

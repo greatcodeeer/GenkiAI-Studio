@@ -19,7 +19,9 @@
  * Studio 只在它对得上、且本轮发起人就是归属到的那位时记 `authoredBy`（到点开他的云浏览器）。同一把 key 第二次领 ⇒ 两边都作废
  *（fail closed）：席位里遗留的后台进程拿着同一枚 GENKIAI_TURN_KEY 也领不到、用不上。领不到 ⇒ stderr 一行，工具照常、请求体不带 vouch。
  */
+import { closeSync, openSync } from "node:fs";
 import http from "node:http";
+import { isAbsolute } from "node:path";
 import { internalRequestOptions, seatTokenHeaders } from "./internal-url.mjs";
 import { parseScheduleWriting } from "./cron-schedule.mjs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -84,8 +86,29 @@ const VOUCH_RETRY_DELAY_MS = 2_000;
 const VOUCH_CONNECT_WAIT_MS = 5_000;
 /** 领到的秘密：**只在这里**。null ⇒ 没领 / 领不到（请求体不带 vouch）。 */
 let vouchSecret = null;
+/**
+ * 起在哪一段（只看 `GENKIAI_ASK_USER_PHASE_FILE`，Gemini 席的 settings 给）：Gemini CLI 一个进程把 settings 里的服务起两次、env 一模一样
+ *（ACP `initialize` 里为进程配置一次，`session/new` / `session/load` 里为会话配置一次），只有后一只给会话供工具。两只的父进程都是那只 CLI：
+ * 用 `wx`（独占、0600）建 `<路径>.<父 pid>` —— 建成了 ⇒ 先起的那只（进程配置），不领；已经有了（`EEXIST`）⇒ 后起的那只（会话配置），照常领；
+ * 别的错 / 路径不是绝对路径 ⇒ 不领（fail closed）。一律在发出任何领取之前同步做完。没给这个变量（Claude / Codex 席、staff 工具）⇒ 照常领。
+ * 标记跟着席位家走：一个席位家只住一只 CLI 进程，进程退出后 Studio 整个删掉（server engine/seat-files.ts `remove`）。
+ */
+function claimsInThisPhase() {
+  const file = process.env["GENKIAI_ASK_USER_PHASE_FILE"];
+  if (!file) return true;
+  try {
+    if (!isAbsolute(file)) throw Object.assign(new Error("not absolute"), { code: "ERELATIVE" });
+    closeSync(openSync(`${file}.${process.ppid}`, "wx", 0o600));
+  } catch (err) {
+    if (err?.code === "EEXIST") return true;
+    process.stderr.write(`ask-user-server: phase marker unusable (${typeof err?.code === "string" ? err.code : "error"}) — no vouch claim from this process\n`);
+    return false;
+  }
+  process.stderr.write("ask-user-server: first start of this CLI process (process phase) — no vouch claim; the session-phase start claims\n");
+  return false;
+}
 /** 领取落定（成功或失败都 resolve、从不 reject；本身不携带秘密）。 */
-const vouchReady = CLAIMS_VOUCH ? claimVouch() : Promise.resolve();
+const vouchReady = CLAIMS_VOUCH && claimsInThisPhase() ? claimVouch() : Promise.resolve();
 
 const server = new McpServer({ name: IS_MEMORY_TOOLS ? "genkiai-memory" : IS_STAFF_TOOLS ? "genkiai-staff" : "genkiai-ask-user", version: "1.0.0" });
 
@@ -428,8 +451,11 @@ if (IS_STAFF_TOOLS) {
   );
 }
 
+// Gemini CLI drops every tool whose own name is `ask_user` in ACP mode: a Gemini seat names the alias it registers under
+// (the seat maps it back to `mcp__genkiai-ask-user__ask_user`). Any other seat, or a malformed value ⇒ `ask_user`.
+const ASK_USER_TOOL = /^[a-z][a-z0-9_]{0,39}$/.test(process.env["GENKIAI_ASK_USER_TOOL_NAME"] ?? "") ? process.env["GENKIAI_ASK_USER_TOOL_NAME"] : "ask_user";
 if (!IS_SIDE_SEAT) server.registerTool(
-  "ask_user",
+  ASK_USER_TOOL,
   {
     title: "Ask the human user",
     description:

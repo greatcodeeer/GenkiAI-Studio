@@ -6,15 +6,18 @@
  * effect. Model/process/parse failures are converted to `uncertain`; callers must conservatively
  * keep filing instead of turning classifier availability into silent Bug loss.
  */
-import { killTenant, tenantSpawn } from "./engine/exec.js";
+import { killTenant, tenantSpawn, type TenantCtx } from "./engine/exec.js";
 import { ISOLATED_SETTINGS_CLI_ARGS, NO_MCP_CLI_ARGS } from "./engine/cli-session.js";
 import { seatMachinePath } from "./engine/seat-files.js";
 import { unitFsFor, unitTmpDirFor } from "./units/fs.js";
 import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { DEFAULT_DEV_MODEL, effortForModel } from "@genkiai-studio/shared/models";
 import type { ChatMessage, QueueItem } from "@genkiai-studio/shared/types";
 import { sanitizeAnomalyText, type AnomalyInput } from "./anomaly-bug.js";
 import { missingAnomalyEvidence, type AnomalyEvidenceSnapshot } from "./anomaly-evidence.js";
 import { createLogger } from "./log.js";
+import { customTransportEnv, platformCodexTransport, platformSeatSecrets, providerOf, transportOf } from "./model-config.js";
 
 const log = createLogger("anomaly-triage");
 
@@ -163,22 +166,84 @@ export function buildAnomalyTriagePrompt(input: AnomalyInput, turnEvidence: Anom
   ].join("\n");
 }
 
+/** The pair a one-shot call really runs and the CLI that runs it. */
+export interface OneShotRoute {
+  model: string;
+  effort: string;
+  cli: "claude" | "codex";
+}
+
+/**
+ * Model, effort and CLI of a one-shot call (`claude -p` / `codex exec`). The provider comes from the live catalog
+ * (`providerOf`), not from the id's prefix, so a model the admin listed under Gemini with any name counts as Gemini.
+ * The Gemini CLI is only driven through ACP by the seats: a Gemini model runs on the release default Dev model, with the
+ * effort resolved for that model. Custom-endpoint models take the Claude CLI transport (`transportOf`).
+ */
+export function oneShotRoute(model: string, effort: string): OneShotRoute {
+  const transport = transportOf(providerOf(model));
+  if (transport !== "gemini") return { model, effort, cli: transport };
+  return { model: DEFAULT_DEV_MODEL, effort: effortForModel(DEFAULT_DEV_MODEL, effort), cli: "claude" };
+}
+
+/**
+ * argv of a text-only `claude -p` one-shot (anomaly triage, meeting summary): no built-in tools (`--tools ""`), no session
+ * file (`--no-session-persistence`), no MCP servers, no writable settings source. Effort only when the route gives one.
+ */
+export function oneShotClaudeArgs(model: string, effort: string): string[] {
+  return ["-p", "--model", model, "--tools", "", "--no-session-persistence", ...NO_MCP_CLI_ARGS, ...ISOLATED_SETTINGS_CLI_ARGS, ...(effort ? ["--effort", effort] : [])];
+}
+
+/** `codex exec` effort override of a one-shot. Empty effort ⇒ no override (the CLI's configured default), the same rule as `--effort` above. */
+export function oneShotCodexEffortArgs(effort: string): string[] {
+  return effort ? ["-c", `model_reasoning_effort=${JSON.stringify(effort)}`] : [];
+}
+
+/**
+ * Studio-side path of a `codex exec -o` last-message file. It lives in the unit's TMPDIR (with UID isolation off that is
+ * the shared platform tmpdir), so the name carries a random part: two runs that start in the same millisecond never share it.
+ */
+export function oneShotLastMessageFile(ctx: TenantCtx, label: string): string {
+  return join(unitTmpDirFor(ctx), `genkiai-${label}-${process.pid}-${randomUUID()}.txt`);
+}
+
+/** What a one-shot spawn needs besides the CLI to reach the model's endpoint. Empty when there is no custom endpoint and no platform billing. */
+export interface OneShotTransport {
+  /** Merged into the child env: a custom endpoint's base URL and token, or the platform gateway for a Claude-family model. */
+  env: Record<string, string>;
+  /** `codex exec` only: the platform provider override (`-c …`). */
+  codexArgs: string[];
+  /** Named secrets for `tenantSpawn` (the platform key); undefined when there are none. */
+  seatSecrets: Record<string, string> | undefined;
+}
+
+/**
+ * Transport of a one-shot run for the model and CLI that `oneShotRoute` picked: the same pieces `runClaudePrint` gives a
+ * Claude one-shot (`customTransportEnv`, `platformSeatSecrets`) and the Codex seat gives Codex (`platformCodexTransport`).
+ */
+export function oneShotTransport(model: string, cli: OneShotRoute["cli"]): OneShotTransport {
+  const codex = cli === "codex" ? platformCodexTransport(model) : { args: [], secrets: null };
+  const secrets = { ...(platformSeatSecrets(model) ?? {}), ...(codex.secrets ?? {}) };
+  return { env: customTransportEnv(model), codexArgs: codex.args, seatSecrets: Object.keys(secrets).length > 0 ? secrets : undefined };
+}
+
 /** One-shot Dev-model call. Both providers are constrained to read-only/ephemeral execution. */
 export async function runAnomalyTriageModel(
   prompt: string,
   opts: AnomalyTriageModelOpts,
 ): Promise<string> {
-  const isCodex = opts.model.startsWith("gpt-");
+  // CLI by the model's catalog provider; a Gemini Dev model runs on the release default Dev model (`oneShotRoute`).
+  const { model, effort, cli } = oneShotRoute(opts.model, opts.effort);
+  const isCodex = cli === "codex";
+  const transport = oneShotTransport(model, cli);
   // 2026-09-24 uid 隔离（决议 31 ⑦）：codex 以负载单元身份写 last-message ⇒ 文件落该单元的 TMPDIR（关着 = 平台 tmpdir()），读 / 删经 unitFsFor
-  const lastMessageFile = isCodex
-    ? join(unitTmpDirFor({ projectId: opts.projectId }), `genkiai-anomaly-triage-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}.txt`)
-    : null;
+  const lastMessageFile = isCodex ? oneShotLastMessageFile({ projectId: opts.projectId }, "anomaly-triage") : null;
   const bin = isCodex ? "codex" : "claude";
   const args = isCodex
     ? [
         "exec",
-        "-m", opts.model,
-        "-c", `model_reasoning_effort=${JSON.stringify(opts.effort)}`,
+        "-m", model,
+        ...oneShotCodexEffortArgs(effort),
+        ...transport.codexArgs,
         "--skip-git-repo-check",
         "--ephemeral",
         "-s", "read-only",
@@ -186,8 +251,8 @@ export async function runAnomalyTriageModel(
         "-o", seatMachinePath({ projectId: opts.projectId }, lastMessageFile!),
         "-",
       ]
-    // R8-T3-1 · 不吃席位写得到的 settings 源（项目 .claude/settings*.json 的 hooks / env），见 ISOLATED_SETTINGS_CLI_ARGS
-    : ["-p", "--model", opts.model, ...NO_MCP_CLI_ARGS, ...ISOLATED_SETTINGS_CLI_ARGS, ...(opts.effort ? ["--effort", opts.effort] : [])];
+    // R8-T3-1 · 不吃席位写得到的 settings 源（项目 .claude/settings*.json 的 hooks / env），见 oneShotClaudeArgs
+    : oneShotClaudeArgs(model, effort);
 
   try {
     // W2：走执行缝；W7：oneshot 同样带租户身份；1-1 起经接入端起（起不来在这里抛，与从前 error 支同一个结局）
@@ -200,8 +265,9 @@ export async function runAnomalyTriageModel(
         CLAUDECODE: undefined,
         DISABLE_AUTOUPDATER: "1", // R8-SC-2，见 cli-session
         GENKIAI_STUDIO_PORT: String(opts.portTag),
+        ...transport.env,
       },
-    });
+    }, transport.seatSecrets);
     return await new Promise<string>((resolvePromise, reject) => {
       let out = "";
       let err = "";
@@ -223,6 +289,8 @@ export async function runAnomalyTriageModel(
         finish(() => reject(new Error(`the ${bin} anomaly triage timed out after ${ANOMALY_TRIAGE_TIMEOUT_MS / 1000}s`)));
       }, ANOMALY_TRIAGE_TIMEOUT_MS);
       child.stdout.on("data", (chunk: Buffer) => {
+        // 已落定（超时 / 超上限）：之后到的输出不再攒，也不再重复发终止
+        if (settled) return;
         out += chunk.toString();
         if (out.length > OUTPUT_CAP) {
           killTree(`output exceeded ${OUTPUT_CAP} chars`);
@@ -235,7 +303,11 @@ export async function runAnomalyTriageModel(
       });
       child.on("error", (error) => finish(() => reject(error)));
       child.on("close", async (code) => {
-        if (settled) return;
+        if (settled) {
+          // 超时 / 输出超限那支已先 reject，finally 删过一次；被杀的 codex 可能在那之后才写出 last-message，这里再删一次
+          if (lastMessageFile) await unitFsFor(lastMessageFile).rm(lastMessageFile, { force: true }).catch(() => undefined);
+          return;
+        }
         let text = out;
         if (lastMessageFile) text = await unitFsFor(lastMessageFile).readFile(lastMessageFile, "utf8").catch(() => "");
         finish(() => {
@@ -258,23 +330,25 @@ export async function classifyAnomalyCandidate(
   request: AnomalyTriageRequest,
   runModel: AnomalyTriageModelRunner = runAnomalyTriageModel,
 ): Promise<AnomalyTriageResult> {
+  // Every result records the pair that really ran (`oneShotRoute`), not the requested one.
+  const { model, effort } = oneShotRoute(request.model, request.effort);
   try {
     const raw = await runModel(buildAnomalyTriagePrompt(request.input, request.turnEvidence), {
       projectId: request.projectId,
-      model: request.model,
-      effort: request.effort,
+      model,
+      effort,
       cwd: request.cwd,
       portTag: request.portTag,
     });
-    const parsed = parseAnomalyTriageVerdict(raw, request.model, request.effort);
+    const parsed = parseAnomalyTriageVerdict(raw, model, effort);
     // The filing model's prose is not evidence. Only a fully paired host protocol sequence can
     // authorize suppression, even when the classifier overreaches.
     if (suppressesAnomalyFiling(parsed.verdict) && !request.turnEvidence.complete) {
       return {
         verdict: "uncertain",
         reason: "the host did not capture a complete paired tool call/result sequence required to suppress filing",
-        model: request.model,
-        effort: request.effort,
+        model,
+        effort,
         status: "classified",
       };
     }
@@ -282,16 +356,17 @@ export async function classifyAnomalyCandidate(
   } catch (error) {
     const reason = sanitizeAnomalyText(error instanceof Error ? error.message : String(error), 600);
     log.warn("Dev-model anomaly triage unavailable; conservatively keeping candidate", {
-      model: request.model,
-      effort: request.effort,
+      model,
+      effort,
+      ...(model !== request.model ? { requestedModel: request.model } : {}),
       operation: request.input.operation,
       reason,
     });
     return {
       verdict: "uncertain",
       reason: `classifier unavailable: ${reason}`,
-      model: request.model,
-      effort: request.effort,
+      model,
+      effort,
       status: "fallback",
     };
   }
@@ -369,28 +444,30 @@ export async function classifyHistoricalAnomalyCandidate(
   request: Omit<AnomalyTriageRequest, "turnEvidence">,
   runModel: AnomalyTriageModelRunner = runAnomalyTriageModel,
 ): Promise<AnomalyTriageResult> {
+  const { model, effort } = oneShotRoute(request.model, request.effort);
   try {
     const raw = await runModel(buildHistoricalAnomalyTriagePrompt(request.input), {
       projectId: request.projectId,
-      model: request.model,
-      effort: request.effort,
+      model,
+      effort,
       cwd: request.cwd,
       portTag: request.portTag,
     });
-    return parseAnomalyTriageVerdict(raw, request.model, request.effort, "metadata_only");
+    return parseAnomalyTriageVerdict(raw, model, effort, "metadata_only");
   } catch (error) {
     const reason = sanitizeAnomalyText(error instanceof Error ? error.message : String(error), 600);
     log.warn("metadata-only historical triage unavailable; conservatively keeping candidate", {
-      model: request.model,
-      effort: request.effort,
+      model,
+      effort,
+      ...(model !== request.model ? { requestedModel: request.model } : {}),
       operation: request.input.operation,
       reason,
     });
     return {
       verdict: "uncertain",
       reason: `classifier unavailable: ${reason}`,
-      model: request.model,
-      effort: request.effort,
+      model,
+      effort,
       status: "fallback",
     };
   }

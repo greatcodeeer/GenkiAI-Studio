@@ -2022,7 +2022,7 @@ export interface CliAccountQuota {
 export interface CliAccountView {
   id: string;
   label: string;
-  /** claude=CLAUDE_CONFIG_DIR，codex=CODEX_HOME（绝对路径）。 */
+  /** claude=CLAUDE_CONFIG_DIR，codex=CODEX_HOME，gemini=`<GEMINI_CLI_HOME>/.gemini`（绝对路径）。 */
   dir: string;
   /** 目录存在 ≠ 已登录（凭据可能在 Keychain）——只做"还没设置过"的提示。 */
   exists: boolean;
@@ -2036,15 +2036,17 @@ export interface CliAccountView {
   /** 令牌到期时刻（ms）；无令牌 / 未知 ⇒ null。 */
   tokenExpiresAt: number | null;
   quota: CliAccountQuota | null;
+  /** 接入端的 `loggedIn`（凭据文件里有 refresh token）。只有 gemini 行带：它不读额度，邮箱也可能读不到，登录与否只能看这一格（`cliAccountSignedIn`）。 */
+  signedIn?: boolean;
   /** 让这个账号登录进来要跑的命令（复制给用户用）。 */
   loginCommand: string;
   /** 进行中/刚结束的远端登录会话（2026-08-20 Ethan：登录发链接远端完成，不再去服务端跑命令）。 */
   login?: CliLoginView | null;
 }
 
-/** 远端登录会话视图（服务端 spawn `claude auth login` / `codex login --device-auth` 的实时状态）。
+/** 远端登录会话视图（服务端 spawn `claude auth login` / `codex login --device-auth` / `gemini` 的实时状态）。
  *  - starting：进程已起，还没吐出链接；
- *  - awaiting_code：链接已出，等用户把浏览器给的授权码贴回来（claude 专属）；
+ *  - awaiting_code：链接已出，等用户把浏览器给的授权码贴回来（claude 与 gemini）；
  *  - awaiting_confirmation：链接 + 一次性设备码已出，等用户在浏览器完成（codex 设备码流）；
  *  - success / failed：进程终局（failed 带 message）。 */
 export interface CliLoginView {
@@ -2064,15 +2066,51 @@ export interface CliProviderAccountsMeta {
   /** W6 · 还在上一个账号（旧凭据版本）上跑的席位数：它们下一轮自然换人，不需要重启。0 = 全部已换。 */
   staleSeats: number;
   accounts: CliAccountView[];
+  /** 这一家在这台机器上用不了的原因（接入端不认识它 / UID 隔离的机器）。带了它 ⇒ `accounts` 为空，两端把这一家的「添加」置灰并显示原因。缺席 = 可用。 */
+  unavailable?: string;
 }
 
+/** `claude` 与 `codex` 恒在、形状完整；`gemini` 可缺席（不认识它的服务端不发）。 */
 export interface CliAccountsMeta {
   updatedAt: number;
   claude: CliProviderAccountsMeta;
   codex: CliProviderAccountsMeta;
+  gemini?: CliProviderAccountsMeta;
 }
 
-export type CliAccountProvider = "claude" | "codex";
+export type CliAccountProvider = "claude" | "codex" | "gemini";
+
+/** 全部账号 provider，按显示顺序。 */
+export const CLI_ACCOUNT_PROVIDERS: readonly CliAccountProvider[] = ["claude", "codex", "gemini"];
+
+/** provider 的平台名（账号行的徽标、登录引导的标题都用它）。 */
+export function cliProviderLabel(provider: CliAccountProvider): "Claude" | "Codex" | "Gemini" {
+  return provider === "claude" ? "Claude" : provider === "codex" ? "Codex" : "Gemini";
+}
+
+/** meta 里某一家的那一段；服务端没发 ⇒ null。 */
+export function cliAccountGroup(meta: CliAccountsMeta | null | undefined, provider: CliAccountProvider): CliProviderAccountsMeta | null {
+  return meta?.[provider] ?? null;
+}
+
+/** 合并账号列表的一行：账号、它属于哪一家、那一家的整段（`active` / `staleSeats` / `unavailable` 在里面）。 */
+export interface CliAccountRow {
+  provider: CliAccountProvider;
+  account: CliAccountView;
+  group: CliProviderAccountsMeta;
+}
+
+/** 两端渲染的那一份扁平账号列表：provider 按 `CLI_ACCOUNT_PROVIDERS` 的顺序（只取 `meta` 里有的），一家之内按服务端给的顺序。
+ *  线上的账号行不带 provider，在这里补上。 */
+export function cliAccountRows(meta: CliAccountsMeta | null | undefined): CliAccountRow[] {
+  const out: CliAccountRow[] = [];
+  for (const provider of CLI_ACCOUNT_PROVIDERS) {
+    const group = cliAccountGroup(meta, provider);
+    if (!group) continue;
+    for (const account of group.accounts) out.push({ provider, account, group });
+  }
+  return out;
+}
 
 /** 2026-10-25 · 这个 Space 怎么付 AI 的钱（Ethan）：`platform` = 平台额度（relay 替 Space 开的 Vercel AI Gateway key，开通即赠 $5）；
  *  `subscription` = owner 自己的 Claude / Codex 订阅账号（CLI 登录）。`null` = owner 还没选（新 Space 第一次进来要先选）。 */
@@ -2099,7 +2137,7 @@ export interface AiBillingMeta {
 
 /** POST /api/cli-accounts 的动作面。switch 即时生效、**不重启**（W6：服务端重跑注入 + 凭据版本 +1，活席位下一轮换人；
  *  与 /api/claude-account 同一条路）；add/remove/rename 只动注册表文件；login/login_code/login_cancel 驱动远端登录会话
- *  （login 起会话拿链接、login_code 贴回授权码——claude 专属、login_cancel 杀会话；隔离机上 claude 的 login 走 setup-token）。 */
+ *  （login 起会话拿链接、login_code 贴回授权码——claude 与 gemini、login_cancel 杀会话；隔离机上 claude 的 login 走 setup-token）。 */
 export interface CliAccountMutation {
   provider: CliAccountProvider;
   action: "add" | "remove" | "rename" | "switch" | "login" | "login_code" | "login_cancel";
@@ -2180,7 +2218,7 @@ export interface CliUsageProjectRow {
   /** 行的显示名。Admin 团队看到的 Assistant 名称可带 [所有者显示名]。已删项目回落 id。 */
   name: string;
   /** 快照行 = 烧得多的那一边。web / iOS 不显示它（项目会切换通道），只留给还没更新的 iOS 包画旧格式那一行。 */
-  provider: "claude" | "codex";
+  provider: "claude" | "codex" | "gemini";
   inputTokens: number;
   outputTokens: number;
   /** 同 `provider`：web / iOS 不显示，只留给还没更新的 iOS 包。 */

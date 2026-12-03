@@ -82,6 +82,18 @@ export function safeDisplayName(s: string): string {
   return s.replace(new RegExp(LIBRARY_NAME_BAD_RE.source, "g"), "?");
 }
 
+/**
+ * Gemini CLI 的上下文文件名。库的写入口（上传 / mkdir / rename-to）拒收叶子名是它的新条目（不分大小写：大小写不敏感的文件系统上
+ * `gemini.md` 就是它）：Gemini CLI 把工作区里每个 `GEMINI.md` 当项目指令读进请求，没有设置能关（`engine/gemini-session.ts` 头注），
+ * 而库对每个成员可写、内容只是参考资料。Gemini 席位不挂库（`GeminiAcpOptions.libraryDir`）；库落在项目目录里面的那一种布局
+ *（源码形态主机的主项目）靠这一条。写入口之外放进库的同名文件不在这条判据里。
+ */
+const LIBRARY_CONTEXT_FILE_RE = /^gemini\.md$/i;
+
+function refuseContextFileName(leaf: string): void {
+  if (LIBRARY_CONTEXT_FILE_RE.test(leaf.trim())) throw new LibraryFolderError("bad_name", "GEMINI.md is a reserved name in the Library: choose another file name");
+}
+
 export function relGuard(rel: string): string {
   const r = rel.replace(/^\/+/, "").trim();
   if (!r || r === "." || rel.startsWith("/") || /^[A-Za-z]:[\\/]/.test(rel)) throw new LibraryFolderError("bad_path", "path must be a non-empty relative path");
@@ -314,6 +326,8 @@ export async function resolveLibraryFile(root: string, rel: string): Promise<{ r
 export async function libraryMkdir(root: string, rel: string): Promise<void> {
   const fs = unitFsFor(root);
   const { abs } = await containedForCreateWith(fs, root, rel);
+  // 判真正要建的叶子名（`docs/GEMINI.md/.`、`docs/x/../GEMINI.md` 归一后才是它），不判原串
+  refuseContextFileName(basename(abs));
   await fs.mkdir(abs);
   bumpLibraryFolderRevision();
 }
@@ -322,6 +336,8 @@ export async function libraryRename(root: string, from: string, to: string): Pro
   const fs = unitFsFor(root);
   const src = await containedExistingWith(fs, root, from);
   const dst = await containedForCreateWith(fs, root, to);
+  // 同 libraryMkdir：判归一后的落点叶子名
+  refuseContextFileName(basename(dst.abs));
   try {
     await fs.rename(src.lst.isSymbolicLink() ? src.lexical : src.real, dst.abs);
   } catch (err) {
@@ -361,6 +377,7 @@ export async function libraryUploadTarget(root: string, dirRel: string, rawName:
   const name = rawName.replace(/[/\\]/g, "_").trim().slice(0, 160);
   if (!name || name === "." || name === ".." || name.startsWith(".")) throw new LibraryFolderError("bad_name", "invalid file name");
   if (LIBRARY_NAME_BAD_RE.test(name)) throw new LibraryFolderError("bad_name", "file name must not contain control characters");
+  refuseContextFileName(name);
   const fs = unitFsFor(root);
   let base: string;
   if (dirRel.trim()) {

@@ -1,12 +1,12 @@
 import type { ReactNode } from "react";
-import { cliAccountDisplayName } from "@genkiai-studio/shared";
+import { cliAccountDisplayName, cliProviderLabel } from "@genkiai-studio/shared";
 import type { CliAccountProvider, CliAccountView } from "@genkiai-studio/shared";
 import { t } from "../../i18n.js";
 
 /**
  * 居中登录引导模态（2026-08-21 Ethan：「点击添加不要只是列表里多一行，屏幕中心大气地引导
  * ——正在添加 xx 账号，请在浏览器打开链接，把结果贴到输入框」）。add 与 signin 共用：
- * 标题按 mode 区分；链接 + （codex）设备码 / （claude）授权码回贴框 + 终局态。
+ * 标题按 mode 区分；链接 + （codex）设备码 / （claude、gemini）授权码回贴框 + 终局态。Gemini 的 add 标题是「Sign in with Google」。
  * 不做点背景关闭 —— 关闭语义是"取消登录（add 还会摘草稿行）"，必须是明确的按钮动作。
  */
 export function CliLoginModal({
@@ -40,7 +40,7 @@ export function CliLoginModal({
 }) {
   const login = account.login;
   const name = cliAccountDisplayName(account);
-  const title = mode === "add" ? t("run.cliAddTitle", { provider: providerLabel(provider) }) : t("run.cliLoginTitle", { name });
+  const title = mode === "add" ? (provider === "gemini" ? t("run.cliAddTitleGoogle") : t("run.cliAddTitle", { provider: cliProviderLabel(provider) })) : t("run.cliLoginTitle", { name });
   let body: ReactNode;
   if (login?.status === "success") {
     const askLabel = !!onLabel && provider === "claude" && !account.email;
@@ -162,7 +162,3 @@ export function CliLoginModal({
 }
 
 const LABEL_FORM_ID = "cli-login-label-form";
-
-export function providerLabel(provider: CliAccountProvider): string {
-  return provider === "claude" ? "Claude" : "Codex";
-}

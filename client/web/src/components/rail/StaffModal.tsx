@@ -80,8 +80,9 @@ export function StaffRoomActions({ staff }: { staff: StaffInfo }) {
 export function StaffModal({ staff, onClose }: { staff: StaffInfo | null; onClose: () => void }) {
   const [name, setName] = useState(staff?.name ?? "");
   const [prompt, setPrompt] = useState(staff?.prompt ?? "");
-  // 2026-09-17 Ethan：Assistant 不选模型 —— 钉在 Studio 发布里（目录的 staff 默认档 + high effort），升级跟着 Studio 走；
-  // 这里只把钉的是什么用小字标出来（取服务端 meta 的目录，老客户端也显示这台 Studio 真正跑的那档），保存不带 model。
+  // 2026-09-17 Ethan：Assistant 不在这里选模型 —— 跑的是目录的 staff 默认档 + 它的 effort：管理员在 Model configuration 的
+  // Assistant 块定了就是那一档（服务端把它写进目录：`defaultFor: ["staff"]` + `assistantEffort`），没定就是发布默认（high）。
+  // 这里只把钉的是什么用小字标出来（取服务端 meta 的目录 = 这台 Studio 真正跑的那档），保存不带 model。
   const pin = useAssistantPin();
   // 2026-09-08 Ethan · 头像（bloub）：编辑 = 该席位现有头像（老记录按 id 兜底）；新建 = 圆 / 中性 + 我名下还没用过的颜色
   //（与服务端自动分配同一判据，所以预览里看到的就是建出来的那枚）。
@@ -268,9 +269,9 @@ export function StaffModal({ staff, onClose }: { staff: StaffInfo | null; onClos
 
         <div className="fld">
           <span>{t("staff.model")}</span>
-          {/* 2026-09-17 Ethan：不再从名单里选（T164 的下拉退役）。钉的是目录的 staff 默认档 + high，
+          {/* 2026-09-17 Ethan：不再从名单里选（T164 的下拉退役）。钉的是目录的 staff 默认档 + 它的 effort（没有档位的模型只写模型名），
               只读一行小字（Ethan：不要第二行说明）；没有任何输入控件，服务端也不再从这里收 model。 */}
-          <p className="hint" data-testid="staff-model">{t("staff.modelPinned", { model: pin.label, effort: effortLabel(pin.effort) })}</p>
+          <p className="hint" data-testid="staff-model">{pin.effort ? t("staff.modelPinned", { model: pin.label, effort: effortLabel(pin.effort) }) : pin.label}</p>
         </div>
 
         {staff && (

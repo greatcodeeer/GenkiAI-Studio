@@ -15,7 +15,7 @@
  *     2026-09-17 实测 CLI 2.1.274：bypassPermissions 模式下 deny 照样生效（Read 工具与 Bash cat 都拦；
  *     Edit deny 拦 Write）；node/python 子进程读文件不在覆盖面内 —— 已知边界，写进文档。
  *   - `enforceable`（选项，默认 true）：席位引擎会不会执行 `--settings` deny。claude CLI / mock 引擎 = true；
- *     Codex 不读 settings、addDirs 即可写工作区根 ⇒ false：兄弟项目一个都不挂（`mountedSiblings = []`），只在提示段
+ *     Codex / Gemini 不读 settings、addDirs 即可写工作区根 ⇒ false：兄弟项目一个都不挂（`mountedSiblings = []`），只在提示段
  *     列为 `Not mounted: <id> — no read-only enforcement on this engine`；域目录照挂（review #9）。
  *   - `fingerprint`：sha256({addDirs, settings, 域身份+成员, 兄弟身份+挂载状态, enforceable}) 前 16 位 + `|d<domainRevision>`
  *     —— 三席各自的流复用检查拿它比对，成员/开关/deny 集/引擎可执行性任一变化 ⇒ 下轮重建流；
@@ -73,7 +73,7 @@ export interface DomainSeatContext {
   promptView?: DomainPromptView;
   fingerprint: string;
   domains: Array<{ id: string; name: string; dir: string; members: string[] }>;
-  /** 没挂上时 `reason` 说明为什么（引擎不执行 deny，Codex）；盘上不存在的目录 mounted=false 且无 reason；挂上了无 reason。 */
+  /** 没挂上时 `reason` 说明为什么（引擎不执行 deny，Codex / Gemini）；盘上不存在的目录 mounted=false 且无 reason；挂上了无 reason。 */
   siblings: Array<{ id: string; path: string; mounted: boolean; reason?: string }>;
 }
 
@@ -84,10 +84,19 @@ export interface DomainSeatDeps {
 }
 
 export interface DomainSeatOptions {
-  /** 席位引擎能否执行 `--settings` deny：claude CLI / mock 引擎 true；Codex false（settings 不读、addDirs 即可写工作区根）。
+  /** 席位引擎能否执行 `--settings` deny：claude CLI / mock 引擎 true；Codex / Gemini false（settings 不读、addDirs 即可写工作区根）。
    *  false ⇒ 不挂任何兄弟项目（只读参考靠 deny 钉住，钉不住就不给），域目录照挂。缺省 true。
-   *  三席传 `provider === "claude" || cfg.engine === "mock"`（2026-09-17 review #9）。 */
+   *  三席传 `seatEnforcesSettings(provider, cfg.engine)`（2026-09-17 review #9）。 */
   enforceable?: boolean;
+}
+
+/**
+ * 这只席位的引擎执行不执行 `--settings` deny（三席同一个判据）：Claude CLI（claude 与自建端点）与 mock 引擎执行；
+ * Codex app-server 与 Gemini ACP 不读那份 settings ⇒ false。
+ */
+export function seatEnforcesSettings(provider: "claude" | "codex" | "gemini" | "custom", engine: string): boolean {
+  if (engine === "mock") return true;
+  return provider === "claude" || provider === "custom";
 }
 
 
@@ -210,7 +219,7 @@ export async function domainSeatContext(deps: DomainSeatDeps, projectId: string,
   for (const id of siblingIds) {
     const rec = byId.get(id);
     if (!rec) continue;
-    // 引擎不执行 deny（Codex）⇒ 不挂：只读参考靠 deny 钉住，钉不住就不给
+    // 引擎不执行 deny（Codex / Gemini）⇒ 不挂：只读参考靠 deny 钉住，钉不住就不给
     if (!enforceable) {
       siblings.push({ id: rec.id, path: rec.path, mounted: false, reason: UNENFORCEABLE_SIBLING_REASON });
       continue;

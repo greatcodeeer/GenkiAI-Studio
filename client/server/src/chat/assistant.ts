@@ -45,6 +45,8 @@ export { replyLanguageSection };
 import { answerAudience } from "./engine-chat.js";
 import { lastSuccessfulCompactAt, summarizeTool, type BgTaskReport, type ChatCtxReport } from "../engine/project-session.js";
 import { CodexAppSession } from "../engine/codex-session.js";
+import { GeminiAcpSession } from "../engine/gemini-session.js";
+import { seatEnforcesSettings } from "../domains/seat.js";
 import type { CodexPluginInstallHost } from "../engine/codex-plugin-install.js";
 import { claudeSeatSilenceWatch, CliStreamSession, summarizeToolInput, type CancelFacts, type CancelReason, type EngineSession } from "../engine/cli-session.js";
 import { rebuildFacts } from "../engine/rebuild-facts.js";
@@ -575,7 +577,7 @@ export class ChatAssistant {
   private rerunWanted = new Set<string>();
   private pendingTyping = new Set<string>(); // @ 后 debounce 期间也显示 loading
   private typingCount = new Map<string, number>(); // 运行中的 LLM 轮数（≥1 → typing）
-  /** 换轨：项目 → 自持长活会话（claude = CliStreamSession，codex = CodexAppSession）。 */
+  /** 换轨：项目 → 自持长活会话（claude / 自建端点 = CliStreamSession，codex = CodexAppSession，gemini = GeminiAcpSession）。 */
   private chatStreams = new Map<string, ChatStreamState>();
   /** 2026-09-17 · 共享域：`deps.allProjects` 缺席只 warn 一次（存量夹具直构不带它） */
   private warnedNoAllProjects = false;
@@ -1599,7 +1601,7 @@ export class ChatAssistant {
       // （见 cli-login.ts 的 onChunk）。它进内存/DB 没问题，进落盘的 pm2 日志就是把有效期内的
       // 授权材料抄进一个会被翻阅、打包、贴出来的文件。分类仍用**未抹**的原文（categorize 在上面）。
       const failureSource = meta.failureSource === "host_watchdog" || meta.failureSource === "cli" ? meta.failureSource : "studio";
-      const provider = meta.provider === "codex" || meta.provider === "claude" || meta.provider === "custom" ? meta.provider : null;
+      const provider = meta.provider === "codex" || meta.provider === "gemini" || meta.provider === "claude" || meta.provider === "custom" ? meta.provider : null;
       // T267 · 用户在到点卡上选的中止：判死路径与归因不变（仍是 host_watchdog），多一格说明是人定的
       const userAbort = failureSource === "host_watchdog" && meta.watchdogAbort === true;
       // 3-2 · 链路那一侧的结局（工作机连不上 / 控制面不可达，2-5 的两个类别）：既不是 CLI 也不是 Studio 的错，通告写明原因
@@ -2139,12 +2141,13 @@ Natural markdown prose. No JSON outside a machine block a loaded workflow define
     // 2026-09-22 · 自建端点的 env 停在 spawn 那一刻：endpoint / key 改了 ⇒ custom 流重建（不受名单编辑影响）；
     // 2026-10-25 · claude / codex 这格放计费段的版本：owner 切了平台额度 / 订阅、或换了 key ⇒ 下一轮前重建（旧进程还按旧的计费源跑）
     const modelConfigRev = want.provider === "custom" ? modelConfig().revision() : platformBillingRevision();
-    // W6 · 凭据版本：两家合计，三种 provider 都算（audit @ a1cb56f7 #2 / #4：每个席位都带两家账号凭据，自建端点流的 endpoint / key 另走 modelConfigRev）
-    const credRev = seatCredentialRevision();
+    // W6 · 凭据版本：按这只席位带的几家算（audit @ a1cb56f7 #2 / #4：每个席位都带 claude + codex 两家账号凭据，gemini 席位再加 gemini；
+    // 自建端点流的 endpoint / key 另走 modelConfigRev）
+    const credRev = seatCredentialRevision(want.provider);
     // 2026-09-17 · 共享域上下文：每次取流**只算一次**（指纹比对 / 挂载 / --settings / fresh 提示段四处同一份，
     // 经 ChatStreamState.domainCtx 传下去）。主项目入域只拿域目录（不挂兄弟、不写 settings），没入域 ⇒ 空上下文。
-    // enforceable：claude CLI / mock 引擎会执行 --settings deny；Codex 不读 settings ⇒ 兄弟项目不挂（review #9）。
-    const dctx = await this.domainContextFor(projectId, want.provider !== "codex" || this.deps.cfg.engine === "mock");
+    // enforceable：claude CLI / mock 引擎会执行 --settings deny；Codex / Gemini 不读 settings ⇒ 兄弟项目不挂（review #9）。
+    const dctx = await this.domainContextFor(projectId, seatEnforcesSettings(want.provider, this.deps.cfg.engine));
     const prev = this.chatStreams.get(projectId);
     if (prev) {
       // 除模型 / effort 之外的建流快照逐项相等（首轮 prompt 里的规则、工具面、挂载与环境都没变）。
@@ -2236,7 +2239,7 @@ Natural markdown prose. No JSON outside a machine block a loaded workflow define
     if (this.cancelMode.has(projectId) || this.stopped) throw new Error("chat turn cancelled while the session was being built");
     // T295 review #1 · 账号只取这一次（最后一个 await 之后）：续不续、`seatAccount`（钉住 spawn 的 tag.account）、st.home、st.credRev 都用它。
     // 换模型续接时，切号可能落在调用方等旧进程退干净与上面几次 await 的缝里 ⇒ 来处与这次的家对不上就不续（与引擎席同一判据）。
-    const pin = pinSeatAccount(accountProviderOf(want.provider));
+    const pin = pinSeatAccount(want.provider === "gemini" ? "gemini" : accountProviderOf(want.provider));
     const home = resumeHomeOf(pin, { projectId });
     const switchedFrom = resume ?? staleOrigin;
     if (switchedFrom && accountSwitched(switchedFrom, home)) {
@@ -2262,7 +2265,7 @@ Natural markdown prose. No JSON outside a machine block a loaded workflow define
       libraryRev,
       unitLibKey: unitLibraryKey(unit),
       modelConfigRev: want.provider === "custom" ? modelConfig().revision() : platformBillingRevision(),
-      credRev: pin.revision, // W6 · 与 ensureStream 的 credRev 同算法（两家合计，三种 provider 都算）；review #1 · 取钉的那个版本
+      credRev: pin.revision, // W6 · 与 ensureStream 的 credRev 同算法（`seatCredentialRevision` 按席位的 provider）；review #1 · 取钉的那个版本
       domainKey: dctx.fingerprint,
       domainCtx: dctx,
       workflows: buildChatWorkflows({ provider: transportOf(want.provider), fullAccess: want.fullAccess, unit, toMachine: seatRulePath({ projectId }) }),
@@ -2309,8 +2312,10 @@ Natural markdown prose. No JSON outside a machine block a loaded workflow define
     );
     st.lease = lease;
     const allowedMcp = [ASK_USER_TOOL, QUEUE_ITEMS_TOOL, CRON_ITEMS_TOOL, CONTEXT_TOOL, ...(projectId === MAIN_PROJECT_ID ? [FILE_BUG_TOOL] : [])];
-    const Session = want.provider !== "codex" ? CliStreamSession : CodexAppSession;
-    const silenceWatch = want.provider !== "codex" ? claudeSeatSilenceWatch() : null;
+    // 传输三选一：codex ⇒ app-server；gemini ⇒ ACP；claude 与自建端点 ⇒ Claude CLI（只有它吃 `--tools` / `--allowedTools`、静默包络与 Workflow 提示）
+    const claudeTransport = transportOf(want.provider) === "claude";
+    const Session = want.provider === "codex" ? CodexAppSession : want.provider === "gemini" ? GeminiAcpSession : CliStreamSession;
+    const silenceWatch = claudeTransport ? claudeSeatSilenceWatch() : null;
     const watchdogSmoke = chatWatchdogOverrides();
     const stream: EngineSession = new Session({
       boundedContext: true,
@@ -2347,10 +2352,12 @@ Natural markdown prose. No JSON outside a machine block a loaded workflow define
       model: want.model,
       effort: want.effort,
       ...(resumeSessionId ? { resumeSessionId, resumeOrigin: resume } : {}),
+      // Gemini 一个进程把 settings 里的 ask-user 服务起两次（gemini-session.ts `vouchGate`）：只有它要扣住担保凭据；Claude / Codex 席只起一次，不给
+      ...(want.provider === "gemini" ? { vouchGate: lease.vouchGate, libraryDir: cfg.libraryRoot } : {}),
       seatAccount: pin,
       // Claude 流的 raw stdout 静默上限 = CLI 自愈包络之上（2026-09-23：旧的一次性问答 180s 与 CLI 自己的
       // 判卡死窗口同刻到点，正好在 CLI 降级重发那一刻把它杀掉 —— 推导见 claudeSeatSilenceWatch）。
-      // Codex 继承执行通道的 45min 默认：app-server 在工具/推理期间不保证定期输出。
+      // Codex / Gemini 继承执行通道的 45min 默认：app-server 与 ACP agent 在工具/推理期间不保证定期输出。
       ...(watchdogSmoke.idleMs !== undefined
         ? { idleTimeoutMs: watchdogSmoke.idleMs }
         : silenceWatch ? { idleTimeoutMs: silenceWatch.idleTimeoutMs } : {}),
@@ -2361,7 +2368,7 @@ Natural markdown prose. No JSON outside a machine block a loaded workflow define
         ? { onWatchdogExpiry: (expiry: WatchdogExpiry) => this.askWatchdogVerdict(projectId, st, expiry), watchdogExtendMs: watchdogExtendMs() }
         : {}),
       bypassPermissions: want.fullAccess,
-      // Codex 席的沙箱面（claude 忽略）：只读降级绝不退成 Codex 默认 workspace-write
+      // Codex 席的沙箱面、Gemini 席的权限裁决（claude 忽略）：只读降级绝不退成 Codex 默认 workspace-write
       sandboxMode: want.fullAccess ? "danger-full-access" : "read-only",
       // ask 卡回路：MCP 配置与引擎轮**同一份**（engine/mcp-config.ts），别再拼一遍；1-8：内容，spawn 前写进席位临时区
       mcpConfig: mcpConfigJson(cfg, unit, "engine", tools),
@@ -2373,13 +2380,13 @@ Natural markdown prose. No JSON outside a machine block a loaded workflow define
       pluginHostRoom: () => this.deps.chatSeatRoomOf?.(projectId) ?? null,
       // claude 只读降级的工具面（2.1.220 实测语义）：`--tools` 只裁内置工具、对 MCP 惰性；
       // MCP ask_user 的真正闸是 `--allowedTools`。内置 Read 由 cwd + 精确 --add-dir 控边界。
-      ...(want.provider !== "codex" && !want.fullAccess
+      ...(claudeTransport && !want.fullAccess
         ? { toolsWhitelist: [...READONLY_TOOLS, ...allowedMcp], allowedTools: ["WebSearch", "WebFetch", ...allowedMcp] }
         : {}),
       extraDisallowedTools: [...CHAT_EXTRA_DISALLOWED_TOOLS],
       // 2026-09-21 · init 工具面对账：扇出提示按名字点了 `Workflow`（只在 Claude 全权限轮），ask 卡押在 `ask_user` 上
       toolContract: {
-        promptNamedTools: want.provider !== "codex" && want.fullAccess ? ["Workflow"] : [],
+        promptNamedTools: claudeTransport && want.fullAccess ? ["Workflow"] : [],
         mcpServer: "genkiai-ask-user",
         mcpTools: ["ask_user"],
       },

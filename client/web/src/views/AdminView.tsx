@@ -286,7 +286,7 @@ export function AdminPanels({ status, error, reload, section, onNavigate }: { st
             <Fact label={t("admin.nodeId")}>{s.node.id ? <code>{s.node.id}</code> : t("admin.notRegistered")}</Fact>
             <Fact label={t("admin.uptime")}>{duration(s.uptimeMs)}</Fact>
             <Fact label={t("admin.pushRelay")}>{s.node.relayUrl ? `${s.node.relayUrl}${s.node.pushRegistered ? "" : ` (${t("admin.notRegistered")})`}` : t("admin.pushOff")}</Fact>
-            <Fact label={t("admin.cliAccounts")}>{`Claude ${s.cli.claude.accounts.length} · Codex ${s.cli.codex.accounts.length}`}</Fact>
+            <Fact label={t("admin.cliAccounts")}>{`Claude ${s.cli.claude.accounts.length} · Codex ${s.cli.codex.accounts.length}${s.cli.gemini ? ` · Gemini ${s.cli.gemini.accounts.length}` : ""}`}</Fact>
             <Fact label={t("admin.cloak")}>
               <code>{`${s.cloak.host}:${s.cloak.port}`}</code>
             </Fact>

@@ -5,6 +5,7 @@ import { ACCOUNT_PROBE_EFFORTS, accountProbeOf, type AccountProbeResult } from "
 import type { CliQuotaWindow } from "@genkiai-studio/shared/types";
 import { accountAgent } from "./cli-credentials.js";
 import { createLogger } from "./log.js";
+import { currentCatalog } from "./model-config.js";
 
 const log = createLogger("claude-quota-observed");
 
@@ -23,7 +24,7 @@ const log = createLogger("claude-quota-observed");
  * 响应头 `anthropic-ratelimit-unified-7d_oi-utilization=0.17` ⇔ 流里 `unifiedWindows.seven_day_overage_included.utilization=0.17`，重置时刻相同。
  * 这一格是「本次请求那个模型的分桶周窗」：只有请求 Fable 时才出现（Haiku / Opus 请求都不带）⇒ 只在本轮 / 探测的模型是 Fable 时认它；
  * 同一轮里也会先来一帧不带它的 ⇒ 写入按格合并，没带 Fable 的读数不冲掉已有的 Fable 读数（各格自带时刻）。
- * 探测用 Assistant 席那一对模型 / effort 发那 1 个 token（Ethan 2026-10-15：`assistantModelFor()` / `assistantEffortFor()`，与 staff/seat.ts 同源，不钉模型 id）：
+ * 探测用 Assistant 席那一对模型 / effort 发那 1 个 token（Ethan 2026-10-15：`assistantModelFor(currentCatalog())` / `assistantEffortFor(currentCatalog())`，与 staff/seat.ts 同源，不钉模型 id）：
  * 那个模型是 Fable 时顺手补到 Fable 周窗；不是时 Fable 周窗只靠 Fable 席位的被动读数，探测不为它多打。
  *
  * 读数按「账号 id + 令牌身份戳（tokenIssuedAt）」存：重新签入换了令牌（可能是另一个订阅）⇒ 旧读数作废。
@@ -55,9 +56,10 @@ export type ProbeSelection = { model: string; effort: string | null };
 let probeSelectionForTest: ProbeSelection | null = null;
 export function probeSelection(): ProbeSelection {
   if (probeSelectionForTest) return probeSelectionForTest;
-  const effort = assistantEffortFor();
+  const catalog = currentCatalog();
+  const effort = assistantEffortFor(catalog);
   // API 的 output_config.effort 只有 low / medium / high / max；Assistant 的档不在其中（CLI 的 xhigh 之类）⇒ 不带，API 按默认跑，不猜映射
-  return { model: assistantModelFor(), effort: (ACCOUNT_PROBE_EFFORTS as readonly string[]).includes(effort) ? effort : null };
+  return { model: assistantModelFor(catalog), effort: (ACCOUNT_PROBE_EFFORTS as readonly string[]).includes(effort) ? effort : null };
 }
 /** 冒烟注入缝：替换探针那一对模型 / effort（看 Fable 分支）；null 回到 Assistant 席的。 */
 export function setClaudeQuotaProbeSelectionForTest(selection: ProbeSelection | null): void {

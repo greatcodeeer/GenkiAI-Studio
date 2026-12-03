@@ -425,8 +425,8 @@ export class StaffManager {
    * 放在 manager 而不是只放在 UI：下拉框只挡得住老实人 —— iOS 表单、直接发
    * `staff.add|update` 帧、旧客户端都绕得过去，而这里是这五项配置的**唯一写入口**。
    *
-   * 2026-09-17 Ethan：Assistant 模型钉死在 Studio 发布里（seat 用 `assistantModelFor()` / `assistantEffortFor()`，
-   * 不再读 `staff.model`）。新客户端不再发 model；老客户端带来的值是**惰性字段**——仍过白名单免得垃圾落库，席位不读它。
+   * Assistant 的模型不按席位选：seat 用活目录的 staff 默认档（`assistantModelFor(currentCatalog())` / `assistantEffortFor(currentCatalog())`，
+   * 即管理员的 Assistant 设置，没设就是发布默认），不读 `staff.model`。新客户端不再发 model；老客户端带来的值是**惰性字段**——仍过白名单免得垃圾落库，席位不读它。
    * 退役 id（`RETIRED_MODEL_IDS`，如 2026-11-10 的 claude-fable-5-1）先换成后继再过白名单：没更新的客户端还会送旧 id，不能因此拒掉整次保存。
    */
   private static checkModel(model: string | undefined): { value: string } | { error: string } {

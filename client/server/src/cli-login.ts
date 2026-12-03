@@ -2,7 +2,7 @@ import { accountLoginDoneOf, accountLoginStartedOf, type AccountLoginDone } from
 import type { CliAccountProvider, CliLoginView } from "@genkiai-studio/shared/types";
 import { invalidateAccountsQuotaCache } from "./account-usage.js";
 import type { AgentLinkHost } from "./agent-client/link-host.js";
-import { accountAgent, providerMirror, refreshAccounts } from "./cli-credentials.js";
+import { accountAgent, providerMirror, refreshAccounts, requireProvider } from "./cli-credentials.js";
 import { newId } from "./ids.js";
 import { createLogger } from "./log.js";
 import { redactSecrets } from "@genkiai-studio/shared/redact";
@@ -13,10 +13,10 @@ const log = createLogger("cli-login");
  * 远端登录会话（2026-08-20，Ethan 直接指令）：点登录 = 替你把登录流程跑起来、把**链接**发到界面上，用户在自己的浏览器里完成。
  *
  * 2-8（E11 / C13）起流程**跑在工作机上、归接入端**（client/agent/src/account-login.ts）：`claude auth login` / `claude setup-token`（pty）/
- * `codex login --device-auth` 由接入端起、输出由接入端读 —— setup-token 的令牌打在 pty 上，谁读输出谁就见到令牌，所以认令牌、打码、落注册表
- * 都在那边。这里只剩**会话的 Studio 半**：
+ * `codex login --device-auth` / 交互式的 `gemini`（pty，Google 登录）由接入端起、输出由接入端读 —— setup-token 的令牌打在 pty 上，谁读输出谁就见到令牌，
+ * 所以认令牌、打码、落注册表都在那边。这里只剩**会话的 Studio 半**：
  * - 发 `account.login`（新的 `ch`），收 `account.login-event`（链接 / 设备码 / 贴错码的提示 / 终局），拼成界面的 `CliLoginView`；
- * - claude 的一次性授权码经 `account.login-input` 转写进 CLI 的 stdin（只在内存里经过这一跳，不落库、不进日志）；codex 设备码流程什么都不经过这里；
+ * - claude 与 gemini 的一次性授权码经 `account.login-input` 转写进 CLI 的 stdin（只在内存里经过这一跳，不落库、不进日志）；codex 设备码流程什么都不经过这里；
  * - 顶替 / 取消 / 超时 / 关停的**意图**（T137：被我们结束的退出不是失败）与那几行历史日志（`CLI login started / link ready / succeeded / failed /
  *   superseded / cancelled / error / timed out`、`CLI setup-token …`）—— 接入端回来的失败原因已打过令牌码，落盘前再过一遍 `redactSecrets`（链接、设备码）。
  *
@@ -30,11 +30,14 @@ const TERMINAL_TTL_MS = 10 * 60_000;
 /** `account.login` 回执的时限：接入端起 CLI（含 pty 中继）通常几十毫秒。 */
 const LOGIN_START_TIMEOUT_MS = 20_000;
 
-/** spawn 失败 → 视图里的一句话。EVERSION = 接入端没有 pty（setup-token 要它）/ 没有账号通道（老接入端）：点名要更新接入端，而不是一句含糊的「起不来」。 */
-function spawnFailureMessage(err: unknown): string {
+/** spawn 失败 → 视图里的一句话。EVERSION = 接入端没有 pty（setup-token 与 gemini 登录要它）/ 没有账号通道（老接入端）：点名要更新接入端，而不是一句含糊的「起不来」。
+ *  gemini 的 ENOENT = 这台机器上还没装 Gemini CLI（它是后加的引擎，旧机器上可能没有）。 */
+function spawnFailureMessage(provider: CliAccountProvider, err: unknown): string {
   const message = err instanceof Error ? err.message : String(err);
-  if ((err as { code?: unknown } | null)?.code !== "EVERSION") return message;
-  if (/pty/i.test(message)) return `The machine agent needs an update (接入端待更新): it cannot open a terminal (pty) session, which claude setup-token requires. [EVERSION] ${message}`;
+  const code = (err as { code?: unknown } | null)?.code;
+  if (provider === "gemini" && code === "ENOENT" && /spawn/.test(message)) return `The Gemini CLI (gemini) was not found on this machine. [ENOENT] ${message}`;
+  if (code !== "EVERSION") return message;
+  if (/pty/i.test(message)) return `The machine agent needs an update (接入端待更新): it cannot open a terminal (pty) session, which ${provider === "gemini" ? "the Gemini sign-in" : "claude setup-token"} requires. [EVERSION] ${message}`;
   return `The machine agent needs an update (接入端待更新): it does not run sign-ins yet. [EVERSION] ${message}`;
 }
 
@@ -78,8 +81,9 @@ function endSession(s: LoginSession, reason: LoginEndReason, bySessionId?: strin
   if (s.ch && s.host) s.host.notify("account.login-cancel", { ch: s.ch });
 }
 
-/** 起一个登录会话（旧会话直接顶掉）。返回当前视图；起不来也走 failed 视图，不抛 —— 只有「账号不存在」抛（HTTP 回 400）。 */
+/** 起一个登录会话（旧会话直接顶掉）。返回当前视图；起不来也走 failed 视图，不抛 —— 只有「账号不存在」与「这一家在这台机器上用不了」抛（HTTP 回 400）。 */
 export async function startCliLogin(provider: CliAccountProvider, accountId: string): Promise<CliLoginView> {
+  requireProvider(provider);
   const key = keyOf(provider, accountId);
   const sessionId = newId("login");
   const existing = sessions.get(key);
@@ -115,12 +119,12 @@ export async function startCliLogin(provider: CliAccountProvider, accountId: str
     session.unsubscribe?.();
     session.ch = null;
     const code = (err as { code?: unknown } | null)?.code ?? null;
-    if (code === "ENOENT" && /^Unknown (Claude|Codex) account/.test(err instanceof Error ? err.message : "")) {
+    if (code === "ENOENT" && /^Unknown (Claude|Codex|Gemini) account/.test(err instanceof Error ? err.message : "")) {
       sessions.delete(key);
       throw err;
     }
     if (session.endedBy) return session.view;
-    const message = spawnFailureMessage(err);
+    const message = spawnFailureMessage(provider, err);
     touch(session, { status: "failed", message });
     log.warn("CLI login error", { provider, accountId, sessionId, reason: redactSecrets(message), code });
     return session.view;
@@ -143,14 +147,14 @@ function onEvent(s: LoginSession, frame: Record<string, unknown>): void {
   if (kind === "done") return void onDone(s, accountLoginDoneOf(frame), text);
   if (s.endedBy || terminal(s)) return;
   if (kind === "url" && text) {
-    touch(s, { url: text, status: provider === "claude" ? "awaiting_code" : s.view.status });
+    touch(s, { url: text, status: provider === "claude" || provider === "gemini" ? "awaiting_code" : s.view.status });
     log.info("CLI login link ready", { provider, accountId, configDir: s.dir, key: `${provider}:${s.dir}` });
   } else if (kind === "code" && text && provider === "codex") {
     touch(s, { userCode: text, status: "awaiting_confirmation" });
   } else if (kind === "prompt") {
-    // 贴错码：接入端已替用户按过 Enter，链接可能换新 —— 旧链接清掉，CLI 原话进视图
+    // 贴错码：接入端已替用户按过 Enter（setup-token）/ CLI 自己换了一条新链接（gemini）—— 旧链接清掉，CLI 原话进视图
     touch(s, { ...(frame["reset"] === true ? { url: null } : {}), message: text });
-    log.warn("CLI setup-token code rejected", { provider, accountId, sessionId: s.id, reason: redactSecrets(text ?? "") });
+    log.warn(s.tokenMode ? "CLI setup-token code rejected" : "CLI login code rejected", { provider, accountId, sessionId: s.id, reason: redactSecrets(text ?? "") });
   } else if (kind === "error") {
     touch(s, { status: "failed", message: text ?? "The login process could not run." });
     endSession(s, "error");
@@ -168,6 +172,8 @@ async function onDone(s: LoginSession, done: AccountLoginDone, text: string | nu
   const { provider, accountId } = s.view;
   const code = done.exit?.code ?? null;
   const signal = done.exit?.signal ?? null;
+  // gemini 的登录一开始就把旧凭据搁开、没成再放回去：没成的终局之后镜像里那一行的「登没登录」可能是中途那一眼，补刷一次
+  if (provider === "gemini" && !done.ok) void refreshAccounts().catch(() => undefined);
   if (s.endedBy === "superseded") {
     log.info("CLI login superseded", { provider, accountId, pid: s.pid, sessionId: s.id, bySessionId: s.supersededBy, code, signal });
     return;
@@ -203,7 +209,7 @@ async function onSuccess(s: LoginSession, done: AccountLoginDone): Promise<void>
   else log.info("CLI login succeeded", { provider, accountId, sessionId: s.id, configDir: s.dir, key, credentialVerified: done.verified === "landed" });
 }
 
-/** claude 专属：把用户从浏览器贴回来的授权码交给接入端写进 CLI 的 stdin（码只在这一跳的内存里经过）。 */
+/** claude 与 gemini：把用户从浏览器贴回来的授权码交给接入端写进 CLI 的 stdin（码只在这一跳的内存里经过）。 */
 export function submitCliLoginCode(provider: CliAccountProvider, accountId: string, code: string): CliLoginView {
   const session = sessions.get(keyOf(provider, accountId));
   if (!session || !session.ch || !session.host) throw new Error("No login in progress for this account.");

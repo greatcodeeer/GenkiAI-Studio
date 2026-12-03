@@ -16,6 +16,14 @@
  * 改了名单它才看得见。1-8 起它不再落 `<dataDir>/model-catalog.json`（拆机之后 CLI 读不到 Studio 的数据目录）：这里只渲染
  *（`mergedCatalogJson`），席位 spawn 前随 `--settings` 一起经接入端写进席位自己的临时区（engine/seat-files.ts）。
  *
+ * ## Gemini 名单与 Assistant 设置
+ * `gemini`（Gemini CLI 的 model 名单，没有 effort 档）与 `assistant`（管理员给所有 Assistant 选的 model + effort）是这份文件的
+ * 两个**可缺席**的键，version 仍是 2：缺席 = 名单跟出厂目录 / Assistant 跟发布默认。不认识这两个键的旧版本照常读这份文件
+ * （它只取自己认识的键）；它下一次写盘时这两个键不再写回，其余各段原样。
+ * Assistant 设置经**活目录**交给每个读者：`catalog()` 把 `defaultFor` 里的 `staff` 挪到选中的那条 model 上、并在它上面记
+ * `assistantEffort`（`assistantModelFor(currentCatalog())` / `assistantEffortFor(currentCatalog())` 读的就是这两格）。选中的 model
+ * 必须是活目录里的 staff 档（Claude 名单里的一条），它与选中的 effort 档都不能被之后的保存删掉（`pinned_model` / `pinned_effort`）。
+ *
  * ## 谁读活目录
  * `currentCatalog()`：/api/meta 的 modelCatalog、项目设置校验（project-settings.ts）、启动迁移与 staff 白名单
  * （models.ts `modelWhitelist`）、provider 判定（`providerForModel`）。**必须早于 openDb 初始化**（studio.ts）：
@@ -46,7 +54,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { isIP, type LookupFunction } from "node:net";
 import { resolve } from "node:path";
 import { Agent } from "undici";
-import { ASSISTANT_EFFORT, MODEL_CATALOG, RETIRED_MODEL_IDS, type ModelOption, type ModelProvider } from "@genkiai-studio/shared/models";
+import { ASSISTANT_EFFORT, MODEL_CATALOG, RETIRED_MODEL_IDS, assistantEffortFor, assistantModelFor, effortForModel, followRetiredModelId, modelsFor, type ModelOption, type ModelProvider } from "@genkiai-studio/shared/models";
 import {
   CATALOG_PROVIDERS,
   CUSTOM_ENDPOINT_MAX,
@@ -151,12 +159,19 @@ export class ModelConfigError extends Error {
 interface StoredCustomEndpointSecret extends StoredCustomEndpoint {
   apiKey: string | null;
 }
+/** 管理员给所有 Assistant 选的 model + effort。`effort` 是那条 model 的一档；它没有档位时是空串。 */
+interface StoredAssistant {
+  model: string;
+  effort: string;
+}
 interface StoredModelConfig extends StoredProviderLists {
   version: 2;
   customs: StoredCustomEndpointSecret[];
   updatedAt: number | null;
   /** 2026-10-25 · AI 计费段（见 `StoredBilling`）；缺席 = 没选过、没 key。`save()` 原样保留它（页面的整份 PUT 不碰计费）。 */
   billing?: StoredBilling;
+  /** Assistant 设置；缺席 = 跟发布默认（出厂目录的 staff 默认档 + `ASSISTANT_EFFORT`）。 */
+  assistant?: StoredAssistant;
 }
 /** 盘上的 version 1（单条端点）—— 只在 load 时认，读进来就迁。 */
 interface StoredModelConfigV1 {
@@ -168,7 +183,7 @@ interface StoredModelConfigV1 {
   updatedAt?: number | null;
 }
 
-const EMPTY: StoredModelConfig = { version: 2, claude: null, codex: null, customs: [], updatedAt: null };
+const EMPTY: StoredModelConfig = { version: 2, claude: null, codex: null, gemini: null, customs: [], updatedAt: null };
 /** 「Test」探测的上限：DNS + 连接 + 一次 max_tokens 1 的应答；超时算失败（status null）。 */
 export const ENDPOINT_TEST_TIMEOUT_MS = 15_000;
 
@@ -178,6 +193,20 @@ function mintCustomId(used: ReadonlySet<string>): string {
     const id = `c-${randomBytes(4).toString("hex")}`;
     if (!used.has(id)) return id;
   }
+}
+
+/** 盘上的 `gemini` 名单：缺席 / 不成形 ⇒ null（跟出厂目录）。Gemini 没有 effort 档，`efforts` 恒为空。 */
+function storedGeminiList(raw: unknown): ProviderModelConfig | null {
+  if (!raw || typeof raw !== "object") return null;
+  const models = (raw as { models?: unknown }).models;
+  return Array.isArray(models) ? { models: models as ModelListEntry[], efforts: [] } : null;
+}
+
+/** 盘上的 `assistant` 设置：缺席 / 不成形 ⇒ undefined（跟发布默认）。 */
+function storedAssistant(raw: unknown): StoredAssistant | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const r = raw as Record<string, unknown>;
+  return typeof r["model"] === "string" && r["model"] && typeof r["effort"] === "string" ? { model: r["model"], effort: r["effort"] } : undefined;
 }
 
 /** 盘上任一版本 ⇒ 内存 v2。v1 的单条 `custom` 迁成一条端点（key 跟着走）；v2 逐条整形（缺字段按空）。 */
@@ -192,13 +221,14 @@ function upgradeStored(parsed: StoredModelConfigV1 | (Partial<StoredModelConfig>
       customs.push({ id, name: typeof raw.name === "string" && raw.name ? raw.name : `Custom ${customs.length + 1}`, endpoint: raw.endpoint, models: Array.isArray(raw.models) ? raw.models : [], efforts: Array.isArray(raw.efforts) ? raw.efforts : [], apiKey: typeof raw.apiKey === "string" ? raw.apiKey : null });
     }
     const billing = billingOf((parsed as Record<string, unknown>)["billing"]);
-    return { version: 2, claude: parsed.claude ?? null, codex: parsed.codex ?? null, customs, updatedAt: parsed.updatedAt ?? null, ...(billing ? { billing } : {}) };
+    const assistant = storedAssistant((parsed as Record<string, unknown>)["assistant"]);
+    return { version: 2, claude: parsed.claude ?? null, codex: parsed.codex ?? null, gemini: storedGeminiList(parsed.gemini), customs, updatedAt: parsed.updatedAt ?? null, ...(billing ? { billing } : {}), ...(assistant ? { assistant } : {}) };
   }
   const v1 = parsed as StoredModelConfigV1;
   const customs: StoredCustomEndpointSecret[] = v1.custom?.endpoint
     ? [{ id: mintCustomId(new Set()), name: "Custom", endpoint: v1.custom.endpoint, models: v1.custom.models ?? [], efforts: v1.custom.efforts ?? [], apiKey: v1.customApiKey ?? null }]
     : [];
-  return { version: 2, claude: v1.claude ?? null, codex: v1.codex ?? null, customs, updatedAt: v1.updatedAt ?? null };
+  return { version: 2, claude: v1.claude ?? null, codex: v1.codex ?? null, gemini: null, customs, updatedAt: v1.updatedAt ?? null };
 }
 
 /** On read, follow retired ids and add newly pinned release defaults to edited lists.
@@ -228,7 +258,53 @@ function upgradeProviderLists(stored: StoredModelConfig, base: readonly ModelOpt
     }
     return { ...cfg, models };
   };
-  return { claude: follow("claude", stored.claude), codex: follow("codex", stored.codex), corrections };
+  return { claude: follow("claude", stored.claude), codex: follow("codex", stored.codex), gemini: follow("gemini", stored.gemini), corrections };
+}
+
+/** The live catalog with the administrator's Assistant choice on it: `staff` leaves every other entry's `defaultFor`
+ *  and sits on the chosen model, which also carries `assistantEffort`. Every other role default stays where it is.
+ *  `setting` null = the catalog as merged (the shipped staff default, no `assistantEffort`). */
+function withAssistantSetting(models: ModelOption[], setting: StoredAssistant | null): ModelOption[] {
+  if (!setting) return models;
+  return models.map((m): ModelOption => {
+    const others = (m.defaultFor ?? []).filter((role) => role !== "staff");
+    if (m.id === setting.model) return { ...m, defaultFor: [...others, "staff"], assistantEffort: setting.effort };
+    return m.defaultFor?.includes("staff") ? { ...m, defaultFor: others } : m;
+  });
+}
+
+/** The stored Assistant choice as it runs on `merged` (the catalog before `withAssistantSetting`), or null when every
+ *  Assistant follows the release default: nothing is stored, or the stored model is not a staff model of `merged`.
+ *  A retired id follows its successor; the effort is kept runnable against the model's tiers. */
+function assistantIn(stored: StoredAssistant | undefined, merged: readonly ModelOption[]): StoredAssistant | null {
+  if (!stored) return null;
+  const model = followRetiredModelId(stored.model);
+  return modelsFor("staff", merged).some((m) => m.id === model) ? { model, effort: effortForModel(model, stored.effort, merged) } : null;
+}
+
+/** The Assistant setting a save stores, or undefined for the release default. `raw` is the body's `assistant` key:
+ *  absent keeps the stored choice, null clears it, an object replaces it. `candidate` is the catalog the save produces:
+ *  the choice must be one of its staff models and one of that model's tiers. A kept choice that the save would take
+ *  out of the lists is refused (`live` = the choice as it runs before the save; a choice that already stopped running is dropped). */
+function assistantForSave(raw: unknown, stored: StoredAssistant | undefined, live: StoredAssistant | null, candidate: readonly ModelOption[]): StoredAssistant | undefined {
+  if (raw === null) return undefined;
+  const staff = modelsFor("staff", candidate);
+  const fits = (entry: ModelOption, effort: string) => (entry.efforts.length ? entry.efforts.includes(effort) : effort === "");
+  if (raw === undefined) {
+    if (!stored || !live) return undefined;
+    const entry = staff.find((m) => m.id === live.model);
+    if (!entry) throw new ModelConfigError("pinned_model", `${live.model} is the Assistant model and must stay in the claude list.`);
+    if (!fits(entry, live.effort)) throw new ModelConfigError("pinned_effort", `The Assistant runs at effort "${live.effort}": keep that tier in the claude effort list or change the Assistant setting.`);
+    return live;
+  }
+  const obj = typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const model = followRetiredModelId(typeof obj["model"] === "string" ? obj["model"].trim() : "");
+  const entry = staff.find((m) => m.id === model);
+  if (!entry) throw new ModelConfigError("bad_assistant_model", model ? `Assistant model "${model}" is not in the claude model list.` : "The Assistant setting needs a model.");
+  // 没有档位的 model ⇒ effort 归成空串（席位不传 --effort）
+  const effort = entry.efforts.length ? (typeof obj["effort"] === "string" ? obj["effort"].trim() : "") : "";
+  if (!fits(entry, effort)) throw new ModelConfigError("bad_assistant_effort", `Assistant effort "${effort}" is not one of ${model}'s tiers (${entry.efforts.join(", ")}).`);
+  return { model, effort };
 }
 
 /** 目录角色默认（shared/model-catalog.json 的 `defaults`），从 `defaultFor` 反推 —— 合并目录写盘时要带。 */
@@ -449,7 +525,7 @@ export class ModelConfigStore {
   private cache: StoredModelConfig | null = null;
   private providerLists: ReturnType<typeof upgradeProviderLists> | null = null;
   private rev = 0;
-  private catalogMemo: { rev: number; models: ModelOption[] } | null = null;
+  private catalogMemo: { rev: number; models: ModelOption[]; assistant: StoredAssistant | null } | null = null;
 
   constructor(private readonly deps: ModelConfigStoreDeps) {}
 
@@ -531,13 +607,20 @@ export class ModelConfigStore {
     return JSON.stringify({ models, defaults: roleDefaults(this.base()) }, null, 2);
   }
 
-  /** 活目录：出厂目录 ⊕ 本配置。 */
+  /** 活目录：出厂目录 ⊕ 本配置，再带上 Assistant 设置（`withAssistantSetting`）。 */
   catalog(): readonly ModelOption[] {
-    if (this.catalogMemo && this.catalogMemo.rev === this.rev) return this.catalogMemo.models;
+    return this.live().models;
+  }
+
+  /** 活目录与此刻生效的 Assistant 设置，按变更计数记一份。 */
+  private live(): { models: ModelOption[]; assistant: StoredAssistant | null } {
+    if (this.catalogMemo && this.catalogMemo.rev === this.rev) return this.catalogMemo;
     const s = this.load();
-    const models = mergeModelCatalog({ ...this.effectiveLists(), customs: s.customs }, this.base(), this.pinned());
-    this.catalogMemo = { rev: this.rev, models };
-    return models;
+    const merged = mergeModelCatalog({ ...this.effectiveLists(), customs: s.customs }, this.base(), this.pinned());
+    const assistant = assistantIn(s.assistant, merged);
+    if (s.assistant && !assistant) log.warn("stored Assistant model is not a staff model of the live catalog; Assistants follow the release default", { model: s.assistant.model });
+    this.catalogMemo = { rev: this.rev, models: withAssistantSetting(merged, assistant), assistant };
+    return this.catalogMemo;
   }
 
   /** 自建端点列着、活目录里却不是 `custom` 的 model id（升级后出厂同 id 遮住它；保存时同 id 会被拒，只有升级能造出来）。
@@ -555,14 +638,19 @@ export class ModelConfigStore {
   view(): SpaceModelConfigView {
     const s = this.load();
     const lists = this.effectiveLists();
-    const defaults = { claude: catalogProviderConfig("claude", this.base()), codex: catalogProviderConfig("codex", this.base()) };
+    const defaults = { claude: catalogProviderConfig("claude", this.base()), codex: catalogProviderConfig("codex", this.base()), gemini: catalogProviderConfig("gemini", this.base()) };
+    const { models: catalog, assistant } = this.live();
     return {
       claude: lists.claude ?? defaults.claude,
       codex: lists.codex ?? defaults.codex,
+      gemini: lists.gemini ?? defaults.gemini,
+      // 两格取自活目录（席位读的同一处）；custom = 管理员的设置此刻在生效
+      assistant: { model: assistantModelFor(catalog), effort: assistantEffortFor(catalog), custom: !!assistant },
       ...(lists.corrections.length ? { providerCorrections: lists.corrections } : {}),
       customs: s.customs.map(({ apiKey, ...c }) => ({ ...c, hasKey: !!apiKey })),
       defaults,
-      pinned: this.pinned(),
+      // 管理员选给 Assistant 的那条 model 也在锁定之列（删它的保存会被拒）
+      pinned: assistant && !this.pinned().includes(assistant.model) ? [...this.pinned(), assistant.model] : this.pinned(),
       shadowed: this.shadowedCustomIds(),
       effortChoices: EFFORT_CHOICES,
       updatedAt: s.updatedAt,
@@ -581,15 +669,20 @@ export class ModelConfigStore {
     const taken = new Set<string>();
     for (const provider of CATALOG_PROVIDERS) {
       const shipped = catalogProviderConfig(provider, base);
-      const parsed = body[provider] === undefined ? (lists[provider] ?? shipped) : parseList(provider, body[provider], pinned.filter((id) => shipped.models.some((m) => m.id === id)));
-      if (!parsed.models.length) throw new ModelConfigError("empty_list", `The ${provider} model list needs at least one model.`);
-      if (!parsed.efforts.length) throw new ModelConfigError("empty_efforts", `The ${provider} effort list needs at least one tier.`);
+      // Gemini 没有 effort 档（`parseList` 给它的 efforts 恒为空），名单也可以整个清空（= 这个 Space 不提供 Gemini 模型）。
+      // 正因为空名单合法，`gemini: null` 与缺席同义（不动），不当成一份空名单收下。
+      const given = provider === "gemini" && body[provider] === null ? undefined : body[provider];
+      const parsed = given === undefined ? (lists[provider] ?? shipped) : parseList(provider, given, pinned.filter((id) => shipped.models.some((m) => m.id === id)));
+      if (provider !== "gemini") {
+        if (!parsed.models.length) throw new ModelConfigError("empty_list", `The ${provider} model list needs at least one model.`);
+        if (!parsed.efforts.length) throw new ModelConfigError("empty_efforts", `The ${provider} effort list needs at least one tier.`);
+      }
       for (const m of parsed.models) {
         if (taken.has(m.id)) throw new ModelConfigError("duplicate_model", `Model id "${m.id}" is listed under two providers.`);
         taken.add(m.id);
       }
       // 与出厂一致 ⇒ 存 null（目录升级仍到得了它）
-      if (body[provider] !== undefined) next[provider] = sameProviderConfig(parsed, shipped) ? null : parsed;
+      if (given !== undefined) next[provider] = sameProviderConfig(parsed, shipped) ? null : parsed;
     }
     const rawCustoms: unknown[] | null = Array.isArray(body["customs"])
       ? (body["customs"] as unknown[])
@@ -638,10 +731,17 @@ export class ModelConfigStore {
       });
       next.customs = customs;
     }
+    // Assistant 设置按**这次保存之后**的活目录校验（同一份 PUT 里改了 Claude 名单也算在内）
+    const candidate = mergeModelCatalog({ ...upgradeProviderLists(next, base), customs: next.customs }, base, pinned);
+    const assistant = assistantForSave(body["assistant"], prev.assistant, this.live().assistant, candidate);
+    if (assistant) next.assistant = assistant;
+    else delete next.assistant;
     this.persist(next);
     log.info("model configuration saved", {
       claude: next.claude ? next.claude.models.length : "catalog",
       codex: next.codex ? next.codex.models.length : "catalog",
+      gemini: next.gemini ? next.gemini.models.length : "catalog",
+      assistant: next.assistant ?? "release default",
       customs: next.customs.map((c) => ({ id: c.id, name: c.name, endpoint: c.endpoint, models: c.models.length, hasKey: !!c.apiKey })),
     });
     // 保存后补探自建模型的上下文窗口（best-effort，不阻塞保存）：新端点 / 改了地址的才需要重探。
@@ -814,7 +914,7 @@ export class ModelConfigStore {
 
   /** 活目录里 `model` 的 provider；认不出的 id 按前缀猜（与模块级 `providerOf` 同一条兜底）。 */
   private providerOf(model: string): ModelProvider {
-    return this.catalog().find((m) => m.id === model)?.provider ?? (model.startsWith("gpt-") ? "codex" : "claude");
+    return this.catalog().find((m) => m.id === model)?.provider ?? providerByPrefix(model);
   }
 
   /** `model` 所属传输的 env（席位 spawn 时并进 extraEnv）：自建端点 ⇒ 按 model id 反查列着它的端点；平台额度（owner 选了且本机持有 key）
@@ -892,6 +992,37 @@ export function currentCatalog(): readonly ModelOption[] {
   return current.catalog();
 }
 
+/** Which providers this host definitively cannot run. Production wires it at boot (studio.ts: Gemini when the agent is
+ *  connected and does not declare the Gemini capability). Default: none. An unknown state (agent offline) must answer false. */
+let unavailableProviderGate: (provider: ModelProvider) => boolean = () => false;
+
+export function setUnavailableProviderGate(gate: (provider: ModelProvider) => boolean): void {
+  unavailableProviderGate = gate;
+}
+
+/**
+ * The live catalog without the models of a provider this host definitively cannot run. New choices use it: project
+ * settings validation (`parseProjectSettings`) and the pickers of both clients (`/api/meta`, project settings GET).
+ * A choice that is already stored keeps working against `currentCatalog()`: repair, routing (`providerOf`) and labels.
+ */
+export function selectableCatalog(): readonly ModelOption[] {
+  const live = currentCatalog();
+  const blocked = new Map<ModelProvider, boolean>();
+  const isBlocked = (provider: ModelProvider): boolean => {
+    let hit = blocked.get(provider);
+    if (hit === undefined) {
+      try {
+        hit = unavailableProviderGate(provider);
+      } catch {
+        hit = false;
+      }
+      blocked.set(provider, hit);
+    }
+    return hit;
+  };
+  return live.some((m) => isBlocked(m.provider)) ? live.filter((m) => !isBlocked(m.provider)) : live;
+}
+
 /** Legacy Assistant editors read the fixed effort from /api/meta. Keep compatibility at this wire boundary. */
 export function modelCatalogForMeta(catalog: readonly ModelOption[]) {
   return catalog.map((m) => {
@@ -930,22 +1061,28 @@ export function platformKeySecrets(): Record<string, string> | null {
   return current.keySecrets();
 }
 
-/** 目录里认得的 provider；认不出的 id 按前缀猜（gpt-* = codex，其余 claude —— 与从前 models.ts 同一条兜底）。 */
-export function providerOf(model: string): ModelProvider {
-  return currentCatalog().find((m) => m.id === model)?.provider ?? (model.startsWith("gpt-") ? "codex" : "claude");
+/** 目录不认得的 model id 按前缀猜 provider：gpt-* = codex，gemini-* = gemini，其余 claude。 */
+function providerByPrefix(model: string): ModelProvider {
+  return model.startsWith("gpt-") ? "codex" : model.startsWith("gemini-") ? "gemini" : "claude";
 }
 
-/** custom 走 Claude CLI；其余各归各家。给只认 claude/codex 的老接口（工作流索引、库安装段、trust 播种）用。 */
-export function transportOf(provider: ModelProvider): "claude" | "codex" {
-  return provider === "codex" ? "codex" : "claude";
+/** 目录里认得的 provider；认不出的 id 按前缀猜（`providerByPrefix`）。 */
+export function providerOf(model: string): ModelProvider {
+  return currentCatalog().find((m) => m.id === model)?.provider ?? providerByPrefix(model);
+}
+
+/** 这个 provider 的席位由哪个 CLI 驱动：custom 走 Claude CLI；其余各归各家。 */
+export function transportOf(provider: ModelProvider): "claude" | "codex" | "gemini" {
+  return provider === "custom" ? "claude" : provider;
 }
 
 /** audit @ 2deeb563 F2 · Claude CLI 传输上的**额度归因** provider：自建端点 ⇒ `null`（端点原样转出的 spend-limit 文案
  *  过得了 `isCliUsageLimitRejection`，但那不是 Claude 账号的额度 —— 进了 sink 会切 Claude 账号 + 重启服务，治不了自建端点；
- *  只落日志）；其余 ⇒ claude。Codex 传输（CodexAppSession）自己归 codex，不经这里。三席构造 CliStreamSession 时都传。 */
+ *  只落日志）；其余 ⇒ claude。Codex 传输（CodexAppSession）自己归 codex，不经这里。三席构造 CliStreamSession 时都传。
+ *  gemini ⇒ `null`：Gemini 的额度不是 Claude 账号的额度，绝不能据它切 Claude 账号。 */
 export function cliUsageProviderOf(provider: ModelProvider): "claude" | null {
   // 2026-10-25 · 平台额度下 claude 家的席位打的是网关：402（额度用完）/ 429 不是 Claude 账号的额度，同自建端点只落日志
-  return provider === "custom" || (provider === "claude" && current.platformActive()) ? null : "claude";
+  return provider === "custom" || provider === "gemini" || (provider === "claude" && current.platformActive()) ? null : "claude";
 }
 
 export type { CatalogProvider };

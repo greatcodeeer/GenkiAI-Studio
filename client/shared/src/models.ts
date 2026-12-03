@@ -6,11 +6,12 @@
  */
 import catalog from "./model-catalog.json" with { type: "json" };
 
-/** `custom` (2026-09-22) = the Space's own Anthropic-compatible endpoints (one logical provider, several base URLs — see model-config.ts); driven through the Claude CLI, the base URL looked up per model id. */
-export type ModelProvider = "claude" | "codex" | "custom";
+/** `custom` (2026-09-22) = the Space's own Anthropic-compatible endpoints (one logical provider, several base URLs — see model-config.ts); driven through the Claude CLI, the base URL looked up per model id.
+ *  `gemini` = the Gemini CLI on the bound Google account. Its models carry no effort tiers (`efforts: []`). */
+export type ModelProvider = "claude" | "codex" | "gemini" | "custom";
 /** Every logical provider a project may pin — the exhaustive list for provider-keyed kv (`cli-session:<p>:<pid>` / `ctx:<p>:<pid>`);
  *  New Chat and project deletion clear those keys by walking this list (audit @ 2deeb563 F1). */
-export const MODEL_PROVIDERS: readonly ModelProvider[] = ["claude", "codex", "custom"];
+export const MODEL_PROVIDERS: readonly ModelProvider[] = ["claude", "codex", "gemini", "custom"];
 /** Retired shipped ids → their successor (Claude Opus 5 → Opus 5.5; Claude Fable 5 → 5.1 → 5.2; Codex Sol 5.6 → 6 → 6.1 → 6.2; Codex Astra 6 → 6.2). The server
  *  reads this at boot so a project / Assistant pin and an *edited* Model-configuration list follow the successor in place instead of
  *  silently falling back to the role default the moment the old id leaves the whitelist. The write paths read it too
@@ -24,16 +25,25 @@ export function followRetiredModelId(id: string): string {
 }
 /** `subagentClaude` / `subagentCodex` (2026-10-05, Ethan): the project's minimum model for subagents a seat starts, one per provider. */
 export type ModelRole = "design" | "dev" | "chat" | "review" | "staff" | "subagentClaude" | "subagentCodex";
-export interface ModelOption { id: string; label: string; provider: ModelProvider; efforts: readonly string[]; defaultFor?: readonly ModelRole[] }
+export interface ModelOption {
+  id: string;
+  label: string;
+  provider: ModelProvider;
+  efforts: readonly string[];
+  defaultFor?: readonly ModelRole[];
+  /** Set by the server on the staff-default entry when the administrator chose the Assistant effort. Absent = `ASSISTANT_EFFORT`. */
+  assistantEffort?: string;
+}
 export const MODEL_CATALOG: readonly ModelOption[] = catalog.models.map((m) => ({ ...m, defaultFor: (Object.entries(catalog.defaults) as [ModelRole, string][]).filter(([, id]) => id === m.id).map(([role]) => role) })) as ModelOption[];
 /** Role filters describe transport support: Assistants are Claude-only; Review runs the review skill's own
- *  launchers (skills/review/cli.mjs), which only know claude/codex — custom endpoints are offered to Design/Dev/Chat.
+ *  launchers (skills/review/cli.mjs), which only know claude/codex — custom endpoints and Gemini are offered to Design/Dev/Chat.
  *  A subagent minimum lists only its own provider's models. */
 export function modelsFor(role: ModelRole, models: readonly ModelOption[] = MODEL_CATALOG): readonly ModelOption[] {
-  return models.filter((m) => role === "staff" || role === "subagentClaude" ? m.provider === "claude" : role === "subagentCodex" ? m.provider === "codex" : role === "review" ? m.provider !== "custom" : true);
+  return models.filter((m) => role === "staff" || role === "subagentClaude" ? m.provider === "claude" : role === "subagentCodex" ? m.provider === "codex" : role === "review" ? m.provider === "claude" || m.provider === "codex" : true);
 }
 export const CLAUDE_MODELS = MODEL_CATALOG.filter((m) => m.provider === "claude");
 export const CODEX_MODELS = MODEL_CATALOG.filter((m) => m.provider === "codex");
+export const GEMINI_MODELS = MODEL_CATALOG.filter((m) => m.provider === "gemini");
 export const DEV_MODELS = modelsFor("dev");
 export const CHAT_MODELS = modelsFor("chat");
 export const DESIGN_MODELS = modelsFor("design");
@@ -49,22 +59,29 @@ export function modelIds(list: readonly ModelOption[]): string[] { return list.m
 export function modelLabel(id: string, list: readonly ModelOption[] = MODEL_CATALOG): string {
   return list.find((m) => m.id === id)?.label ?? id;
 }
-/** Assistant model is pinned by the Studio release (Ethan 2026-09-17): every Assistant runs the catalog's
- * staff default — no per-assistant choice, and a stored `staffs.model` value is inert. Upgrading the
- * catalog upgrades every Assistant; the settings editors only display the pin (`assistantPinFor`). */
+/** Every Assistant runs the staff default of the catalog it is given — no per-assistant choice, and a stored
+ * `staffs.model` value is inert. The shipped catalog carries the release default; the live catalog a server serves
+ * carries the administrator's Assistant setting when there is one (the server moves `defaultFor: ["staff"]` onto the
+ * chosen model). The settings editors only display the pin (`assistantPinFor`). */
 export function assistantModelFor(list: readonly ModelOption[] = STAFF_MODELS): string {
   const staff = modelsFor("staff", list);
   return staff.find((m) => m.defaultFor?.includes("staff"))?.id ?? staff[0]?.id ?? "";
 }
-/** Pinned Assistant effort (Ethan 2026-09-17: high, not the instance `cfg.effort`). */
+/** Release default of the Assistant effort (Ethan 2026-09-17: high, not the instance `cfg.effort`). */
 export const ASSISTANT_EFFORT = "high";
+/** The Assistant effort for `list`. The staff-default entry's `assistantEffort` (the administrator's choice, set by the
+ *  server) is one of that model's tiers in `list` and is kept runnable against them. Without it the release default
+ *  applies: `ASSISTANT_EFFORT` is not a project tier, so it is resolved against the shipped tiers and holds when the
+ *  administrator trimmed the model's list. */
 export function assistantEffortFor(list: readonly ModelOption[] = MODEL_CATALOG): string {
-  return effortForModel(assistantModelFor(list), ASSISTANT_EFFORT, list);
+  const model = assistantModelFor(list);
+  const chosen = list.find((m) => m.id === model)?.assistantEffort;
+  return chosen !== undefined ? effortForModel(model, chosen, list) : effortForModel(model, ASSISTANT_EFFORT, MODEL_CATALOG);
 }
-/** Editors read the model and label from server meta. The running seat takes its effort from the release. */
+/** Editors read the model, label and effort from the same catalog (server meta once loaded). */
 export function assistantPinFor(list: readonly ModelOption[] = MODEL_CATALOG): { model: string; label: string; effort: string } {
   const model = assistantModelFor(list);
-  return { model, label: modelLabel(model, list), effort: assistantEffortFor() };
+  return { model, label: modelLabel(model, list), effort: assistantEffortFor(list) };
 }
 export function effortsFor(model: string, models: readonly ModelOption[] = MODEL_CATALOG): readonly string[] {
   return models.find((m) => m.id === model)?.efforts ?? [];

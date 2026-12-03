@@ -5,16 +5,22 @@
  * Studio 从此只经 `account.*` 帧拿到「过得了连接」的那一面（id / 标签 / 目录 / 邮箱 / 登没登录 / 令牌元数据，见 shared `AccountView`）。
  *
  * 落点（`registryLocationFromEnv`）：
- * - 缺省 `<GENKIAI_AGENT_DIR>/accounts/{claude,codex}-account.json`（0700 目录、令牌文件 0600）；
- * - `GENKIAI_AGENT_CLAUDE_ACCOUNT_FILE` / `GENKIAI_AGENT_CODEX_ACCOUNT_FILE`（旧名 `STUDIO_*_ACCOUNT_FILE`，隔离实例 / 冒烟专用）⇒ 注册表**就是**那个文件，原地读写；
+ * - 缺省 `<GENKIAI_AGENT_DIR>/accounts/{claude,codex,gemini}-account.json`（0700 目录、令牌文件 0600）；
+ * - `GENKIAI_AGENT_CLAUDE_ACCOUNT_FILE` / `GENKIAI_AGENT_CODEX_ACCOUNT_FILE`（旧名 `STUDIO_*_ACCOUNT_FILE`，隔离实例 / 冒烟专用）/ `GENKIAI_AGENT_GEMINI_ACCOUNT_FILE`
+ *   ⇒ 注册表**就是**那个文件，原地读写；
  * - 一次性迁移（`migrate`）：自己的文件还不存在时，从 `GENKIAI_AGENT_ACCOUNTS_IMPORT`（冒号分隔的旧 Studio 目录，母舰 / 旧形态由 Studio 起本机
- *   接入端时交过来）与 `STUDIO_DATA_DIR` 里找旧注册表，拷一份过来、记一行日志；之后 Studio 不再读它（单向）。
+ *   接入端时交过来）与 `STUDIO_DATA_DIR` 里找旧注册表，拷一份过来、记一行日志；之后 Studio 不再读它（单向）。gemini 没有旧注册表，不迁。
  *
  * 纪律（沿自 Studio 那几份，逐条保留）：缺省目录（`~/.claude` / `~/.codex`）= 「身份变量不设」语义；种子只在文件缺失 / 空名单时用（删掉的缺省账号
  * 不复活）；活跃账号不许删；缺省目录不许新增；写一律原子（同目录临时名 + rename）。
+ *
+ * gemini 的一行记的是**家目录**（席位的 `GEMINI_CLI_HOME`，CLI 的状态在它下面的 `.gemini/`）。缺省域（本机家目录：CLI 不设 `GEMINI_CLI_HOME`
+ * 时用的 `~/.gemini`）与 `~/.claude` / `~/.codex` 同一条纪律：刻意留空、不是任何席位的身份 —— 漏注入落到一个没有凭据的域、当场失败。
+ * 所以账号一的种子 = `GENKIAI_AGENT_GEMINI_HOME_DEFAULT` > 租户的 `GEMINI_CLI_HOME` > `~/.gemini-genki-1`，绝不是本机家目录；新账号
+ * `~/.gemini-genki-<n>`（跳过已注册的与已存在的目录）。席位每次都显式设 `GEMINI_CLI_HOME`。
  */
 import { createHash } from "node:crypto";
-import { chmodSync, chownSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { ACCOUNT_ID_RE, ACCOUNT_LABEL_MAX, type AccountProvider, type AccountProviderView, type AccountView, type AccountsView } from "@genkiai-studio/shared/agent-protocol";
@@ -22,6 +28,13 @@ import type { Logger } from "./log.js";
 
 export const CLAUDE_REGISTRY_FILE = "claude-account.json";
 export const CODEX_REGISTRY_FILE = "codex-account.json";
+export const GEMINI_REGISTRY_FILE = "gemini-account.json";
+/** Gemini CLI 的状态目录名（`<GEMINI_CLI_HOME>/.gemini`）与里面的三个文件：Google OAuth 凭据、登着的邮箱、用户设置。 */
+const GEMINI_DIR = ".gemini";
+const GEMINI_CREDS_FILE = "oauth_creds.json";
+const GEMINI_ACCOUNTS_FILE = "google_accounts.json";
+/** 重新签入期间上一份凭据搁在这个名字下（同目录、权限位不变）：签入没成就放回去，成了才删。 */
+const GEMINI_CREDS_SET_ASIDE = `${GEMINI_CREDS_FILE}.genkiai-prev`;
 /** 单元身份 codex auth.json 里 refresh_token 的占位串：实证占位 ⇒ codex 用有效 access token 正常跑且不改写；完全删除 ⇒ 跌回 API-key → 401。
  *  真 refresh_token 只留在 master（账号 home，0600 仅本进程）。单元里的副本自己刷不动，access token 一到期就死 ⇒ master 由接入端在到期前
  *  集中刷新（account.ts `tendCodexMasters`），换过之后 codex 凭据版本 +1，活着的席位在下一轮前重建、副本跟着重写。 */
@@ -36,13 +49,15 @@ export const SETUP_TOKEN_SHAPE = /^sk-ant-oat[0-9A-Za-z_-]{20,}$/;
 export interface RegistryLocation {
   claudeFile: string;
   codexFile: string;
+  geminiFile: string;
   /** 覆盖变量给了 ⇒ 注册表就是那个文件（不迁移）。 */
   claudeOverride: boolean;
   codexOverride: boolean;
   importDirs: string[];
-  /** 账号一的缺省目录（旧形态租户实例的 BOOT_* 语义；null ⇒ `~/.claude` / `~/.codex`）。 */
+  /** 账号一的缺省目录（旧形态租户实例的 BOOT_* 语义；null ⇒ `~/.claude` / `~/.codex` / 本机家目录）。 */
   claudeHomeDefault: string | null;
   codexHomeDefault: string | null;
+  geminiHomeDefault: string | null;
   /** 决议 48 之前的 codex 活跃链接落点（只用来在启动时删残留，不再写）。 */
   legacyCodexActiveLink: string;
 }
@@ -61,6 +76,7 @@ export function registryLocationFromEnv(env: NodeJS.ProcessEnv, agentDir: string
   const accounts = join(agentDir, "accounts");
   const claudeOverride = envStr(env, "GENKIAI_AGENT_CLAUDE_ACCOUNT_FILE", "STUDIO_CLAUDE_ACCOUNT_FILE");
   const codexOverride = envStr(env, "GENKIAI_AGENT_CODEX_ACCOUNT_FILE", "STUDIO_CODEX_ACCOUNT_FILE");
+  const geminiOverride = envStr(env, "GENKIAI_AGENT_GEMINI_ACCOUNT_FILE");
   const studioData = absOr(envStr(env, "STUDIO_DATA_DIR"), null);
   const imports = envStr(env, "GENKIAI_AGENT_ACCOUNTS_IMPORT").split(":").filter((d) => d && isAbsolute(d));
   if (studioData && !imports.includes(studioData)) imports.push(studioData);
@@ -70,11 +86,13 @@ export function registryLocationFromEnv(env: NodeJS.ProcessEnv, agentDir: string
   return {
     claudeFile: claudeOverride ? resolve(claudeOverride) : join(accounts, CLAUDE_REGISTRY_FILE),
     codexFile: codexOverride ? resolve(codexOverride) : join(accounts, CODEX_REGISTRY_FILE),
+    geminiFile: geminiOverride ? resolve(geminiOverride) : join(accounts, GEMINI_REGISTRY_FILE),
     claudeOverride: !!claudeOverride,
     codexOverride: !!codexOverride,
     importDirs: imports,
     claudeHomeDefault: absOr(envStr(env, "GENKIAI_AGENT_CLAUDE_HOME_DEFAULT"), null) ?? (tenant ? absOr(envStr(env, "CLAUDE_CONFIG_DIR"), null) : null),
     codexHomeDefault: absOr(envStr(env, "GENKIAI_AGENT_CODEX_HOME_DEFAULT"), null) ?? (tenant ? absOr(envStr(env, "CODEX_HOME"), null) : null),
+    geminiHomeDefault: absOr(envStr(env, "GENKIAI_AGENT_GEMINI_HOME_DEFAULT"), null) ?? (tenant ? absOr(envStr(env, "GEMINI_CLI_HOME"), null) : null),
     legacyCodexActiveLink: join(studioData ?? LEGACY_DATA_DIR, LEGACY_CODEX_ACTIVE_LINK),
   };
 }
@@ -102,6 +120,13 @@ export interface ClaudeEntry {
   tokenRejectedAt: number | null;
 }
 export interface CodexEntry {
+  id: string;
+  label: string;
+  homeRaw: string;
+  home: string;
+}
+/** gemini 的一行：`home` = 这个账号的 `GEMINI_CLI_HOME`（凭据在 `<home>/.gemini/oauth_creds.json`）。 */
+export interface GeminiEntry {
   id: string;
   label: string;
   homeRaw: string;
@@ -144,6 +169,9 @@ function namedAccounts(raw: Record<string, unknown> | null): [string, Record<str
     .map((id) => [id, isRecord(accounts[id]) ? (accounts[id] as Record<string, unknown>) : {}]);
 }
 
+/** 报错文案里的平台名（Studio 的登录会话按 `Unknown <名> account` 认「账号不存在」）。 */
+export const PROVIDER_NAME: Readonly<Record<AccountProvider, string>> = { claude: "Claude", codex: "Codex", gemini: "Gemini" };
+
 const labelOf = (e: Record<string, unknown>, fallback: string): string => (typeof e["label"] === "string" && e["label"].trim() ? e["label"].trim() : fallback);
 
 /** 该账号凭据域里登着的邮箱（`.claude.json` 的 `oauthAccount.emailAddress`；缺省目录的是 `~/.claude.json`，不在 `.claude/` 里）。 */
@@ -154,13 +182,10 @@ export function claudeEmailOf(configDir: string, defaultDir: string): string | n
   return typeof email === "string" && email.trim() ? email.trim().slice(0, 320) : null;
 }
 
-/** `<home>/auth.json` 里 id_token（JWT）payload 的 email —— 只做显示，不校验签名；任何一步失败都还 null。 */
-export function codexEmailOf(home: string): string | null {
+/** id_token（JWT）payload 的 email —— 只做显示，不校验签名；任何一步失败都还 null。 */
+function idTokenEmail(idToken: unknown): string | null {
   try {
-    const parsed = readJson(resolve(home, "auth.json"));
-    const tokens = parsed?.["tokens"];
-    const idToken = isRecord(tokens) && typeof tokens["id_token"] === "string" ? tokens["id_token"] : null;
-    const mid = idToken?.split(".")[1];
+    const mid = typeof idToken === "string" ? idToken.split(".")[1] : null;
     if (!mid) return null;
     const payload: unknown = JSON.parse(Buffer.from(mid, "base64url").toString("utf8"));
     const email = isRecord(payload) ? payload["email"] : null;
@@ -168,6 +193,71 @@ export function codexEmailOf(home: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** `<home>/auth.json` 里 id_token 的 email。 */
+export function codexEmailOf(home: string): string | null {
+  const tokens = readJson(resolve(home, "auth.json"))?.["tokens"];
+  return idTokenEmail(isRecord(tokens) ? tokens["id_token"] : null);
+}
+
+/** 这个 gemini 账号的 Google OAuth 凭据文件。 */
+export function geminiCredsFile(home: string): string {
+  return resolve(home, GEMINI_DIR, GEMINI_CREDS_FILE);
+}
+
+/**
+ * 凭据文件在、解析得出、里面有非空的 refresh token 吗 —— 登录会话据它认「落盘了」，视图的 `loggedIn` 也是它（同一条判据）。只有 access token 的一份
+ * 不算：它一小时内就过期、刷不动（活着的旧席位刷新时会写下这样一份），不能顶替、更不能让搁开的完整凭据被删掉。内容不出本函数。
+ */
+export function geminiCredsLanded(home: string): boolean {
+  const parsed = readJson(geminiCredsFile(home));
+  const refresh = parsed?.["refresh_token"];
+  return typeof refresh === "string" && refresh.length > 0;
+}
+
+/** 凭据文件此刻的身份（inode + 修改时刻 + 大小；不在 ⇒ 空串）：登录会话拿它认「贴码之后这个文件被重写过」。CLI 写凭据是临时名 + rename，inode 必变。 */
+export function geminiCredsStamp(home: string): string {
+  const st = statSync(geminiCredsFile(home), { throwIfNoEntry: false });
+  return st ? `${st.ino}:${st.mtimeMs}:${st.size}` : "";
+}
+
+/**
+ * 重新签入之前把上一份凭据搁到一边（CLI 见到可用的缓存凭据就不再问授权码；搁开之后「凭据落盘」说的才是这一次登录）。
+ * 上一次没收尾留下的备份（接入端在登录中途没了）先按 `recoverGeminiSetAside` 处置再搁。没有凭据 ⇒ 什么都不做。
+ */
+export function setAsideGeminiCreds(home: string): void {
+  recoverGeminiSetAside(home);
+  const file = geminiCredsFile(home);
+  if (existsSync(file)) renameSync(file, resolve(home, GEMINI_DIR, GEMINI_CREDS_SET_ASIDE));
+}
+
+/**
+ * 登录收尾：`keepNew`（这一次登录的凭据落了）⇒ 删掉搁着的那份；否则把它放回去、盖掉此刻在那里的文件 —— 取消、超时、贴错码都不该把原来的登录弄没，
+ * 而登录期间活着的旧席位刷新令牌时会在原处写下一份没有 refresh token 的凭据，那一份不能留下来顶替完整的旧凭据。没搁过 ⇒ 什么都不做。
+ */
+export function restoreGeminiCreds(home: string, keepNew: boolean): void {
+  const aside = resolve(home, GEMINI_DIR, GEMINI_CREDS_SET_ASIDE);
+  if (!existsSync(aside)) return;
+  if (keepNew) rmSync(aside, { force: true });
+  else renameSync(aside, geminiCredsFile(home));
+}
+
+/** 没有登录会话可问的时候（接入端启动、下一次登录开头）处置残留的备份：原处的凭据是完整的一份（带 refresh token）才留它，否则放回备份。 */
+export function recoverGeminiSetAside(home: string): void {
+  restoreGeminiCreds(home, geminiCredsLanded(home));
+}
+
+/** `<home>/.gemini/google_accounts.json` 的 `active`（CLI 登录后记下的邮箱）；那里没有时退到凭据里 id_token 的 email（CLI 取邮箱那一步失败过）。 */
+export function geminiEmailOf(home: string): string | null {
+  const active = readJson(resolve(home, GEMINI_DIR, GEMINI_ACCOUNTS_FILE))?.["active"];
+  if (typeof active === "string" && active.trim()) return active.trim().slice(0, 320);
+  return idTokenEmail(readJson(geminiCredsFile(home))?.["id_token"]);
+}
+
+/** `google_accounts.json` 的修改时刻（登录会话据它认「邮箱是这一次登录写的」）；不在 ⇒ null。 */
+export function geminiAccountsFileMtime(home: string): number | null {
+  return statSync(resolve(home, GEMINI_DIR, GEMINI_ACCOUNTS_FILE), { throwIfNoEntry: false })?.mtimeMs ?? null;
 }
 
 /** master `auth.json` 里 access token 的元数据。没有令牌原文：`fingerprint` 只用来认「换没换过」。 */
@@ -200,14 +290,21 @@ export function codexMasterFacts(home: string): CodexMasterFacts | null {
 
 export class AccountRegistry {
   /** 凭据版本：切号 / 活跃账号换令牌 / 401 记号 / codex master 换了 access token 时 +1（接入端进程内；接入端重启归零 ⇒ Studio 看到版本变了，当作「凭据可能变了」）。 */
-  private readonly revisions: Record<AccountProvider, number> = { claude: 0, codex: 0 };
+  private readonly revisions: Record<AccountProvider, number> = { claude: 0, codex: 0, gemini: 0 };
   readonly claudeDefaultDir = expandHome("~/.claude");
   readonly codexDefaultDir = expandHome("~/.codex");
+  /** gemini 的缺省域 = 本机家目录（CLI 不设 `GEMINI_CLI_HOME` 时用的那个）：与 `~/.claude` / `~/.codex` 一样留空，种子不用它、`add` 拒它。 */
+  readonly geminiDefaultHome = expandHome("~");
+  /** 这台机器管不管 Gemini 账号（UID 隔离的机器不管：视图里没有 gemini 这一段）。 */
+  readonly geminiEnabled: boolean;
 
   constructor(
     readonly loc: RegistryLocation,
     private readonly log: Logger,
-  ) {}
+    opts: { gemini?: boolean } = {},
+  ) {
+    this.geminiEnabled = opts.gemini !== false;
+  }
 
   // ─── 迁移（一次性、单向）────────────────────────────────────────────────
 
@@ -275,6 +372,29 @@ export class AccountRegistry {
     return { active: pickActive(raw?.["active"], accounts.map((a) => a.id)), accounts };
   }
 
+  /** 账号一的种子家目录：给了的缺省（显式变量 / 租户的 `GEMINI_CLI_HOME`）只要不是本机家目录就用它，否则 `~/.gemini-genki-1`。 */
+  private geminiPrimaryHome(): string {
+    const given = this.loc.geminiHomeDefault;
+    return given && expandHome(given) !== this.geminiDefaultHome ? given : "~/.gemini-genki-1";
+  }
+
+  /** 读 gemini 注册表（种子与 codex 同：文件缺失 / 空名单 ⇒ 只有账号一，家目录见 `geminiPrimaryHome`）。 */
+  gemini(): ProviderState<GeminiEntry> {
+    const raw = readJson(this.loc.geminiFile);
+    let named = namedAccounts(raw);
+    if (!named.length) named = [["primary", {}]];
+    const accounts = named.map(([id, e]): GeminiEntry => {
+      const homeRaw = typeof e["home"] === "string" && e["home"].trim() ? e["home"].trim() : id === "primary" ? this.geminiPrimaryHome() : `~/.gemini-${id}`;
+      return { id, label: labelOf(e, id === "primary" ? "Account 1" : id), homeRaw, home: expandHome(homeRaw) };
+    });
+    return { active: pickActive(raw?.["active"], accounts.map((a) => a.id)), accounts };
+  }
+
+  /** 一家的名单（只取三家共有的那两格）。 */
+  private stateOf(provider: AccountProvider): ProviderState<{ id: string; label: string }> {
+    return provider === "claude" ? this.claude() : provider === "codex" ? this.codex() : this.gemini();
+  }
+
   revision(provider: AccountProvider): number {
     return this.revisions[provider];
   }
@@ -294,7 +414,7 @@ export class AccountRegistry {
 
   /** 过得了连接的视图（令牌原文绝不在里面）。 */
   view(now = Date.now()): AccountsView {
-    return { claude: this.claudeView(now), codex: this.codexView() };
+    return { claude: this.claudeView(now), codex: this.codexView(), ...(this.geminiEnabled ? { gemini: this.geminiView() } : {}) };
   }
 
   private claudeView(now: number): AccountProviderView {
@@ -320,6 +440,16 @@ export class AccountRegistry {
     return { active: s.active, revision: this.revisions.codex, accounts };
   }
 
+  /** `dir` = CLI 的状态目录 `<home>/.gemini`；`loggedIn` = 凭据文件里有 refresh token（`geminiCredsLanded`，与登录会话认「落盘了」同一条判据）。 */
+  private geminiView(): AccountProviderView {
+    const s = this.gemini();
+    const accounts = s.accounts.map((a): AccountView => ({
+      id: a.id, label: a.label.slice(0, ACCOUNT_LABEL_MAX), dir: join(a.home, GEMINI_DIR), isDefault: a.home === this.geminiDefaultHome, exists: existsSync(join(a.home, GEMINI_DIR)), email: geminiEmailOf(a.home),
+      loggedIn: geminiCredsLanded(a.home), hasToken: false, tokenExpiresAt: null, tokenRejectedAt: null, tokenIssuedAt: null,
+    }));
+    return { active: s.active, revision: this.revisions.gemini, accounts };
+  }
+
   // ─── 写 ──────────────────────────────────────────────────────────────
 
   /** 文件形状与 Studio 时代逐字同构（active + accounts 对象）；令牌四字段只在持有令牌时落盘。 */
@@ -335,6 +465,11 @@ export class AccountRegistry {
     writeJsonAtomic(this.loc.codexFile, { active, accounts: Object.fromEntries(accounts.map((a) => [a.id, { label: a.label, home: a.homeRaw }])) }, false);
   }
 
+  /** 与 codex 的文件同形（active + accounts 对象，行里是 label / home）；里面没有凭据。 */
+  private writeGemini(active: string, accounts: readonly GeminiEntry[]): void {
+    writeJsonAtomic(this.loc.geminiFile, { active, accounts: Object.fromEntries(accounts.map((a) => [a.id, { label: a.label, home: a.homeRaw }])) }, false);
+  }
+
   private patchClaude(id: string, patch: (e: ClaudeEntry) => ClaudeEntry): void {
     const s = this.claude();
     if (!s.accounts.some((a) => a.id === id)) throw new Error(`Unknown Claude account: ${id}`);
@@ -342,24 +477,27 @@ export class AccountRegistry {
   }
 
   /**
-   * 切号：已经是活跃账号 ⇒ 原样（不 bump）；未知 ⇒ 抛。codex 与 claude 一样只改注册表 `active` —— 单元 codex 凭据由 fd-3
+   * 切号：已经是活跃账号 ⇒ 原样（不 bump）；未知 ⇒ 抛。三家都只改注册表 `active` —— 单元 codex 凭据由 fd-3
    * 私有副本按账号现取（codexAuthBlob），没有跨单元共享文件、也没有活跃链接要摆，所以切号就是一次原子写。
    */
   switchTo(provider: AccountProvider, id: string): { from: string; active: string; revision: number; changed: boolean } {
-    const before = provider === "claude" ? this.claude() : this.codex();
+    const before = this.stateOf(provider);
     if (!before.accounts.some((a) => a.id === id)) throw Object.assign(new Error(`Unknown ${provider} account: ${id}`), { code: "ENOENT" });
     if (before.active === id) return { from: id, active: id, revision: this.revisions[provider], changed: false };
     if (provider === "claude") this.writeClaude(id, this.claude().accounts);
-    else this.writeCodex(id, this.codex().accounts);
+    else if (provider === "codex") this.writeCodex(id, this.codex().accounts);
+    else this.writeGemini(id, this.gemini().accounts);
     const revision = this.bump(provider);
     this.log.info("CLI account switched", { provider, from: before.active, to: id, revision });
     return { from: before.active, active: id, revision, changed: true };
   }
 
-  /** 新账号目录自动分配：`.claude-genki-<n>` / `.codex-genki-<n>` 里第一个既没注册、目录也不存在的 n（租户实例跟着账号一的缺省目录同父）。 */
+  /** 新账号目录自动分配：`.claude-genki-<n>` / `.codex-genki-<n>` / `.gemini-genki-<n>` 里第一个既没注册、目录也不存在的 n（租户实例跟着账号一的缺省目录同父）。 */
   private nextDir(provider: AccountProvider, taken: ReadonlySet<string>): string {
-    const base = provider === "claude" ? this.loc.claudeHomeDefault : this.loc.codexHomeDefault;
-    const stem = provider === "claude" ? ".claude-genki-" : ".codex-genki-";
+    // gemini：给了的缺省是本机家目录时不认它（种子也不认，见 `geminiPrimaryHome`）⇒ 落在 `~` 下；`~/.gemini-genki-1` 是种子账号一的位置，从 2 数起
+    const geminiBase = this.geminiPrimaryHome() === this.loc.geminiHomeDefault ? this.loc.geminiHomeDefault : null;
+    const base = provider === "claude" ? this.loc.claudeHomeDefault : provider === "codex" ? this.loc.codexHomeDefault : geminiBase;
+    const stem = `.${provider}-genki-`;
     for (let n = 2; n < 100; n++) {
       const dir = base ? resolve(dirname(expandHome(base)), `${stem}${n}`) : `~/${stem}${n}`;
       if (!taken.has(expandHome(dir)) && !existsSync(expandHome(dir))) return dir;
@@ -369,12 +507,12 @@ export class AccountRegistry {
 
   /** 增：缺省目录禁入（与 Studio 时代同一条指令）、同目录不许两个账号；返回新 id。增删改都不碰 active。 */
   add(provider: AccountProvider, label: string | null, dir: string | null): string {
-    const cur = provider === "claude" ? this.claude() : this.codex();
+    const cur = provider === "claude" ? this.claude() : provider === "codex" ? this.codex() : this.gemini();
     const taken = new Set(cur.accounts.map((a) => ("configDir" in a ? a.configDir : a.home)));
     const dirRaw = dir?.trim() || this.nextDir(provider, taken);
     const abs = expandHome(dirRaw);
-    const defaultDir = provider === "claude" ? this.claudeDefaultDir : this.codexDefaultDir;
-    if (abs === defaultDir) throw new Error(`The default directory (${provider === "claude" ? "~/.claude" : "~/.codex"}) cannot be registered — use a dedicated dir like ~/.${provider}-genkiai-2.`);
+    const defaultDir = provider === "claude" ? this.claudeDefaultDir : provider === "codex" ? this.codexDefaultDir : this.geminiDefaultHome;
+    if (abs === defaultDir) throw new Error(`The default directory (${provider === "claude" ? "~/.claude" : provider === "codex" ? "~/.codex" : "~"}) cannot be registered — use a dedicated dir like ~/.${provider}-genkiai-2.`);
     if (taken.has(abs)) throw new Error(`That ${provider === "claude" ? "config" : "home"} dir is already registered to another account.`);
     // 已知缺口：同一毫秒内连加两个账号会拿到同一个 id（这里不对现有 id 查重）；加随机后缀或查重即可。
     const id = `acc${Date.now().toString(36)}`;
@@ -382,32 +520,36 @@ export class AccountRegistry {
     if (provider === "claude") {
       const s = this.claude();
       this.writeClaude(s.active, [...s.accounts, { id, label: name.slice(0, ACCOUNT_LABEL_MAX), dirRaw, configDir: abs, token: null, tokenAt: null, tokenExp: null, tokenRejectedAt: null }]);
-    } else {
+    } else if (provider === "codex") {
       const s = this.codex();
       this.writeCodex(s.active, [...s.accounts, { id, label: name.slice(0, 40), homeRaw: dirRaw, home: abs }]);
+    } else {
+      const s = this.gemini();
+      this.writeGemini(s.active, [...s.accounts, { id, label: name.slice(0, ACCOUNT_LABEL_MAX), homeRaw: dirRaw, home: abs }]);
     }
     return id;
   }
 
   /** 删：只从注册表摘除，**绝不删目录**（凭据 / 会话文件是用户资产）；活跃账号不许删。 */
   remove(provider: AccountProvider, id: string): void {
-    const cur = provider === "claude" ? this.claude() : this.codex();
-    if (!cur.accounts.some((a) => a.id === id)) throw new Error(`Unknown ${provider === "claude" ? "Claude" : "Codex"} account: ${id}`);
+    const cur = this.stateOf(provider);
+    if (!cur.accounts.some((a) => a.id === id)) throw new Error(`Unknown ${PROVIDER_NAME[provider]} account: ${id}`);
     if (cur.active === id) throw new Error("Cannot remove the active account — switch away first.");
     if (provider === "claude") this.writeClaude(cur.active, this.claude().accounts.filter((a) => a.id !== id));
-    else this.writeCodex(cur.active, this.codex().accounts.filter((a) => a.id !== id));
+    else if (provider === "codex") this.writeCodex(cur.active, this.codex().accounts.filter((a) => a.id !== id));
+    else this.writeGemini(cur.active, this.gemini().accounts.filter((a) => a.id !== id));
   }
 
-  /** 改名：claude 上限 80（签入成功后可把邮箱填成名字）、codex 40（与 Studio 时代同）。 */
+  /** 改名：claude 与 gemini 上限 80（签入成功后可把邮箱填成名字）、codex 40（与 Studio 时代同）。 */
   rename(provider: AccountProvider, id: string, label: string): void {
-    const name = label.trim().slice(0, provider === "claude" ? ACCOUNT_LABEL_MAX : 40);
+    const name = label.trim().slice(0, provider === "codex" ? 40 : ACCOUNT_LABEL_MAX);
     if (!name) throw new Error("Label cannot be empty");
-    if (provider === "claude") this.patchClaude(id, (e) => ({ ...e, label: name }));
-    else {
-      const s = this.codex();
-      if (!s.accounts.some((a) => a.id === id)) throw new Error(`Unknown Codex account: ${id}`);
-      this.writeCodex(s.active, s.accounts.map((a) => (a.id === id ? { ...a, label: name } : a)));
-    }
+    if (provider === "claude") return this.patchClaude(id, (e) => ({ ...e, label: name }));
+    const s = provider === "codex" ? this.codex() : this.gemini();
+    if (!s.accounts.some((a) => a.id === id)) throw new Error(`Unknown ${PROVIDER_NAME[provider]} account: ${id}`);
+    const accounts = s.accounts.map((a) => (a.id === id ? { ...a, label: name } : a));
+    if (provider === "codex") this.writeCodex(s.active, accounts);
+    else this.writeGemini(s.active, accounts);
   }
 
   // ─── 令牌（只在工作机上）─────────────────────────────────────────────────
@@ -444,6 +586,23 @@ export class AccountRegistry {
     this.bump("claude");
     this.log.warn("Claude setup-token rejected (401) — account needs a fresh sign-in", { accountId });
     return true;
+  }
+
+  // ─── gemini ─────────────────────────────────────────────────────────────
+
+  /**
+   * 启动时把上一个接入端在登录中途留下的凭据备份放回去（`recoverGeminiSetAside`）：不放回，那个账号在下一次签入之前一直显示没登录。
+   * 失败只记日志（账号面坏了不该拦接入端起来）。
+   */
+  restoreGeminiSetAsides(): void {
+    if (!this.geminiEnabled) return;
+    for (const a of this.gemini().accounts) {
+      try {
+        recoverGeminiSetAside(a.home);
+      } catch (err) {
+        this.log.warn("gemini credentials set aside by an unfinished sign-in could not be restored", { accountId: a.id, err: err instanceof Error ? err.message : String(err) });
+      }
+    }
   }
 
   // ─── codex 单元凭据（fd-3 私有副本）───────────────────────────────────────

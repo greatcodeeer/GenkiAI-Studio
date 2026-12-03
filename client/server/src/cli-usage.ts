@@ -1,6 +1,7 @@
 import type { CliAccountQuota, CliQuotaWindow, CliUsageSnapshot, CliUsageTool, CliUsageWindow } from "@genkiai-studio/shared/types";
 import { currentClaudeConfigDir, readClaudeAccounts } from "./claude-account.js";
 import { currentCodexHome, readCodexAccounts } from "./codex-account.js";
+import { readGeminiAccounts } from "./gemini-account.js";
 import { cachedAccountsQuota, getAccountsQuota, liveUsageEnabled, type AccountsQuotaSnapshot } from "./account-usage.js";
 import type { StudioDb } from "./db.js";
 import { createLogger } from "./log.js";
@@ -148,8 +149,8 @@ function accountQuotaFor(
 }
 
 /** 账号镜像里此刻的活跃账号 id；没有镜像 ⇒ null。 */
-function activeAccountIdOf(provider: "claude" | "codex"): string | null {
-  return (provider === "claude" ? readClaudeAccounts().active : readCodexAccounts().active) || null;
+function activeAccountIdOf(provider: CliUsageProvider): string | null {
+  return (provider === "claude" ? readClaudeAccounts() : provider === "codex" ? readCodexAccounts() : readGeminiAccounts()).active || null;
 }
 
 function liveWindow(win: CliQuotaWindow | null): CliUsageWindow {
@@ -288,7 +289,7 @@ export function effectiveStoredMark(raw: string | null, winResetAt: number | nul
   return { mark: cycleChanged ? 0 : mark, storedResetAt, oldMark: mark, cycleChanged, quiet: cycleChanged ? null : quiet, rebasedFrom: cycleChanged ? null : rebasedFrom, found };
 }
 
-export type CliUsageProvider = "claude" | "codex";
+export type CliUsageProvider = "claude" | "codex" | "gemini";
 
 /** 只有明确账号 usage/quota 或月度 spend-cap 耗尽的 provider 拒绝才返回 true；普通
  *  `rate_limit_event` 状态帧或 API 429/rate-limit 错误都不能仅凭字样误报。 */
@@ -314,6 +315,8 @@ function rejectionWindow(
   /** 被拒进程所属的账号。给了 ⇒ 窗口取这个账号的（快照里没有它的行 ⇒ resetAt 落 null）；null ⇒ 活跃账号。 */
   credAccountId: string | null,
 ): { series: string; resetAt: number | null } {
+  // Gemini 账号没有额度读数：只有一个系列、说不出重置时刻
+  if (provider === "gemini") return { series: "gemini", resetAt: null };
   const live = loadLiveUsage(now, liveQuotaSnapshot(), { [provider]: credAccountId });
   if (provider === "codex") {
     return { series: "codex-7d", resetAt: live.codexCli?.sevenDay.resetAt ?? null };
@@ -349,7 +352,7 @@ function rejectionWindow(
  *  连这个函数的门都进不来（负例判据的落点）。 */
 export interface UsageLimitEvent {
   provider: CliUsageProvider;
-  /** 归因到的额度系列（claude-5h / claude-7d / claude-monthly / fable-7d / codex-7d）。 */
+  /** 归因到的额度系列（claude-5h / claude-7d / claude-monthly / fable-7d / codex-7d / gemini）。 */
   series: string;
   /** 归因到的重置时刻（ms）；读不到就是 null —— **不猜值**。属于 `accountId` 那个账号（`accountId` 为 null 时属于活跃账号）。 */
   resetAt: number | null;

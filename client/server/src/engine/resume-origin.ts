@@ -1,7 +1,7 @@
 /**
  * T295 · resume id 的来处：哪个家目录（模型账号）记下的、最近一次确认还活着是什么时候。
  *
- * CLI 的 transcript 落在席位的家目录里（claude `CLAUDE_CONFIG_DIR/projects/…`，codex `CODEX_HOME/sessions/…`）。宿主身份的席位，
+ * CLI 的 transcript 落在席位的家目录里（claude `CLAUDE_CONFIG_DIR/projects/…`，codex `CODEX_HOME/sessions/…`，gemini `GEMINI_CLI_HOME/.gemini/tmp/…/chats/…`）。宿主身份的席位，
  * 接入端按 spawn 帧里的账号引用（`tag.account`；没给 ⇒ 它此刻的活跃账号；给了但注册表里已没有 ⇒ 拒起）定家目录（client/agent/src/account.ts `claudeSeatEnv`）；单元身份的席位钉在 `units/<user>/…`，
  * 不随账号变（client/agent/src/seat.ts）。所以 id 要与记下它的账号一起存：切号后拿 A 账号目录里记下的 id 去 B 账号目录
  * `--resume` 必败（CLI 起来 1–2 s 就报 No conversation found），这一跳起流前就能认出来、不必撞上再自愈；
@@ -21,7 +21,8 @@
  * 都答得出 id 是哪个账号的、多久没用；代价是租户里单元席位 / 旧接入端上这次改动之前的会话各丢一次上下文（之后的新 id 都有来处）。
  */
 import { ACCOUNT_SESSION_ID_RE, accountSessionLocationOf } from "@genkiai-studio/shared/agent-protocol";
-import { accountAgent, accountRequest, type SeatAccountPin } from "../cli-credentials.js";
+import type { CliAccountProvider } from "@genkiai-studio/shared/types";
+import { accountAgent, accountRequest, providerUnavailable, type SeatAccountPin } from "../cli-credentials.js";
 import { spawnsAsUnit } from "../units/identity.js";
 import type { TenantCtx } from "./tenant-env.js";
 
@@ -35,9 +36,9 @@ export type ResumeOrigin = ResumeHome & {
   savedAt: number;
 };
 
-/** 引擎 → 它的家目录跟哪个模型账号走：codex 走 codex 账号；claude 与自建端点（同一个 claude 二进制，exec.ts `seatAccountFor`）走 claude 账号。 */
-export function accountProviderOf(engine: string): "claude" | "codex" {
-  return engine === "codex" ? "codex" : "claude";
+/** 引擎 → 它的家目录跟哪个模型账号走：codex 走 codex 账号，gemini 走 gemini 账号；claude 与自建端点（同一个 claude 二进制，exec.ts `seatAccountFor`）走 claude 账号。 */
+export function accountProviderOf(engine: string): CliAccountProvider {
+  return engine === "codex" ? "codex" : engine === "gemini" ? "gemini" : "claude";
 }
 
 /** 这只流的家：账号取自建流时那一次选择（`pinSeatAccount`），不另读镜像。 */
@@ -77,7 +78,7 @@ const LOCATE_TIMEOUT_MS = 3_000;
 export type OriginUnknownReason =
   | "unit_home" // 这次要起的家是单元身份：transcript 在单元自己 0700 的家目录里，接入端看不到
   | "unrecognized_id" // id 不是 CLI 会话 id 的形状，不拿去问
-  | "agent_unsupported" // 接入端没声明 `account.locate-session`（旧接入端）
+  | "agent_unsupported" // 接入端没声明 `account.locate-session`（旧接入端），或 gemini 的来处而接入端不管 Gemini 账号
   | "locate_failed" // 问不了（接入端没连上）/ 问了出错 / 超时
   | "transcript_not_found"; // 哪个账号目录里都没有这个 id 的 transcript
 
@@ -87,13 +88,13 @@ export type RecoveredOrigin = { origin: ResumeOrigin; reason?: undefined } | { o
  * 补来处：手里已有来处 ⇒ 原样回；这次要起的家是单元身份 ⇒ 不问（接入端看不到单元的家目录）；否则问接入端 `account.locate-session`，
  * 找到 ⇒ `{account: 那个账号, unit: false, savedAt: transcript 最后写入}`。补不上 ⇒ `origin: null` + 原因，调用方据此不续。
  */
-export async function recoverResumeOrigin(provider: "claude" | "codex", id: string, ctx: TenantCtx, known: ResumeOrigin | null): Promise<RecoveredOrigin> {
+export async function recoverResumeOrigin(provider: CliAccountProvider, id: string, ctx: TenantCtx, known: ResumeOrigin | null): Promise<RecoveredOrigin> {
   if (known) return { origin: known };
   if (spawnsAsUnit(ctx)) return { origin: null, reason: "unit_home" };
   if (!ACCOUNT_SESSION_ID_RE.test(id)) return { origin: null, reason: "unrecognized_id" };
   try {
     // 旧接入端不认这一帧（不声明能力）：它整帧丢、不回，问了只会等满时限 ⇒ 不问
-    if (!accountAgent().info.capabilities.includes("account.locate-session")) return { origin: null, reason: "agent_unsupported" };
+    if (!accountAgent().info.capabilities.includes("account.locate-session") || providerUnavailable(provider)) return { origin: null, reason: "agent_unsupported" };
     const at = accountSessionLocationOf(await accountRequest("account.locate-session", { provider, sessionId: id }, LOCATE_TIMEOUT_MS));
     return at ? { origin: { id, account: at.accountId, unit: false, savedAt: at.savedAt } } : { origin: null, reason: "transcript_not_found" };
   } catch {

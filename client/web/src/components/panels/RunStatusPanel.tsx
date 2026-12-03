@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import type { CSSProperties, ReactNode } from "react";
+import type { CSSProperties, MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { AI_GATEWAY_PRICING_URL, aiBillingTopUpUrl, aiBillingCreditsLabel, api, beginCliAccountAdd, beginCliAccountSignin, chooseAiBilling, cliAccountDisplayName, cliAccountRowName, cliAccountSignedIn, confirmDialog, formatClaudeEffortLabel, issueTargetProjectId, refreshAiBillingUsage, refreshMeta, runCliAccountAction, statusDataPending, switchClaudeAccount, useActiveProjectStore, useAiBillingStore, useAuthStore, useCliLoginFlowStore, useConnectionStore, useProjectsStore } from "@genkiai-studio/shared";
-import type { AiBillingMeta, AiBillingMode, BgTask, ClaudeAccountsMeta, ClaudeAccountView, CliAccountProvider, CliAccountQuota, CliAccountsMeta, CliAccountView, CliProviderAccountsMeta, CliUsageProjectRow, SeatRootGrantView, SeatRootOverview } from "@genkiai-studio/shared";
+import { AI_GATEWAY_PRICING_URL, aiBillingTopUpUrl, aiBillingCreditsLabel, api, beginCliAccountAdd, beginCliAccountSignin, chooseAiBilling, CLI_ACCOUNT_PROVIDERS, cliAccountDisplayName, cliAccountGroup, cliAccountRows, cliProviderLabel, cliAccountRowName, cliAccountSignedIn, confirmDialog, formatClaudeEffortLabel, issueTargetProjectId, refreshAiBillingUsage, refreshMeta, runCliAccountAction, statusDataPending, switchClaudeAccount, useActiveProjectStore, useAiBillingStore, useAuthStore, useCliLoginFlowStore, useConnectionStore, useProjectsStore } from "@genkiai-studio/shared";
+import type { AiBillingMeta, AiBillingMode, BgTask, ClaudeAccountsMeta, ClaudeAccountView, CliAccountProvider, CliAccountQuota, CliAccountsMeta, CliAccountView, CliUsageProjectRow, SeatRootGrantView, SeatRootOverview } from "@genkiai-studio/shared";
 import { elapsedLabel } from "../common/ui.js";
 import { IcoActivity, IcoRefreshCw, IcoSettingsCog } from "../common/icons.js";
 import { formatAccountQuota, QuotaToolRow } from "./QuotaRow.js";
 import { useIsDemo } from "../common/DemoBand.js";
 import { Loading } from "../common/loading.js";
-import { providerLabel } from "./CliLoginModal.js";
+import { cliAccountPlatformsFor } from "../../lib/account-platforms.js";
 import { StatusCard } from "./StatusCard.js";
 import { t } from "../../i18n.js";
 
@@ -308,7 +308,10 @@ function ClaudeAccountBlock({ accounts, isOwner, disabled }: { accounts: ClaudeA
 }
 
 /** 账号菜单弹出时那颗齿轮的位置（视口坐标）。菜单挂在 body 上 fixed 定位，不受面板 overflow / transform 影响。 */
-type AcctMenu = { provider: CliAccountProvider; id: string; rect: { top: number; bottom: number; right: number } };
+type MenuRect = { top: number; bottom: number; right: number };
+/** 账号块的弹出菜单：某个账号的齿轮菜单（provider + id），或 Add 的平台菜单。 */
+type AcctMenu = { provider: CliAccountProvider; id: string; rect: MenuRect } | { add: true; rect: MenuRect };
+const isAddMenu = (menu: AcctMenu): menu is { add: true; rect: MenuRect } => "add" in menu;
 const ACCT_MENU_WIDTH = 230;
 /** 约等于标题 + 四项的高度：下方放得下就往下开，放不下就开在空间更大的一侧（bottom 定位，不必先量菜单高度）。 */
 const ACCT_MENU_HEIGHT = 210;
@@ -328,7 +331,8 @@ function acctMenuPosition(r: AcctMenu["rect"]): CSSProperties {
  * 多账号注册表块（2026-08-20 三轮，Ethan 直接指令）：折叠行 = 状态点 + 昵称（邮箱）+ 7d 用量，
  * 行尾齿轮（SVG，Ethan 指定图标）在按钮处弹出该账号的菜单（2026-10-04 Ethan：不再展开改布局，iOS 同款）——
  * 标题是昵称 / 邮箱，动作 Switch（不在用的才有）/ Re-sign in / Edit / Remove；「在用」看状态点，菜单里不再写。
- * 未登录账号行上另有 Sign in 链接。头部只剩图标 Add。
+ * 未登录账号行上另有 Sign in 链接。Claude / Codex / Gemini 的账号是**一张表**（shared `cliAccountRows` 的顺序），行首是平台徽标；
+ * 头部只有一颗 Add，弹出平台菜单（服务端没给的平台不列，`unavailable` 的置灰写原因）。Gemini 没有额度读数，行上不写窗口。
  * 登录是**远端流**：服务端 spawn CLI 拿到链接端上来，用户在自己浏览器完成
  * （claude 贴授权码回来、codex 输一次性设备码），不再去服务端跑命令。
  * "正在用"仍看 effectiveDir 不看 active（T54 冒充规则原样适用）。
@@ -364,6 +368,8 @@ export function AiBillingBlock({ billing, cliAccounts, isOwner, disabled, now, t
   const canAct = isOwner && !disabled && !busy;
   /** 底部那颗键切去的模式：当前 API KEY ⇒ Subscription；当前 Subscription 且平台可用 ⇒ API KEY；否则没有键。 */
   const other: AiBillingMode | null = billing.mode === "platform" ? "subscription" : billing.mode === "subscription" && canPlatform ? "platform" : null;
+  /** API KEY 模式下账号表只列 Gemini（它的席位总跑在绑定的 Google 账号上）；`[]` ⇒ 这一模式下不画账号表；`null` ⇒ 不限（Subscription 段照旧）。 */
+  const accountPlatforms = cliAccountPlatformsFor(billing.mode, cliAccounts);
   const head = (mode: AiBillingMode, desc: string): ReactNode => (
     <div className="ai-billing-section-text">
       <span className="ai-billing-section-title">{modeLabel(mode)}</span>
@@ -387,6 +393,12 @@ export function AiBillingBlock({ billing, cliAccounts, isOwner, disabled, now, t
             </a>
           ) : null}
         </div>
+        {cliAccounts && accountPlatforms && accountPlatforms.length > 0 ? (
+          <div className="ai-billing-accounts">
+            <div className="cli-acct-empty-text">{t("run.aiBillingGeminiAccounts")}</div>
+            <CliAccountsBlock accounts={cliAccounts} platforms={accountPlatforms} isOwner={isOwner} disabled={disabled} now={now} />
+          </div>
+        ) : null}
       </section>
       ) : null}
       {billing.mode !== "platform" ? (
@@ -429,9 +441,12 @@ export function AiBillingBlock({ billing, cliAccounts, isOwner, disabled, now, t
   );
 }
 
-export function CliAccountsBlock({ accounts, isOwner, disabled, now }: { accounts: CliAccountsMeta; isOwner: boolean; disabled: boolean; now: number }) {
+/** `platforms`：只列这几家的账号、Add 菜单也只列它们（API KEY 模式只列 Gemini，`cliAccountPlatformsFor`）；不给 / null ⇒ 服务端给了的每一家。 */
+export function CliAccountsBlock({ accounts, platforms: only = null, isOwner, disabled, now }: { accounts: CliAccountsMeta; platforms?: readonly CliAccountProvider[] | null; isOwner: boolean; disabled: boolean; now: number }) {
+  const listed = (provider: CliAccountProvider): boolean => only === null || only.includes(provider);
+  // 齿轮菜单与 Add 的平台菜单共用这一个状态（同一时刻只开一个）
   const [menu, setMenu] = useState<AcctMenu | null>(null);
-  /** 打开菜单的那颗齿轮（收起后焦点还给它；只有它所在的滚动容器滚动才收菜单）与菜单本体。 */
+  /** 打开菜单的那颗按钮（齿轮 / Add；收起后焦点还给它；只有它所在的滚动容器滚动才收菜单）与菜单本体。 */
   const gearRef = useRef<HTMLElement | null>(null);
   const popRef = useRef<HTMLDivElement | null>(null);
   // 登录引导状态（flow / busy / error）住在 shared 的 useCliLoginFlowStore（T132）：居中模态由根壳的
@@ -448,7 +463,7 @@ export function CliAccountsBlock({ accounts, isOwner, disabled, now }: { account
 
   const requestSwitch = async (provider: CliAccountProvider, target: CliAccountView): Promise<void> => {
     const ok = await confirmDialog({
-      title: t("run.cliAccountConfirmTitle", { provider: providerLabel(provider) }),
+      title: t("run.cliAccountConfirmTitle", { provider: cliProviderLabel(provider) }),
       body: t("run.claudeAccountConfirmBody", { name: cliAccountDisplayName(target) }),
       confirmLabel: t("run.claudeAccountConfirm"),
       danger: true,
@@ -458,7 +473,7 @@ export function CliAccountsBlock({ accounts, isOwner, disabled, now }: { account
 
   const requestRemove = async (provider: CliAccountProvider, target: CliAccountView): Promise<void> => {
     const ok = await confirmDialog({
-      title: t("run.cliAccountRemoveTitle"),
+      title: t("run.cliAccountRemoveTitle", { provider: cliProviderLabel(provider) }),
       body: t("run.cliAccountRemoveBody", { name: cliAccountDisplayName(target) }),
       confirmLabel: t("run.cliAccountRemove"),
       danger: true,
@@ -473,15 +488,26 @@ export function CliAccountsBlock({ accounts, isOwner, disabled, now }: { account
 
   const startLogin = (provider: CliAccountProvider, target: CliAccountView): void => beginCliAccountSignin(provider, target);
 
+  // 合并列表（shared cliAccountRows：claude → codex → gemini，一家之内按服务端顺序）；add 引导中的草稿行不进列表 ——
+  // 登录成功（signedIn 翻真）它才"补充到 account"。
+  const rows = cliAccountRows(accounts).filter(({ provider, account }) => listed(provider) && !(flow?.mode === "add" && flow.provider === provider && flow.id === account.id && !cliAccountSignedIn(account)));
+  // Add 菜单里的平台：服务端给了的那几家（老服务端没有 gemini ⇒ 不列）；`unavailable` 的置灰并写原因
+  const platforms = CLI_ACCOUNT_PROVIDERS.flatMap((provider) => {
+    const group = listed(provider) ? cliAccountGroup(accounts, provider) : undefined;
+    return group ? [{ provider, unavailable: group.unavailable }] : [];
+  });
+
   // 菜单只对它弹出时的那个账号有效：账号被删 / 块转忙（登录引导起跑、服务在重启）⇒ 收起
-  const menuAccount = menu ? accounts[menu.provider].accounts.find((a) => a.id === menu.id) ?? null : null;
-  const menuShown = !!menu && !!menuAccount && isOwner && !disabled && !busy;
+  const gearMenu = menu && !isAddMenu(menu) ? menu : null;
+  const menuAccount = gearMenu ? cliAccountGroup(accounts, gearMenu.provider)?.accounts.find((a) => a.id === gearMenu.id) ?? null : null;
+  const menuShown = !!gearMenu && !!menuAccount && isOwner && !disabled && !busy;
+  const addShown = !!menu && isAddMenu(menu) && isOwner && !disabled && !busy;
   useEffect(() => {
-    if (menu && !menuShown) setMenu(null);
-  }, [menu, menuShown]);
-  // 菜单钉在打开那一刻的齿轮位置：齿轮所在的容器（含整页）滚动、窗口变尺寸 ⇒ 对不上了，收起。
+    if (menu && !menuShown && !addShown) setMenu(null);
+  }, [menu, menuShown, addShown]);
+  // 菜单钉在打开那一刻的按钮位置：按钮所在的容器（含整页）滚动、窗口变尺寸 ⇒ 对不上了，收起。
   // 别处的滚动不收：流式回复时聊天列一直在贴底滚，收了菜单就会在人点下去之前消失。
-  // 键盘：打开时焦点进第一项，上下键在项间移动；Esc / Tab 收起并把焦点还给齿轮（Tab 随后照常走到齿轮的下一个元素）。
+  // 键盘：打开时焦点进第一项，上下键在项间移动；Esc / Tab 收起并把焦点还给打开它的按钮（Tab 随后照常走到下一个元素）。
   // 捕获阶段先拿到键：Esc 只收菜单，不再传给外层弹窗（Modal 也在 window 上听 Esc）。
   useEffect(() => {
     if (!menu) return;
@@ -518,13 +544,28 @@ export function CliAccountsBlock({ accounts, isOwner, disabled, now }: { account
     };
   }, [menu]);
   useEffect(() => {
-    if (menuShown) popRef.current?.querySelector<HTMLButtonElement>(".cli-acct-pop-item:not(:disabled)")?.focus();
-  }, [menuShown, menu?.provider, menu?.id]);
+    if (menuShown || addShown) popRef.current?.querySelector<HTMLButtonElement>(".cli-acct-pop-item:not(:disabled)")?.focus();
+  }, [menuShown, addShown, gearMenu?.provider, gearMenu?.id]);
   /** 菜单项先收菜单再办事：确认框 / 改名框 / 登录引导都盖在上面，菜单留着只会挡路；确认框上取消就回到列表。 */
   const pick = (run: (provider: CliAccountProvider, target: CliAccountView) => unknown): void => {
-    if (!menu || !menuAccount) return;
+    if (!gearMenu || !menuAccount) return;
     setMenu(null);
-    void run(menu.provider, menuAccount);
+    void run(gearMenu.provider, menuAccount);
+  };
+  const pickPlatform = (provider: CliAccountProvider): void => {
+    setMenu(null);
+    void requestAdd(provider);
+  };
+  /** 点菜单外：收起；Add 菜单把焦点还给 Add 键。 */
+  const dismiss = (): void => {
+    const fromAdd = !!menu && isAddMenu(menu);
+    setMenu(null);
+    if (fromAdd) gearRef.current?.focus();
+  };
+  const openAt = (el: HTMLElement, next: (rect: AcctMenu["rect"]) => AcctMenu): void => {
+    gearRef.current = el;
+    const r = el.getBoundingClientRect();
+    setMenu(next({ top: r.top, bottom: r.bottom, right: r.right }));
   };
   // 标题 = 昵称 + 邮箱。默认名（Account N）不算昵称；token 登录的账号没有邮箱，不能写成「没登录」；
   // 两样都没有 ⇒ 退回列表行上的名字，标题不留空。
@@ -532,102 +573,120 @@ export function CliAccountsBlock({ accounts, isOwner, disabled, now }: { account
   const menuEmail = menuAccount ? menuAccount.email ?? (cliAccountSignedIn(menuAccount) ? null : t("run.cliAccountNotSignedIn")) : null;
   const menuTitle = menuNickname ?? (menuEmail ? null : menuAccount ? cliAccountDisplayName(menuAccount) : null);
 
-  const section = (provider: CliAccountProvider, group: CliProviderAccountsMeta): ReactNode => (
-    <div className="cli-acct-section">
-      <div className="cli-acct-head">
-        <span className="cli-acct-provider">{providerLabel(provider)}</span>
-        {isOwner && (
-          <button
-            className="cli-acct-iconbtn"
-            disabled={disabled || busy}
-            aria-label={t("run.cliAccountAdd")}
-            title={t("run.cliAccountAdd")}
-            onClick={() => void requestAdd(provider)}
-          >
-            <IcoAcctAdd />
-          </button>
-        )}
-      </div>
-      {/* 一个账号都没有 ⇒ 引导先添加（2026-08-21 Ethan：进 space 第一眼不该是绿灯，
-          该是"把 Claude / Codex 账号加上"）。add 引导进行中草稿行不算"没有"。 */}
-      {group.accounts.length === 0 && (
-        <div className="cli-acct-empty">
-          <span className="cli-acct-empty-text">{t("run.cliAccountNoneYet", { provider: providerLabel(provider) })}</span>
-          {isOwner && (
-            <button className="cli-acct-cta" disabled={disabled || busy} onClick={() => void requestAdd(provider)}>
-              {t("run.cliAccountAddFirst", { provider: providerLabel(provider) })}
-            </button>
-          )}
-        </div>
-      )}
-      {group.accounts.map((account) => {
-        // add 引导中的草稿行不进列表 —— 登录成功（signedIn 翻真）它才"补充到 account"。
-        if (flow?.mode === "add" && flow.id === account.id && !cliAccountSignedIn(account)) return null;
-        const signedIn = cliAccountSignedIn(account);
-        const pending = account.active && !account.inUse;
-        const name = cliAccountRowName(account);
-        // provider 也要比：Claude 与 Codex 的默认账号 id 都是 "primary"
-        const expanded = menuShown && menu?.provider === provider && menu?.id === account.id;
-        return (
-          <div key={account.id} className="cli-acct-item">
-            <div className={`cli-acct-row${account.inUse ? " active" : ""}`} title={account.dir}>
-              {/* 状态灯（2026-08-21 Ethan 裁定）：绿灯只属于**登录过**且正在用的账号；
-                  加了没登录 ⇒ 红灯引导去登录；登录过的待机账号中性灰。 */}
-              <span className={`cli-acct-dot${!signedIn ? " err" : account.inUse ? " on" : pending ? " pending" : ""}`} />
-              <div className="cli-acct-main">
-                <div className="cli-acct-name" style={{ fontSize: nameFontSize(name) }}>
-                  {name}
-                </div>
-                <div className="cli-acct-usage">{formatAccountQuota(account.quota, now, { notSignedIn: t("run.cliAccountNotSignedIn"), tokenOnly: account.tokenExpiresAt ? t("run.cliAccountTokenUntil", { date: new Date(account.tokenExpiresAt).toLocaleDateString() }) : t("run.cliAccountToken") }, provider === "codex" || account.quota?.weeklyOnly === true)}</div>
-              </div>
-              {pending ? (
-                <span className="cli-acct-tag warn">{t("run.claudeAccountPending")}</span>
-              ) : null}
-              {isOwner && !signedIn && (
-                <button className="cli-acct-linkbtn" disabled={disabled || busy} onClick={() => startLogin(provider, account)}>
-                  {t("run.cliAccountSignIn")}
-                </button>
-              )}
-              {isOwner && (
-                <button
-                  className={`cli-acct-iconbtn${expanded ? " on" : ""}`}
-                  disabled={disabled || busy}
-                  aria-label={t("run.cliAccountSettings")}
-                  title={t("run.cliAccountSettings")}
-                  aria-haspopup="menu"
-                  aria-expanded={expanded}
-                  onClick={(e) => {
-                    if (expanded) return setMenu(null);
-                    gearRef.current = e.currentTarget;
-                    const r = e.currentTarget.getBoundingClientRect();
-                    setMenu({ provider, id: account.id, rect: { top: r.top, bottom: r.bottom, right: r.right } });
-                  }}
-                >
-                  <IcoAcctGear />
-                </button>
-              )}
-            </div>
-          </div>
-        );
-      })}
-      {group.accounts.some((a) => a.active && !a.inUse) && <div className="claude-account-note">{t("run.claudeAccountPendingNote")}</div>}
-      {group.staleSeats > 0 && <div className="claude-account-note">{t("run.claudeAccountStaleSeats", { n: group.staleSeats })}</div>}
-    </div>
-  );
+  const addButton = (cta: boolean): ReactNode => {
+    const expanded = addShown;
+    const props = {
+      type: "button" as const,
+      disabled: disabled || busy || platforms.length === 0,
+      "aria-haspopup": "menu" as const,
+      "aria-expanded": expanded,
+      onClick: (e: ReactMouseEvent<HTMLButtonElement>) => {
+        if (expanded) return setMenu(null);
+        openAt(e.currentTarget, (rect) => ({ add: true, rect }));
+      },
+    };
+    return cta ? (
+      <button className="cli-acct-cta" {...props}>
+        {t("run.cliAccountAdd")}
+      </button>
+    ) : (
+      <button className={`cli-acct-iconbtn${expanded ? " on" : ""}`} aria-label={t("run.cliAccountAdd")} title={t("run.cliAccountAdd")} {...props}>
+        <IcoAcctAdd />
+      </button>
+    );
+  };
+
+  // 还在上一个账号上跑的席位：按平台各一行（切号是平台内的事）
+  const staleGroups = CLI_ACCOUNT_PROVIDERS.flatMap((provider) => {
+    const group = listed(provider) ? cliAccountGroup(accounts, provider) : undefined;
+    return group && group.staleSeats > 0 ? [{ provider, n: group.staleSeats }] : [];
+  });
 
   return (
     <>
-      {section("claude", accounts.claude)}
-      {section("codex", accounts.codex)}
+      <div className="cli-acct-section">
+        <div className="cli-acct-head">
+          <span className="cli-acct-provider">{t("run.cliAccountsHead")}</span>
+          {isOwner && rows.length > 0 && addButton(false)}
+        </div>
+        {/* 一个账号都没有（任何平台）⇒ 一句话 + Add（2026-08-21 Ethan：进 space 第一眼不该是绿灯，该是"把账号加上"）。
+            add 引导进行中草稿行不算"有"。 */}
+        {rows.length === 0 && (
+          <div className="cli-acct-empty">
+            <span className="cli-acct-empty-text">{t("run.cliAccountNoneAny")}</span>
+            {isOwner && addButton(true)}
+          </div>
+        )}
+        {rows.map(({ provider, account }) => {
+          const signedIn = cliAccountSignedIn(account);
+          const pending = account.active && !account.inUse;
+          const name = cliAccountRowName(account);
+          // provider 也要比：Claude 与 Codex 的默认账号 id 都是 "primary"
+          const expanded = menuShown && gearMenu?.provider === provider && gearMenu?.id === account.id;
+          // 额度行：Claude / Codex 照旧（Codex 只有周窗）；Gemini 没有额度读数 ⇒ 只在没登录时说一句，不写任何窗口
+          const usage =
+            provider === "gemini"
+              ? signedIn
+                ? null
+                : t("run.cliAccountNotSignedIn")
+              : formatAccountQuota(account.quota, now, { notSignedIn: t("run.cliAccountNotSignedIn"), tokenOnly: account.tokenExpiresAt ? t("run.cliAccountTokenUntil", { date: new Date(account.tokenExpiresAt).toLocaleDateString() }) : t("run.cliAccountToken") }, provider === "codex" || account.quota?.weeklyOnly === true);
+          return (
+            <div key={`${provider}:${account.id}`} className="cli-acct-item">
+              <div className={`cli-acct-row${account.inUse ? " active" : ""}`} title={account.dir}>
+                <PlatformBadge provider={provider} />
+                {/* 状态灯（2026-08-21 Ethan 裁定）：绿灯只属于**登录过**且正在用的账号；
+                    加了没登录 ⇒ 红灯引导去登录；登录过的待机账号中性灰。 */}
+                <span className={`cli-acct-dot${!signedIn ? " err" : account.inUse ? " on" : pending ? " pending" : ""}`} />
+                <div className="cli-acct-main">
+                  <div className="cli-acct-name" style={{ fontSize: nameFontSize(name) }}>
+                    {name}
+                  </div>
+                  {usage !== null && <div className="cli-acct-usage">{usage}</div>}
+                </div>
+                {pending ? (
+                  <span className="cli-acct-tag warn">{t("run.claudeAccountPending")}</span>
+                ) : null}
+                {isOwner && !signedIn && (
+                  <button className="cli-acct-linkbtn" disabled={disabled || busy} onClick={() => startLogin(provider, account)}>
+                    {t("run.cliAccountSignIn")}
+                  </button>
+                )}
+                {isOwner && (
+                  <button
+                    className={`cli-acct-iconbtn${expanded ? " on" : ""}`}
+                    disabled={disabled || busy}
+                    aria-label={t("run.cliAccountSettings")}
+                    title={t("run.cliAccountSettings")}
+                    aria-haspopup="menu"
+                    aria-expanded={expanded}
+                    onClick={(e) => {
+                      if (expanded) return setMenu(null);
+                      openAt(e.currentTarget, (rect) => ({ provider, id: account.id, rect }));
+                    }}
+                  >
+                    <IcoAcctGear />
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })}
+        {rows.some(({ account: a }) => a.active && !a.inUse) && <div className="claude-account-note">{t("run.claudeAccountPendingNote")}</div>}
+        {staleGroups.map(({ provider, n }) => (
+          <div key={provider} className="claude-account-note">
+            {t("run.cliAccountStaleSeatsOf", { provider: cliProviderLabel(provider), n })}
+          </div>
+        ))}
+      </div>
       {!isOwner && <div className="claude-account-note">{t("run.claudeAccountOwnerOnly")}</div>}
       {error !== null && <div className="status-service-error">{error || t("run.cliAccountFailed")}</div>}
       {menuShown &&
-        menu &&
+        gearMenu &&
         menuAccount &&
         createPortal(
           <>
             <div className="cli-acct-pop-overlay" onMouseDown={() => setMenu(null)} />
-            <div ref={popRef} className="cli-acct-pop" role="menu" aria-label={t("run.cliAccountSettings")} style={acctMenuPosition(menu.rect)}>
+            <div ref={popRef} className="cli-acct-pop" role="menu" aria-label={t("run.cliAccountSettings")} style={acctMenuPosition(gearMenu.rect)}>
               <div className="cli-acct-pop-head">
                 {menuTitle && <div className="cli-acct-pop-name">{menuTitle}</div>}
                 {menuEmail && <div className="cli-acct-pop-email">{menuEmail}</div>}
@@ -657,8 +716,45 @@ export function CliAccountsBlock({ accounts, isOwner, disabled, now }: { account
           </>,
           document.body,
         )}
+      {addShown &&
+        menu &&
+        createPortal(
+          <>
+            <div className="cli-acct-pop-overlay" onMouseDown={dismiss} />
+            <div ref={popRef} className="cli-acct-pop cli-acct-add-pop" role="menu" aria-label={t("run.cliAccountAddMenu")} style={acctMenuPosition(menu.rect)}>
+              <div className="cli-acct-pop-head">
+                <div className="cli-acct-pop-name">{t("run.cliAccountAddMenu")}</div>
+              </div>
+              {platforms.map(({ provider, unavailable }) => {
+                const off = unavailable !== undefined;
+                const reason = off ? unavailable || t("run.cliAccountUnavailable") : null;
+                return (
+                  <button
+                    key={provider}
+                    type="button"
+                    role="menuitem"
+                    className="cli-acct-pop-item cli-acct-add-item"
+                    data-provider={provider}
+                    disabled={off}
+                    title={reason ?? t("run.cliAccountAddFirst", { provider: cliProviderLabel(provider) })}
+                    onClick={() => pickPlatform(provider)}
+                  >
+                    <PlatformBadge provider={provider} />
+                    {reason !== null && <span className="cli-acct-add-reason">{reason}</span>}
+                  </button>
+                );
+              })}
+            </div>
+          </>,
+          document.body,
+        )}
     </>
   );
+}
+
+/** 行首平台徽标：平台名的小药丸（一家一个色调，panels.css `.cli-acct-badge`）。是文字，读屏读出来就是平台名。 */
+export function PlatformBadge({ provider }: { provider: CliAccountProvider }) {
+  return <span className={`cli-acct-badge ${provider}`}>{cliProviderLabel(provider)}</span>;
 }
 
 /** 超长显示名缩字号（**不打省略号**——Ethan 直接指令；昵称（邮箱）合并后行更长，阈值随之放宽）。 */

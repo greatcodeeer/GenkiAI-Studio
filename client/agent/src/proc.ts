@@ -62,6 +62,7 @@ import type { Logger } from "./log.js";
 import { findExecutable, PTY_DEFAULT_TERM, PTY_RELAY_SCRIPT, ptyDataFrame, ptyDeliveryTargets, ptyResizeFrame, ptySpec, resolvePtyRelay, wrapInRelay, type PtyRelay } from "./pty.js";
 import {
   hostToolKillIntent,
+  isEngineBin,
   KILL_ESCALATION_MS,
   planSpawn,
   readProcessTable,
@@ -87,6 +88,7 @@ import { unitLookupByOwner, type UnitLookup } from "./units.js";
 import { resolveRoot } from "./fs.js";
 import { reapLegacyOrphans, reapUnderRoot } from "./reap.js";
 import { seedWorkspaceTrust } from "./workspace-trust.js";
+import { geminiHomeOf, geminiWorkspaceRefusal } from "./gemini-seat-home.js";
 import { spawnInternal, type InternalChild, type InternalSpawnSpec } from "./internal-spawn.js";
 import { escalationTargets, signalTree, signalUserFor, type KillTree } from "./kill-tree.js";
 
@@ -932,11 +934,16 @@ export class ProcChannel implements Channel {
    */
   private planFor(f: ProcSpawnFrame): SpawnPlan {
     const env = this.opts.env ?? process.env;
-    const cmd = f.cmd === "claude" || f.cmd === "codex" ? resolveEngineBin(f.cmd) : f.cmd;
+    const cmd = isEngineBin(f.cmd) ? resolveEngineBin(f.cmd) : f.cmd;
+    // Gemini 席位：工作目录里有 `.gemini`（或上层有 `.gemini/.env`）就不起 —— CLI 会把它叠在席位设置之上（gemini-seat-home.ts）
+    if (basename(f.cmd) === "gemini") {
+      const refusal = geminiWorkspaceRefusal(f.cwd ?? process.cwd());
+      if (refusal) throw Object.assign(new Error(refusal), { code: "EPERM" });
+    }
     const base = withSeatTmpRoot(f.cmd, spawnBaseEnv(env, f.env), env);
     if (f.stdio === "pty" && !base["TERM"]) base["TERM"] = PTY_DEFAULT_TERM;
     const plan = planSpawn(
-      { ctx: { projectId: f.ctx.projectId }, cmd, args: f.args, cwd: f.cwd, env: base, secrets: f.secrets, account: seatAccountOf(f.tag) },
+      { ctx: { projectId: f.ctx.projectId }, cmd, args: f.args, cwd: f.cwd, env: base, secrets: f.secrets, account: seatAccountOf(f.tag), geminiHome: geminiHomeOf(f.tag) },
       seatHostFromEnv(env, this.opts.askUrl, this.opts.config.isolation),
       { unitOf: this.unitOf, allowed: this.probe, ...(this.opts.credentials ? { credentials: this.opts.credentials } : {}) },
     );

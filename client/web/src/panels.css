@@ -2117,7 +2117,7 @@ button.claude-account-switch .spinner {
   border-top: none;
 }
 /* 多账号注册表块（2026-08-20 三轮，Ethan 指定形态）：折叠行 = 状态点 + 昵称（邮箱）+ 7d 用量，
-   行尾齿轮图标展开邮箱/昵称 + 切换/编辑/删除；头部只剩图标 Add；登录走远端会话卡。 */
+   行尾齿轮图标展开邮箱/昵称 + 切换/编辑/删除；头部只剩图标 Add（弹平台菜单）；登录走远端会话卡。各平台的账号是一张表，行首是平台徽标。 */
 .cli-acct-section + .cli-acct-section {
   margin-top: 12px;
   padding-top: 10px;
@@ -2136,6 +2136,34 @@ button.claude-account-switch .spinner {
   font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
+}
+/* 合并账号列表行首的平台徽标：平台名的小药丸，一家一个色调（Claude 暖黄 / Codex 蓝 / Gemini 紫，取主题的 warn / info / violet），
+   定宽让后面的状态灯与名字对齐。字色往正文色混一点：两个主题里小字都读得清。 */
+.cli-acct-badge {
+  --badge-tint: var(--text-3);
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 52px;
+  padding: 1px 0;
+  border-radius: var(--r-full);
+  background: color-mix(in srgb, var(--badge-tint) 14%, transparent);
+  color: color-mix(in srgb, var(--badge-tint) 78%, var(--text));
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+.cli-acct-badge.claude {
+  --badge-tint: var(--warn);
+}
+.cli-acct-badge.codex {
+  --badge-tint: var(--info);
+}
+.cli-acct-badge.gemini {
+  --badge-tint: var(--violet);
 }
 button.cli-acct-iconbtn {
   flex: 0 0 auto;
@@ -2584,6 +2612,18 @@ button.cli-acct-pop-item.danger {
 button.cli-acct-pop-item:disabled {
   opacity: 0.45;
   cursor: default;
+}
+/* Add 的平台菜单：一项 = 平台徽标（+ 用不了时的原因，整项置灰） */
+button.cli-acct-pop-item.cli-acct-add-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cli-acct-add-reason {
+  min-width: 0;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  overflow-wrap: anywhere;
 }
 .cli-acct-field {
   display: flex;

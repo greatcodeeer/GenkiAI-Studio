@@ -112,6 +112,11 @@ export interface NodeAdminInvite {
   expiresAt?: number | null;
 }
 
+export interface NodeAdminCliProvider {
+  active: string;
+  accounts: Array<{ id: string; label: string; email: string | null; exists: boolean; loggedIn: boolean | null }>;
+}
+
 export interface NodeAdminStatus {
   build: { version: string; sha: string; publishedAt: number | null };
   uptimeMs: number;
@@ -120,7 +125,8 @@ export interface NodeAdminStatus {
   memory: { url: string | null; health: { ok: boolean; status: number | null; at: number; detail: string | null } | null };
   cloak: { host: string; port: number };
   agent: { machineId: string; state: string; since: number | null; neverConnected: boolean } | null;
-  cli: Record<"claude" | "codex", { active: string; accounts: Array<{ id: string; label: string; email: string | null; exists: boolean; loggedIn: boolean | null }> }>;
+  /** `gemini` 只有认得 Gemini 的服务端才带。 */
+  cli: Record<"claude" | "codex", NodeAdminCliProvider> & { gemini?: NodeAdminCliProvider };
   backup: BackupManifest | null;
   users: NodeAdminUser[];
   invites: NodeAdminInvite[];

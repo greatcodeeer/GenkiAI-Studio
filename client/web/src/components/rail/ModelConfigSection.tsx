@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { api, refreshMeta, useToastStore, CUSTOM_EFFORT_MAX, CUSTOM_ENDPOINT_MAX, CUSTOM_NAME_MAX, MODEL_ID_PATTERN, customEffortError, customEndpointError, normalizeModelEntry, sameProviderConfig } from "@genkiai-studio/shared";
-import type { CatalogProvider, CustomEndpointConfig, CustomEndpointTestResult, ModelListEntry, ModelProvider, ProviderModelConfig, SpaceModelConfigView } from "@genkiai-studio/shared";
+import { api, refreshMeta, useToastStore, assistantPinFor, cliProviderLabel, effortForModel, effortLabel, effortsFor, mergeModelCatalog, modelLabel, modelsFor, CUSTOM_EFFORT_MAX, CUSTOM_ENDPOINT_MAX, CUSTOM_NAME_MAX, MODEL_CATALOG, MODEL_ID_PATTERN, customEffortError, customEndpointError, normalizeModelEntry, sameProviderConfig } from "@genkiai-studio/shared";
+import type { AssistantModelInput, AssistantModelSetting, CatalogProvider, CustomEndpointConfig, CustomEndpointTestResult, ModelListEntry, ModelOption, ModelProvider, ProviderModelConfig, SpaceModelConfigInput, SpaceModelConfigView } from "@genkiai-studio/shared";
+import { SelectField } from "../common/SelectField.js";
 import { t } from "../../i18n.js";
 
 /**
@@ -22,6 +23,10 @@ import { t } from "../../i18n.js";
  * key 只往上走一次，回来的视图只有 `hasKey`；已存端点回传服务端铸的 `id`，key 才对得上。保存成功后 `refreshMeta()`：
  * 项目设置页的模型选择即刻换新名单。
  * 被出厂目录遮住的自建 id（升级后撞车，保存时撞不出来）：服务端 `view.shadowed` 下发，chip 标 shadowed + 卡上一条红字提示改名 / 删除（review#2 @ ee8d3214 nit）。
+ *
+ * Gemini 卡紧跟 Codex 卡：只有 model 名单，没有 effort 行（Gemini CLI 不收 effort）。自建卡之后是 **Assistant 块**：模型下拉
+ * （草稿目录的 `modelsFor("staff")`，第一项「Release default」= `assistant: null`）+ 该模型的 effort 下拉（没有档位不画），
+ * 与名单同一次 Save。服务端视图没有 `gemini` / `assistant`（旧服务端）⇒ 这两块不画、保存不发，存的值不动。
  */
 
 type CustomDraft = ProviderModelConfig & {
@@ -35,27 +40,97 @@ type CustomDraft = ProviderModelConfig & {
   apiKey: string;
   clearKey: boolean;
 };
+/** `gemini` / `assistant` 只在服务端视图带了它们时才有（旧服务端没有这两个键 ⇒ 不画 Gemini 卡和 Assistant 块，保存也不发）。
+ *  `assistant: null` = 跟随出厂默认。 */
 type Draft = {
   claude: ProviderModelConfig;
   codex: ProviderModelConfig;
+  gemini?: ProviderModelConfig;
   customs: CustomDraft[];
+  assistant?: AssistantModelInput | null;
 };
+type ListProvider = CatalogProvider;
 /** 名单操作的目标：目录 provider 或某张自建卡（按行键） */
-type Target = CatalogProvider | { custom: string };
+type Target = ListProvider | { custom: string };
 
 let newSeq = 0;
 const clone = (c: ProviderModelConfig): ProviderModelConfig => ({ models: c.models.map((m) => ({ ...m })), efforts: [...c.efforts] });
 const customDraftOf = (c: CustomEndpointConfig): CustomDraft => ({ key: c.id, id: c.id, name: c.name, endpoint: c.endpoint, hasKey: c.hasKey, ...clone(c), apiKey: "", clearKey: false });
 // 新自建卡一档 effort 都不预选（Ethan：不要默认 low 那一排）；空名单也能保存 = 席位不传 --effort
 const newCustomDraft = (): CustomDraft => ({ key: `new-${++newSeq}`, id: null, name: "", endpoint: "", hasKey: false, models: [], efforts: [], apiKey: "", clearKey: false });
-const draftOf = (v: SpaceModelConfigView): Draft => ({ claude: clone(v.claude), codex: clone(v.codex), customs: v.customs.map(customDraftOf) });
+// 旧服务端的视图没有 gemini / assistant：类型说它们恒在，这里按可缺席读
+const viewGemini = (v: SpaceModelConfigView): ProviderModelConfig | undefined => (v as Partial<SpaceModelConfigView>).gemini ?? undefined;
+const viewAssistant = (v: SpaceModelConfigView): AssistantModelSetting | undefined => (v as Partial<SpaceModelConfigView>).assistant ?? undefined;
+const assistantDraftOf = (a: AssistantModelSetting): AssistantModelInput | null => (a.custom ? { model: a.model, effort: a.effort } : null);
+const draftOf = (v: SpaceModelConfigView): Draft => {
+  const gemini = viewGemini(v);
+  const assistant = viewAssistant(v);
+  return {
+    claude: clone(v.claude),
+    codex: clone(v.codex),
+    ...(gemini ? { gemini: clone(gemini) } : {}),
+    customs: v.customs.map(customDraftOf),
+    ...(assistant ? { assistant: assistantDraftOf(assistant) } : {}),
+  };
+};
+const sameAssistant = (a: AssistantModelInput | null, b: AssistantModelInput | null) => (a === null || b === null ? a === b : a.model === b.model && a.effort === b.effort);
+/** 草稿对应的目录（只算目录 provider 的名单；Assistant 只从 Claude 里挑，自建端点不进来）：Assistant 的模型 / effort 选项从这里读，
+ *  名单或 effort 一改，选项当场跟着变。与服务端 `currentCatalog()` 同一个合并函数、同一条存法：与出厂一致的名单存成 null
+ *  （= 各模型用出厂自己的档位，例如 Sonnet 只有 high），改过的名单整份套到该 provider 的每个模型上。 */
+const draftCatalog = (d: Draft, v: SpaceModelConfigView): ModelOption[] => {
+  const stored = (p: CatalogProvider): ProviderModelConfig | null => {
+    const list = d[p];
+    if (!list) return null;
+    const shipped = (v.defaults as Partial<SpaceModelConfigView["defaults"]>)[p];
+    return shipped && sameLists(list, shipped) ? null : list;
+  };
+  return mergeModelCatalog({ claude: stored("claude"), codex: stored("codex"), gemini: stored("gemini"), customs: [] }, MODEL_CATALOG, v.pinned);
+};
+/** 一次保存要发的整份。`gemini` / `assistant` 只在服务端视图带了它们、且管理员这次改了它们时发（缺席 = 服务端原样保留）：
+ *  没改的 Assistant 不回传 —— 跟随出厂默认（`custom:false`）时回传视图里的那一对会把出厂默认存成自选；自选没动时回传会把
+ *  「删了它用的模型」从 `pinned_model` 变成 `bad_assistant_model`。旧服务端 ⇒ 都不发，存的值不动。 */
+export function modelConfigPayload(draft: Draft, view: SpaceModelConfigView): SpaceModelConfigInput {
+  const gemini = viewGemini(view);
+  const assistant = viewAssistant(view);
+  return {
+    claude: draft.claude,
+    codex: draft.codex,
+    ...(gemini && draft.gemini && !sameLists(draft.gemini, gemini) ? { gemini: draft.gemini } : {}),
+    customs: draft.customs.map((c) => ({
+      ...(c.id ? { id: c.id } : {}),
+      name: c.name.trim(),
+      endpoint: c.endpoint.trim(),
+      models: c.models,
+      efforts: c.efforts,
+      ...(c.clearKey ? { apiKey: null } : c.apiKey.trim() ? { apiKey: c.apiKey.trim() } : {}),
+    })),
+    ...(assistant && draft.assistant !== undefined && !sameAssistant(draft.assistant, assistantDraftOf(assistant)) ? { assistant: draft.assistant } : {}),
+  };
+}
+/** 草稿与视图是否不同（Save 键亮不亮）。 */
+export function modelConfigDirty(draft: Draft, view: SpaceModelConfigView): boolean {
+  const gemini = viewGemini(view);
+  const assistant = viewAssistant(view);
+  return (
+    !!view.providerCorrections?.length ||
+    !sameLists(draft.claude, view.claude) ||
+    !sameLists(draft.codex, view.codex) ||
+    (!!gemini && !!draft.gemini && !sameLists(draft.gemini, gemini)) ||
+    draft.customs.length !== view.customs.length ||
+    draft.customs.some((c, i) => !sameCustom(c, view.customs[i])) ||
+    (!!assistant && !sameAssistant(draft.assistant ?? null, assistantDraftOf(assistant)))
+  );
+}
+export { draftOf as modelConfigDraftOf };
+export type { Draft as ModelConfigDraft };
 const sameLists = (a: ProviderModelConfig, b: ProviderModelConfig) => sameProviderConfig(a, b);
 const sameCustom = (d: CustomDraft, v: CustomEndpointConfig | undefined) =>
   !!v && d.id === v.id && d.name.trim() === v.name && d.endpoint.trim() === v.endpoint && sameLists(d, v) && d.apiKey.trim() === "" && !d.clearKey;
 const providerOf = (target: Target): ModelProvider => (typeof target === "string" ? target : "custom");
-const listsOf = (d: Draft, target: Target): ProviderModelConfig => (typeof target === "string" ? d[target] : (d.customs.find((c) => c.key === target.custom) ?? { models: [], efforts: [] }));
+const EMPTY_LISTS: ProviderModelConfig = { models: [], efforts: [] };
+const listsOf = (d: Draft, target: Target): ProviderModelConfig => (typeof target === "string" ? (d[target] ?? EMPTY_LISTS) : (d.customs.find((c) => c.key === target.custom) ?? EMPTY_LISTS));
 const patchLists = (d: Draft, target: Target, next: Partial<ProviderModelConfig>): Draft =>
-  typeof target === "string" ? { ...d, [target]: { ...d[target], ...next } } : { ...d, customs: d.customs.map((c) => (c.key === target.custom ? { ...c, ...next } : c)) };
+  typeof target === "string" ? { ...d, [target]: { ...(d[target] ?? EMPTY_LISTS), ...next } } : { ...d, customs: d.customs.map((c) => (c.key === target.custom ? { ...c, ...next } : c)) };
 
 export function ModelConfigSection({ view, onSaved }: { view: SpaceModelConfigView; onSaved: (models: SpaceModelConfigView) => void }) {
   const [draft, setDraft] = useState<Draft>(() => draftOf(view));
@@ -64,12 +139,7 @@ export function ModelConfigSection({ view, onSaved }: { view: SpaceModelConfigVi
   // 服务端视图换了（保存回执 / 重新加载）⇒ 草稿跟着重置
   useEffect(() => setDraft(draftOf(view)), [view]);
 
-  const dirty =
-    !!view.providerCorrections?.length ||
-    !sameLists(draft.claude, view.claude) ||
-    !sameLists(draft.codex, view.codex) ||
-    draft.customs.length !== view.customs.length ||
-    draft.customs.some((c, i) => !sameCustom(c, view.customs[i]));
+  const dirty = modelConfigDirty(draft, view);
   const endpointErrors = new Map(draft.customs.map((c) => [c.key, customEndpointError(c.endpoint)] as const));
   const anyEndpointError = [...endpointErrors.values()].some(Boolean);
 
@@ -90,7 +160,7 @@ export function ModelConfigSection({ view, onSaved }: { view: SpaceModelConfigVi
     return seq;
   };
 
-  const allIds = (): Set<string> => new Set([...draft.claude.models, ...draft.codex.models, ...draft.customs.flatMap((c) => c.models)].map((m) => m.id));
+  const allIds = (): Set<string> => new Set([...draft.claude.models, ...draft.codex.models, ...(draft.gemini?.models ?? []), ...draft.customs.flatMap((c) => c.models)].map((m) => m.id));
 
   /** 加一条 model id：格式 / 重复（全 Space，含别的自建卡）在这里就拦（服务端还会再校一遍） */
   const addModel = (target: Target, raw: string): boolean => {
@@ -179,18 +249,7 @@ export function ModelConfigSection({ view, onSaved }: { view: SpaceModelConfigVi
   const save = async () => {
     setSaving(true);
     try {
-      const r = await api.saveSpaceModelConfig({
-        claude: draft.claude,
-        codex: draft.codex,
-        customs: draft.customs.map((c) => ({
-          ...(c.id ? { id: c.id } : {}),
-          name: c.name.trim(),
-          endpoint: c.endpoint.trim(),
-          models: c.models,
-          efforts: c.efforts,
-          ...(c.clearKey ? { apiKey: null } : c.apiKey.trim() ? { apiKey: c.apiKey.trim() } : {}),
-        })),
-      });
+      const r = await api.saveSpaceModelConfig(modelConfigPayload(draft, view));
       onSaved(r.models);
       // 项目设置页读的是 ServerMeta.modelCatalog ⇒ 立刻刷一遍，新名单不用等下次打开
       void refreshMeta();
@@ -233,8 +292,8 @@ export function ModelConfigSection({ view, onSaved }: { view: SpaceModelConfigVi
             ))}
             <ChipInput placeholder={t("models.add")} disabled={saving} onAdd={(v) => addModel(target, v)} testId={`${testId}-add`} />
           </div>
-          <span className="space-model-label">{t("models.efforts")}</span>
-          <div className="space-chips">
+          {provider === "gemini" ? null : <span className="space-model-label">{t("models.efforts")}</span>}
+          {provider === "gemini" ? null : <div className="space-chips">
             {provider === "custom" ? (
               // 自建卡：手输的自由值，跟 model id 一样是 chip + 输入框（没有预设排）
               <>
@@ -254,14 +313,62 @@ export function ModelConfigSection({ view, onSaved }: { view: SpaceModelConfigVi
                 </button>
               ))
             )}
-          </div>
+          </div>}
         </div>
       </div>
     );
   };
 
   /** 目录卡卡头右侧：与出厂一致 ⇒ 「Catalog」标签；改过 ⇒ 什么都不挂（Reset to catalog 已去掉） */
-  const catalogTail = (provider: CatalogProvider) => (sameLists(draft[provider], view.defaults[provider]) ? <span className="cli-acct-tag">{t("models.follows")}</span> : null);
+  const catalogTail = (provider: ListProvider) => {
+    const shipped = (view.defaults as Partial<SpaceModelConfigView["defaults"]>)[provider];
+    return shipped && sameLists(listsOf(draft, provider), shipped) ? <span className="cli-acct-tag">{t("models.follows")}</span> : null;
+  };
+
+  /** Assistant 块：模型从草稿目录的 `modelsFor("staff")` 里挑（第一项「Release default」= null），effort 是那个模型的档位（没有档位就不画）。 */
+  const assistantBlock = () => {
+    const catalog = draftCatalog(draft, view);
+    const staff = modelsFor("staff", catalog);
+    const chosen = draft.assistant ?? null;
+    // 出厂默认按出厂目录解析（与 shared assistantEffortFor 无 assistantEffort 时同一口径）
+    const release = assistantPinFor(MODEL_CATALOG);
+    const releaseLabel = release.effort ? `${release.label} · ${effortLabel(release.effort)}` : release.label;
+    const modelOptions = [{ id: "", label: t("models.assistantRelease", { model: releaseLabel }) }, ...staff.map((m) => ({ id: m.id, label: m.label }))];
+    const efforts = chosen ? effortsFor(chosen.model, catalog) : [];
+    const pickModel = (id: string) =>
+      setDraft((d) => ({ ...d, assistant: id ? { model: id, effort: effortForModel(id, d.assistant?.effort ?? release.effort, draftCatalog(d, view)) } : null }));
+    return (
+      <div className="space-model-card" data-testid="space-model-assistant">
+        <div className="space-model-head">
+          <div className="space-model-title">
+            <span className="cli-acct-provider">{t("models.assistant")}</span>
+            <span className="space-model-sub">{t("models.assistantHint")}</span>
+          </div>
+        </div>
+        <div className="space-model-grid">
+          <span className="space-model-label">{t("models.assistantModel")}</span>
+          <div className="space-model-field">
+            <SelectField label={t("models.assistantModel")} value={chosen?.model ?? ""} options={chosen && !staff.some((m) => m.id === chosen.model) ? [...modelOptions, { id: chosen.model, label: modelLabel(chosen.model, catalog) }] : modelOptions} disabled={saving} onChange={pickModel} testId="space-model-assistant-model" />
+          </div>
+          {chosen && efforts.length > 0 ? (
+            <>
+              <span className="space-model-label">{t("models.efforts")}</span>
+              <div className="space-model-field">
+                <SelectField
+                  label={t("models.assistantEffort")}
+                  value={chosen.effort}
+                  options={efforts.map((e) => ({ id: e, label: effortLabel(e) }))}
+                  disabled={saving}
+                  onChange={(effort) => setDraft((d) => (d.assistant ? { ...d, assistant: { ...d.assistant, effort } } : d))}
+                  testId="space-model-assistant-effort"
+                />
+              </div>
+            </>
+          ) : null}
+        </div>
+      </div>
+    );
+  };
 
   const customCard = (c: CustomDraft, i: number) => {
     const testId = `space-model-custom-${i}`;
@@ -351,12 +458,13 @@ export function ModelConfigSection({ view, onSaved }: { view: SpaceModelConfigVi
       </div>
       {view.providerCorrections?.map(({ id, from, to }) => (
         <p className="status-service-hint" key={id}>
-          {t("models.providerMoved", { id, from: from === "claude" ? "Claude" : "Codex", to: to === "claude" ? "Claude" : "Codex" })}
+          {t("models.providerMoved", { id, from: cliProviderLabel(from), to: cliProviderLabel(to) })}
         </p>
       ))}
       <div className="space-model-cards">
         {card({ target: "claude", title: "Claude", sub: t("models.claudeSub"), testId: "space-model-claude", tail: catalogTail("claude") })}
         {card({ target: "codex", title: "Codex", sub: t("models.codexSub"), testId: "space-model-codex", tail: catalogTail("codex") })}
+        {draft.gemini ? card({ target: "gemini", title: "Gemini", sub: t("models.geminiSub"), testId: "space-model-gemini", tail: catalogTail("gemini") }) : null}
         {draft.customs.map(customCard)}
         <div className="space-model-add-row">
           <button type="button" className="ghost-btn" disabled={saving || atMax} data-testid="space-model-custom-new" onClick={addCustom}>
@@ -364,6 +472,7 @@ export function ModelConfigSection({ view, onSaved }: { view: SpaceModelConfigVi
           </button>
           <span className="space-model-note">{atMax ? t("models.customMax", { n: CUSTOM_ENDPOINT_MAX }) : t("models.customHint", { n: CUSTOM_ENDPOINT_MAX })}</span>
         </div>
+        {draft.assistant !== undefined ? assistantBlock() : null}
       </div>
       <div className="status-service tenant-push space-model-foot">
         <div className="status-service-copy">

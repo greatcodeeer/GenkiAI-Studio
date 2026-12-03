@@ -440,9 +440,9 @@ export class AutoRunOrchestrator {
    * 就是两个真相。`phaseTurn` 收到异常时来问这张便签：本轮期间有过额度拒绝吗。
    */
   noteUsageLimit(event: UsageLimitEvent): void {
-    // audit @ 2deeb563 F2 · 只认 claude / codex 两家的额度便签（fail closed）：自建端点在传输层就不上报（usageProvider=null），
-    // 万一别的调用点把认不出的 provider 送进来，这里也不能拿它去切账号 / 重启服务。
-    if (event.provider !== "claude" && event.provider !== "codex") {
+    // audit @ 2deeb563 F2 · 只认 claude / codex / gemini 三家的额度便签（fail closed）：自建端点在传输层就不上报（usageProvider=null），
+    // 万一别的调用点把认不出的 provider 送进来，这里也不能拿它去切账号 / 重启服务。gemini 的便签照收：quota-heal 不给它换人，run 走「没有候选」那一支停下等人续跑。
+    if (event.provider !== "claude" && event.provider !== "codex" && event.provider !== "gemini") {
       log.warn("usage limit event with unknown provider — ignored", { provider: event.provider, series: event.series });
       return;
     }
@@ -570,13 +570,15 @@ export class AutoRunOrchestrator {
       : lastSwitch.ok
         ? `Auto-Run switched this Space's ${lastSwitch.provider} account for this project moments ago, so it did not switch again`
         : `Auto-Run tried to switch this Space's ${lastSwitch.provider} account for this project moments ago and that failed, so it did not try again`;
+    // gemini 没有候选不是因为别的账号也满了：它的账号没有额度读数，quota-heal 从不给它换人
+    const noCandidate = event.provider === "gemini" ? "Gemini accounts are not switched automatically" : "no other account has headroom";
     const note = switchThrottled
       ? (when
           ? `Quota exhausted on ${event.provider} (${event.series}) while running "${record.name}" (project ${projectId}). ${recent} — to avoid rapid account churn it is parked until ${when}, then resumes by itself.`
           : `Quota exhausted on ${event.provider} (${event.series}) while running "${record.name}" (project ${projectId}). ${recent} to avoid rapid account churn. The reset time is unknown, so Auto-Run stays parked — press Continue when the quota is back.`)
       : (when
-          ? `Quota exhausted on ${event.provider} (${event.series}) and no other account has headroom — Auto-Run is parked until ${when}, then resumes by itself.`
-          : `Quota exhausted on ${event.provider} (${event.series}) and no other account has headroom. The reset time is unknown, so Auto-Run stays parked — press Continue when the quota is back.`);
+          ? `Quota exhausted on ${event.provider} (${event.series}) and ${noCandidate} — Auto-Run is parked until ${when}, then resumes by itself.`
+          : `Quota exhausted on ${event.provider} (${event.series}) and ${noCandidate}. The reset time is unknown, so Auto-Run stays parked — press Continue when the quota is back.`);
     this.noteOnCurrentItem(projectId, note);
     this.say(projectId, note, { tone: "paused", icon: "pause" });
     this.deps.notify?.(projectId, { body: note.slice(0, 160), tab: "control" });

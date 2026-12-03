@@ -75,10 +75,11 @@ import { resolveClaudeEffort } from "@genkiai-studio/shared/effort";
 import { platformSkillsDir, type StudioConfig } from "./config.js";
 import { claudeLoginCommand, currentClaudeConfigDir, isClaudeAccountId, readClaudeAccounts } from "./claude-account.js";
 import { codexLoginCommand, currentCodexHome, readCodexAccounts } from "./codex-account.js";
+import { currentGeminiDir, geminiAccountQuota, geminiLoginCommand, readGeminiAccounts } from "./gemini-account.js";
 import { cachedAccountsQuota, getAccountsQuota } from "./account-usage.js";
-import { manageCliAccount, staleSeats, switchCliAccount } from "./cli-credentials.js";
+import { manageCliAccount, providerUnavailable, staleSeats, switchCliAccount } from "./cli-credentials.js";
 import { cancelCliLogin, cliLoginViewOf, startCliLogin, submitCliLoginCode } from "./cli-login.js";
-import { ModelConfigError, currentCatalog, modelCatalogForMeta, modelConfig, type ModelConfigStore } from "./model-config.js";
+import { ModelConfigError, modelCatalogForMeta, modelConfig, selectableCatalog, type ModelConfigStore } from "./model-config.js";
 import { AiBillingError, type AiBilling } from "./ai-billing.js";
 import type { PhaseManager } from "./engine/phase.js";
 import type { StudioDb } from "./db.js";
@@ -1268,8 +1269,9 @@ export function createHttpHandler(deps: HttpDeps, opts: { slowMs?: number } = {}
           googleAuth: !!deps.cfg.google,
           devLogin: deps.cfg.devLogin,
           engine: deps.cfg.engine,
-          // 2026-09-22 · 活目录：出厂 ⊕ Space model configuration（管理员保存后客户端 refreshMeta 即见）
-          modelCatalog: modelCatalogForMeta(currentCatalog()),
+          // 2026-09-22 · 活目录：出厂 ⊕ Space model configuration（管理员保存后客户端 refreshMeta 即见）；
+          // 选择器只给这台机器跑得了的（`selectableCatalog`：接入端连着却不管 Gemini ⇒ 没有 Gemini 模型）
+          modelCatalog: modelCatalogForMeta(selectableCatalog()),
           defaultModel: deps.cfg.model,
           defaultEffort: deps.cfg.effort,
           planModel: deps.cfg.planModel,
@@ -1671,7 +1673,7 @@ export function createHttpHandler(deps: HttpDeps, opts: { slowMs?: number } = {}
           const tail = await pullAgentLogTail(tailReq);
           return tail.ok ? json(res, 200, tail.tail) : json(res, tail.status, { code: tail.code, message: tail.message });
         }
-        // ── 多账号注册表（claude + codex；2026-08-20）─────────────────────
+        // ── 多账号注册表（claude + codex + gemini；2026-08-20）─────────────────────
         if (path === "/api/cli-accounts" && req.method === "GET") {
           return json(res, 200, cliAccountsMeta(user.role === "owner"));
         }
@@ -1682,7 +1684,10 @@ export function createHttpHandler(deps: HttpDeps, opts: { slowMs?: number } = {}
           requireOwnerNow(deps, req, user); // 2026-10-30 自节点 review#3 · 读体的空当里被降级 / 票被收 ⇒ 不写
           const provider = body?.provider;
           const action = body?.action;
-          if (provider !== "claude" && provider !== "codex") return json(res, 400, { code: "bad_provider", message: "Unknown provider." });
+          if (provider !== "claude" && provider !== "codex" && provider !== "gemini") return json(res, 400, { code: "bad_provider", message: "Unknown provider." });
+          // 这一家在这台机器上用不了（gemini：接入端不管它）⇒ 当场拒，一帧都不发给接入端
+          const unavailable = providerUnavailable(provider);
+          if (unavailable) return json(res, 400, { code: "provider_unavailable", message: unavailable });
           if (action !== "add" && action !== "remove" && action !== "rename" && action !== "switch" && action !== "login" && action !== "login_code" && action !== "login_cancel") {
             return json(res, 400, { code: "bad_action", message: "Unknown action." });
           }
@@ -1690,7 +1695,7 @@ export function createHttpHandler(deps: HttpDeps, opts: { slowMs?: number } = {}
           const label = typeof body?.label === "string" ? body.label : undefined;
           const dir = typeof body?.dir === "string" ? body.dir : undefined;
           try {
-            // 远端登录三动作（2026-08-20）：login 起会话拿链接、login_code 贴回授权码（claude）、
+            // 远端登录三动作（2026-08-20）：login 起会话拿链接、login_code 贴回授权码（claude / gemini）、
             // login_cancel 杀会话。会话状态随 cliAccountsMeta 的每账号 `login` 字段带出。
             // 2-8 · 登录会话跑在工作机上（接入端起 CLI、读输出、落令牌），这里只转链接 / 授权码
             if (action === "login") {
@@ -1706,7 +1711,7 @@ export function createHttpHandler(deps: HttpDeps, opts: { slowMs?: number } = {}
               return json(res, 200, { ...cliAccountsMeta(true), restarting: false });
             }
             if (action === "switch") {
-              const before = provider === "claude" ? readClaudeAccounts() : readCodexAccounts();
+              const before = provider === "claude" ? readClaudeAccounts() : provider === "codex" ? readCodexAccounts() : readGeminiAccounts();
               if (!before.accounts.some((a) => a.id === id)) return json(res, 400, { code: "bad_account", message: "Unknown account." });
               if (before.active === id) return json(res, 200, { ...cliAccountsMeta(true), restarting: false });
               // W6（决议 40 ④）：切号不重启 —— 镜像当场改 + 凭据版本 +1，接入端改注册表；活流按版本重建。等接入端确认再回话。
@@ -2303,6 +2308,9 @@ export function createHttpHandler(deps: HttpDeps, opts: { slowMs?: number } = {}
           // （audit @ edfc7a7a F1）：引擎角色变了 ⇒ applySettingsChange 废活流（busy 的 defer 到轮末），只动 Chat ⇒ 只通告。
           // 这一步管的是 busy 流的 defer 与聊天里的通告；空闲流另有 ensureStream 的实参级守卫兜底（audit @ ee8d3214 R0：
           // 取流时比 --model/--effort，连「被继承的 effort 被裁掉、库行没变」这种 repair 报不出来的情形也会重建）。
+          // 同一份 PUT 还带 `gemini`（Gemini 名单）与 `assistant`（所有 Assistant 的 model + effort；null = 跟发布默认）两个可缺席的键：
+          // 缺席 = 已存的值不动（不认识它们的旧客户端只送 claude / codex / customs）。Assistant 设置不用在这里推给席位 ——
+          // 它进活目录，每只 Assistant 的指纹带着那一对 model / effort，下一轮起轮时自己重建（staff/seat.ts `staffSnapshot`）。
           if (path === "/api/space/models" && req.method === "PUT") {
             const store = deps.modelConfig ?? modelConfig();
             const body = await readJson(req);
@@ -3153,7 +3161,8 @@ export function createHttpHandler(deps: HttpDeps, opts: { slowMs?: number } = {}
           if (sub === "/settings" && req.method === "GET") {
             const stored = deps.db.getProjectMeta(record.id);
             const m = { ...stored, ...normalizeStoredProjectSettings(stored, deps.cfg) };
-            return json(res, 200, { ...projectDefaults(deps.cfg), ...m, modelCatalog: currentCatalog() });
+            // 选择器的名单 = 可选目录；项目已存的、这台机器跑不了的 model 照旧回在设置值里（客户端显示原 id，可换成可选的）
+            return json(res, 200, { ...projectDefaults(deps.cfg), ...m, modelCatalog: selectableCatalog() });
           }
           // 2026-09-29 · 项目设置弹窗的会话上下文行：别的项目不是活跃房、收不到 ctx 帧，开设置时按需拉（可见性闸在上面已过）
           if (sub === "/context" && req.method === "GET") {
@@ -3724,16 +3733,20 @@ function claudeAccountsMeta(viewerIsOwner: boolean): ClaudeAccountsMeta {
   return { active: state.active, effectiveConfigDir, accounts, staleSeats: staleSeats("claude") };
 }
 
-/** 多账号注册表视图（claude + codex，含每账号 quota 缓存）。PII 规矩沿用 T54：
+/** 多账号注册表视图（claude + codex + gemini，含每账号 quota 缓存）。PII 规矩沿用 T54：
  *  非 owner 只看得到"正在用"那个账号的邮箱，待机账号一律回落 label。
- *  quota 只读缓存并触发一次后台刷新 —— /api/meta 绝不等真采集（codex 首采 20s+）。 */
+ *  quota 只读缓存并触发一次后台刷新 —— /api/meta 绝不等真采集（codex 首采 20s+）。
+ *  gemini 没有额度读数（`geminiAccountQuota`）；接入端不管它时这一段是空名单 + `unavailable`（两端据它把「添加」置灰）。 */
 function cliAccountsMeta(viewerIsOwner: boolean): CliAccountsMeta {
   const claudeState = readClaudeAccounts();
   const codexState = readCodexAccounts();
+  const geminiState = readGeminiAccounts();
+  const geminiUnavailable = providerUnavailable("gemini");
   const quota = cachedAccountsQuota();
   void getAccountsQuota().catch(() => undefined);
   const effectiveClaude = currentClaudeConfigDir();
   const effectiveCodex = currentCodexHome();
+  const effectiveGemini = currentGeminiDir();
   const mask = (email: string | null, inUse: boolean): string | null => (viewerIsOwner || inUse ? email : null);
   return {
     updatedAt: quota?.fetchedAt ?? 0,
@@ -3781,6 +3794,31 @@ function cliAccountsMeta(viewerIsOwner: boolean): CliAccountsMeta {
           login: viewerIsOwner ? cliLoginViewOf("codex", a.id) : null,
         };
       }),
+    },
+    gemini: {
+      active: geminiState.active,
+      effectiveDir: effectiveGemini,
+      staleSeats: staleSeats("gemini"),
+      accounts: geminiState.accounts.map((a) => {
+        const inUse = !!effectiveGemini && a.dir === effectiveGemini;
+        return {
+          id: a.id,
+          label: a.label,
+          dir: a.dir,
+          exists: a.exists,
+          email: mask(a.email, inUse),
+          active: a.id === geminiState.active,
+          inUse,
+          hasToken: false,
+          tokenExpiresAt: null,
+          quota: geminiAccountQuota(a),
+          // 登录与否的证据只有接入端的 `loggedIn`（gemini 没有额度读数，邮箱可能读不到、非 owner 还看不到）；只有 gemini 行带这一格
+          signedIn: a.loggedIn,
+          loginCommand: geminiLoginCommand(a),
+          login: viewerIsOwner ? cliLoginViewOf("gemini", a.id) : null,
+        };
+      }),
+      ...(geminiUnavailable ? { unavailable: geminiUnavailable } : {}),
     },
   };
 }
@@ -4231,6 +4269,10 @@ function queueVouchRecorded(deps: HttpDeps, writer: { authoredBy?: string }, ite
  * Assistant 认 seatKey（`authSeat`：聊天席那把与语音查询席那把）。引擎 nonce 一律 403：引擎席的 MCP 服务没有带担保的写工具、从不来领，
  * 能拿它来领的只剩握着 GENKIAI_TURN_KEY 的辅助进程 —— 领到了就能让 genkiai-cron 写入带上担保。
  * 第一次领 ⇒ 200 `{ secret }`；同一把再领 ⇒ 409 `vouch_contested` 并记一行 WARN（两个进程在要同一只席位的凭据：这把键之后谁也用不了）。
+ * 键正被扣住 ⇒ 409 `vouch_held`，不记 WARN、不改表：Gemini CLI 一个进程把 settings 里的 MCP 服务起两次（ACP `initialize` 一次，
+ * bundle `gemini-WZWZZYPL.js:18743`；`session/new` / `session/load` 再一次，`18448` / `18536`），Gemini 席在握手答完之前扣住这把键，
+ * 进程配置那只服务凭标记自己不来领，起错了段来领的在 `open` 之前领到 `vouch_held`；会话配置那只在 `open` 之后领到秘密（vouch-credential.ts 文件头「扣住」）。
+ * 键已封口（`seal`）且没有条目 ⇒ 同样 409 `vouch_held`，message 改说这次席位租约的领取已经关上、这个进程拿不到担保凭据（文件头「封口」）。
  */
 async function handleInternalVouchClaim(deps: HttpDeps, req: IncomingMessage, res: ServerResponse, rid: string): Promise<void> {
   const body = (await readJson(req)) as Record<string, unknown> | null;
@@ -4243,6 +4285,15 @@ async function handleInternalVouchClaim(deps: HttpDeps, req: IncomingMessage, re
     return json(res, 403, { code: "stale_turn_key", message: "stale or missing GENKIAI_TURN_KEY — only a live seat process can claim its vouch credential" });
   }
   const claimed = vouchOf(deps).claim(turnKey);
+  if (!claimed.ok && claimed.code === "held") {
+    log.debug("vouch credential held", { scope });
+    return json(res, 409, {
+      code: "vouch_held",
+      message: claimed.sealed
+        ? "vouch enrollment for this seat lease has closed; this process gets no vouch credential"
+        : "this seat process is still starting; its ask-user server claims after the handshake",
+    });
+  }
   if (!claimed.ok) {
     log.warn("vouch credential contested", { scope, rid });
     return json(res, 409, {

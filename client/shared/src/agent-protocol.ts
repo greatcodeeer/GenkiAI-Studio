@@ -350,11 +350,11 @@ export interface ProcSignalFrame { t: "proc.signal"; ch: ChannelId; signal: stri
 /**
  * T309 · 常态的收掉来源（`proc.signal.intent` / Studio `KillSource` 的名字）：逐条 INFO 只会刷屏，**两端共用这一份**——Studio `kill-intent.ts`
  * 定自己那行 `kill intent` 的级别，接入端定 `agent.proc` 的 `kill intent`（`proc.ts`）与内部 spawn 的收尾行（`internal-spawn.ts`）。别处不许另抄一份。
- *  · 席位树杀 `seat_tree_kill` / `codex_tree_kill`：死者行（`session exited` 的 `killedBy`）本来就写得出是谁杀的；
+ *  · 席位树杀 `seat_tree_kill` / `codex_tree_kill` / `gemini_tree_kill`：死者行（`session exited` 的 `killedBy`）本来就写得出是谁杀的；
  *  · 额度探针的健康收尾 `usage_probe_settle`（T195）：每几分钟一次的周期动作。`usage_probe_timeout` / `usage_probe_failed` 是异常，不在这里。
  * 接入端的例外（照旧 INFO）：SIGKILL（含 5 s 升级那一刀）、`relaySkipped`、信号没送到（发完补一行带 errno）。
  */
-export const ROUTINE_KILL_INTENTS = ["seat_tree_kill", "codex_tree_kill", "usage_probe_settle"] as const;
+export const ROUTINE_KILL_INTENTS = ["seat_tree_kill", "codex_tree_kill", "gemini_tree_kill", "usage_probe_settle"] as const;
 export function isRoutineKillIntent(intent: string | null | undefined): boolean {
   return typeof intent === "string" && (ROUTINE_KILL_INTENTS as readonly string[]).includes(intent);
 }
@@ -395,7 +395,7 @@ export const PROC_TREE_MAX = 64;
  * 以席位身份起的二进制（按 basename 判）：接入端的起法（seat.ts）、Studio 的预判（engine/exec.ts）、root 侧 genkiai-seat-run 的白名单都是这一份。
  * genkiai-seat-run 是 python、import 不了 —— proc-smoke「对账·SEAT_BINARIES = genkiai-seat-run」与 relay host-hardening-static ② 逐字对拍。
  */
-export const SEAT_BINARIES: readonly string[] = ["claude", "codex", "npm", "npx", "pnpm", "yarn", "bun"];
+export const SEAT_BINARIES: readonly string[] = ["claude", "codex", "gemini", "npm", "npx", "pnpm", "yarn", "bun"];
 export function isSeatBinary(command: string): boolean {
   return SEAT_BINARIES.includes(command.slice(command.lastIndexOf("/") + 1));
 }
@@ -663,10 +663,15 @@ export interface UnitAccounts { users: UnitAccountUser[]; groups: UnitAccountGro
  * 额度数字。令牌原文、`auth.json` 内容、贴进去的一次性授权码一概不在任何帧里。
  * 为什么元数据可以过：Studio 要用它们画 Status 面板、判「这把令牌是不是换过了」（401 归属），这些都不能拿来调用模型。
  */
-export const ACCOUNT_PROVIDERS = ["claude", "codex"] as const;
+export const ACCOUNT_PROVIDERS = ["claude", "codex", "gemini"] as const;
 export type AccountProvider = (typeof ACCOUNT_PROVIDERS)[number];
 /** 账号通道的能力名（进 hello.agent.capabilities；每个接入端都声明，Studio 不按它设闸）。 */
 export const ACCOUNT_CAPABILITIES = ["account.list", "account.switch", "account.manage", "account.login", "account.usage", "account.probe", "account.locate-session"] as const;
+/**
+ * Gemini 账号的能力名（进 hello.agent.capabilities）：认得 Gemini 注册表与登录的接入端才声明（UID 隔离的机器上不声明）。
+ * Studio 按它设闸：带 `provider:"gemini"` 的帧只发给声明了它的接入端 —— 不认识的接入端过不了帧校验、整帧丢掉，请求只会干等到超时。
+ */
+export const ACCOUNT_GEMINI_CAPABILITY = "account.gemini";
 /** 账号 id 的形状（= 注册表的 id 判据；多账号化后是自由短串）。 */
 export const ACCOUNT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/i;
 /** 回执有界（S5）：每家账号数、标签、邮箱、目录、事件文本的上限。 */
@@ -690,7 +695,7 @@ export const ACCOUNT_PROBE_HEADERS: readonly string[] = ["5h", "7d", "7d_oi"].fl
 export interface AccountView {
   id: string;
   label: string;
-  /** claude = CLAUDE_CONFIG_DIR，codex = CODEX_HOME（工作机上的绝对路径）。 */
+  /** claude = CLAUDE_CONFIG_DIR，codex = CODEX_HOME，gemini = `<GEMINI_CLI_HOME>/.gemini`（工作机上的绝对路径）。 */
   dir: string;
   /**
    * `dir` 就是这台机器上的缺省目录（接入端家目录下的 `~/.claude` / `~/.codex`：席位不设 CLAUDE_CONFIG_DIR / CODEX_HOME，`.claude.json` 在家目录里）。
@@ -713,9 +718,11 @@ export interface AccountProviderView {
   revision: number;
   accounts: AccountView[];
 }
+/** `gemini` 只有声明了 `ACCOUNT_GEMINI_CAPABILITY` 的接入端才带。 */
 export interface AccountsView {
   claude: AccountProviderView;
   codex: AccountProviderView;
+  gemini?: AccountProviderView;
 }
 export interface AccountQuotaWindow {
   percent: number | null;
@@ -737,11 +744,13 @@ export interface AccountQuota {
   sevenDay: AccountQuotaWindow | null;
   fable: AccountQuotaWindow | null;
 }
-/** `account.usage` 的回执：文件凭据的 claude 账号与全部 codex 账号（令牌账号的行由 Studio 按席位读数 + 探测自己折）。 */
+/** `account.usage` 的回执：文件凭据的 claude 账号与全部 codex 账号（令牌账号的行由 Studio 按席位读数 + 探测自己折）。
+ *  `gemini` 可缺席；Gemini 账号没有额度读数，带了也是空表。 */
 export interface AccountUsage {
   fetchedAt: number;
   claude: Record<string, AccountQuota>;
   codex: Record<string, AccountQuota>;
+  gemini?: Record<string, AccountQuota>;
 }
 export type AccountLoginMode = "token" | "file";
 export type AccountLoginEventKind = "url" | "code" | "prompt" | "error" | "done";
@@ -923,7 +932,7 @@ for (const op of FS_OPS) SHAPES[`fs.${op}`] = { root: (v) => isStr(v) && FS_ROOT
 // 放在这里判会让坏帧被整帧丢掉、Studio 干等到超时；到了通道里才能回一个说得清的 EACCES / EINVAL，且一样到不了助手
 SHAPES["unit.admin"] = { op: (v) => v !== undefined, args: (v) => v !== undefined };
 // 2-8 · account 通道：Studio → 接入端的请求 / 通知逐字段验（接入端收到先过这里）；接入端 → Studio 只有 login-event 一种通知
-const isProvider: Check = (v) => v === "claude" || v === "codex";
+const isProvider: Check = (v) => (ACCOUNT_PROVIDERS as readonly unknown[]).includes(v);
 const isAccountId: Check = (v) => isStr(v) && ACCOUNT_ID_RE.test(v as string);
 const isAccountIdOrNull: Check = (v) => v === null || isAccountId(v);
 const strMax = (max: number): Check => (v) => isStr(v) && (v as string).length <= max;
@@ -1142,13 +1151,15 @@ function accountProviderViewOf(v: unknown): AccountProviderView | null {
   if (accounts.some((a) => a === null)) return null;
   return { active: p["active"] as string, revision: p["revision"] as number, accounts: accounts as AccountView[] };
 }
-/** `account.list` / 各种写操作回执里的 `providers`；形状不对 ⇒ null。 */
+/** `account.list` / 各种写操作回执里的 `providers`；形状不对 ⇒ null。claude 与 codex 必须在；`gemini` 缺席合法，带了就得形状对。 */
 export function accountsViewOf(reply: Record<string, unknown>): AccountsView | null {
   const providers = reply["providers"];
   if (!isObj(providers)) return null;
   const claude = accountProviderViewOf((providers as Record<string, unknown>)["claude"]);
   const codex = accountProviderViewOf((providers as Record<string, unknown>)["codex"]);
-  return claude && codex ? { claude, codex } : null;
+  const rawGemini = (providers as Record<string, unknown>)["gemini"];
+  const gemini = rawGemini === undefined ? undefined : accountProviderViewOf(rawGemini);
+  return claude && codex && gemini !== null ? { claude, codex, ...(gemini ? { gemini } : {}) } : null;
 }
 function quotaWindowOf(v: unknown): AccountQuotaWindow | null | undefined {
   if (v === null) return null;
@@ -1195,12 +1206,13 @@ function quotaMapOf(v: unknown): Record<string, AccountQuota> | null {
   }
   return out;
 }
-/** `account.usage` 回执 → 额度表；形状不对 ⇒ null。 */
+/** `account.usage` 回执 → 额度表；形状不对 ⇒ null。claude 与 codex 必须在；`gemini` 缺席合法，带了就得形状对。 */
 export function accountUsageOf(reply: Record<string, unknown>): AccountUsage | null {
   const claude = quotaMapOf(reply["claude"]);
   const codex = quotaMapOf(reply["codex"]);
-  if (!claude || !codex || !isNonNeg(reply["fetchedAt"])) return null;
-  return { fetchedAt: reply["fetchedAt"] as number, claude, codex };
+  const gemini = reply["gemini"] === undefined ? undefined : quotaMapOf(reply["gemini"]);
+  if (!claude || !codex || gemini === null || !isNonNeg(reply["fetchedAt"])) return null;
+  return { fetchedAt: reply["fetchedAt"] as number, claude, codex, ...(gemini ? { gemini } : {}) };
 }
 /** `account.login` 回执；形状不对 ⇒ null。 */
 export function accountLoginStartedOf(reply: Record<string, unknown>): AccountLoginStarted | null {

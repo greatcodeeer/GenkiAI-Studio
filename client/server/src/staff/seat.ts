@@ -36,7 +36,7 @@ import { buildChatSkillsContext } from "../engine/skills-context.js";
 import { bumpLibraryFolderRevision, libraryContextSection, libraryFolderRevision } from "../library/folder.js";
 import { domainRevision } from "../domains/index.js";
 import { pinSeatAccount, seatCredentialRevision } from "../cli-credentials.js";
-import { platformBillingRevision } from "../model-config.js";
+import { currentCatalog, platformBillingRevision } from "../model-config.js";
 import { libraryPolicy } from "../library/policy.js";
 import { unitScopeOf } from "../units/registry.js";
 import { attributeCliFailure } from "../failure-attribution.js";
@@ -83,6 +83,13 @@ const CUT_EXIT_WAIT_MS = 15_000;
 
 /** `staff turn cut` 那一行的 `partial`：被切的那一轮到此为止的产出去了哪里（判法见 `StaffSeat.cutOutcome` 与 `queryTurn`）。 */
 export type TurnCutOutcome = "delivered" | "kept" | "dropped" | "none" | "returned";
+
+/** 每只 Assistant 此刻跑的 model + effort：活目录的 staff 默认档与它的 effort（管理员在 Model configuration 里的 Assistant 设置，
+ *  没设就是发布默认）。不按席位选：不读 staff.model，也不读实例 cfg.effort；设置页只把这一对用小字标出来。 */
+function assistantPair(): { model: string; effort: string } {
+  const catalog = currentCatalog();
+  return { model: assistantModelFor(catalog), effort: assistantEffortFor(catalog) };
+}
 
 /** 两枚指纹（`staffFingerprint()` 的 JSON）之间翻了哪几格，格名按快照的键序。解析不了（不是这一版的指纹）⇒ `["fingerprint"]`。 */
 export function fingerprintChanged(prev: string, next: string): string[] {
@@ -554,8 +561,8 @@ export class StaffSeat {
    *  `by`（T357）：改配置的人的 userId，系统路径（默认名迁移）写 `"system"` —— 随 `disposeCause:"config"` 进这只进程的收尾行。 */
   applyConfig(next: Staff, by: string): void {
     // 2026-09-07：可见收窄（visibilityMode/visibleProjects）随共享 Staff 退役，Assistant 的可见集合动态跟随主人
-    // 2026-09-17 Ethan：模型钉死在 Studio 发布里（`assistantModelFor()` / `assistantEffortFor()`，不读 staff.model），
-    // 所以只有职责变了才需要关旧流。
+    // Assistant 的模型与 effort 不在席位行上（`assistantPair()`，不读 staff.model），它们变了由指纹在下一轮重建；
+    // 这里只有职责变了才需要关旧流。
     const rebuild = next.prompt !== this.staff.prompt;
     this.staff = next;
     const cause: StaffDispose = { disposeCause: "config", changed: ["prompt"], by };
@@ -804,11 +811,12 @@ export class StaffSeat {
    * 指纹不同 = 那条流是按旧 ACL 建的，新成员的话不能并进去，落回排队等下一轮重建。
    */
   private staffFingerprint(): string {
-    // T357 · 指纹 = 十二格命名快照的 JSON（键序固定）。重建时新旧两枚逐格比（`fingerprintChanged`），收尾行读得出翻了哪一格
+    // T357 · 指纹 = 十三格命名快照的 JSON（键序固定）。重建时新旧两枚逐格比（`fingerprintChanged`），收尾行读得出翻了哪一格
     return JSON.stringify(this.staffSnapshot());
   }
 
-  /** 指纹的十二格，按名字：model / updatedAt / projects / lib / fld / sh / mem / dom / cred / bill / ulib / acl。 */
+  /** 指纹的十三格，按名字：model / effort / updatedAt / projects / lib / fld / sh / mem / dom / cred / bill / ulib / acl。
+   *  model / effort = `assistantPair()`：管理员在 Model configuration 里改了 Assistant 设置 ⇒ 两条流下一轮都重建。 */
   private staffSnapshot(): SeatSnapshot {
     // fingerprint 含**可见项目集合**：all 模式席位在 team 新建/删除项目后 allProjects 变化，
     // 必须重建 stream 重生成 settings —— 新项目在指纹重建前对席位敞开一轮（deny-only 是 fail-open 一轮；
@@ -831,7 +839,7 @@ export class StaffSeat {
     // 提示段的域清单才跟上。cred = 两家合计的凭据版本（W6：切号 / 重签 ⇒ 下一轮换新进程；audit @ a1cb56f7 #4：staff 席位也带活跃 codex 账号的 CODEX_HOME，切 codex 的号同样重建）。查询流（ensureQueryStream）用的也是这一枚。
     // bill = 计费段的版本（2026-10-25）：owner 切了平台额度 / 订阅、换了 key ⇒ 下一轮换新进程（旧进程的 ANTHROPIC_BASE_URL / 令牌停在 spawn 那一刻）
     return {
-      model: assistantModelFor(),
+      ...assistantPair(),
       updatedAt: this.staff.updatedAt,
       projects: projKey,
       lib: libraryPolicy().revision(),
@@ -839,7 +847,7 @@ export class StaffSeat {
       sh: shell,
       mem: memoryOn,
       dom: domainRevision(),
-      cred: seatCredentialRevision(),
+      cred: seatCredentialRevision("claude"),
       bill: platformBillingRevision(),
       ulib: unitLibraryKey(this.unit()),
       acl: this.aclSnapshotKey(all),
@@ -891,6 +899,8 @@ export class StaffSeat {
     await this.refreshDiskSnapshot();
     this.assertTurnWanted();
     const fp = this.staffFingerprint();
+    // 与指纹同一刻取：指纹里记的是哪一对 model / effort，这条流就按哪一对起
+    const assistant = assistantPair();
     const shell = staffShellMode(this.deps.cfg.xcodeRemote?.target ?? null);
     const memoryOn = this.memoryEnabled();
     // isAlive 守卫（2026-08-30 停止键批顺手治本）：被 cancel 杀掉/自己崩掉的流命中指纹也
@@ -954,10 +964,8 @@ export class StaffSeat {
       resumeSessionId,
       resumeOrigin: resumeSessionId ? origin : null,
       seatAccount: pin,
-      // 2026-09-17 Ethan：Assistant 不选模型 —— 目录的 staff 默认档 + high 钉在发布里，升级跟着 Studio 走
-      //（不读 staff.model、不读实例 cfg.effort）；设置页只把钉的是什么用小字标出来。
-      model: assistantModelFor(),
-      effort: assistantEffortFor(),
+      model: assistant.model,
+      effort: assistant.effort,
       // **席位的硬边界就在这两行**（rubric R1④）：bypass + 只有 deny 的 settings（2026-09-24 Ethan「白名单那套整个退役，
       // 先拉到和 project 席相同权限」）。与 domains/seat.ts 三席同款：deny 在 bypass 下照样生效（CLI 2.1.274 实测，
       // Read/Edit deny 连 Bash 里的 cat / sed 都拦），allow 在 bypass 下无意义。从前的 `bypassPermissions:false + acceptEdits +
@@ -1691,6 +1699,7 @@ export class StaffSeat {
     await this.refreshDiskSnapshot(); // 拆分 1-7：同 ensureStream
     // 与聊天流同一枚指纹（2-9：从前这里内联着逐字相同的第二份拼法，靠注释提醒「两份一起改」）
     const fp = this.staffFingerprint();
+    const assistant = assistantPair(); // 与指纹同一刻取（同 ensureStream）
     const cfg = this.deps.cfg;
     const shell = staffShellMode(cfg.xcodeRemote?.target ?? null);
     const memoryOn = this.memoryEnabled();
@@ -1722,8 +1731,8 @@ export class StaffSeat {
         "## 查询模式（本会话的规矩）",
         "这条会话只替主人的**语音通话**做查询：只读文件 / 搜索 / 列清单 / recall，把答案找出来就行。工具面与聊天流相同（权限层不再拦），但这里**约定不改任何东西**：不写文件、不 file item、不建项目、不动队列或定时任务、不 remember / forget、不 ask_user——主人正在通话，看不见也答不了。每次只回适合口头转述的两三句纯文本。",
       ].join("\n"),
-      model: assistantModelFor(),
-      effort: assistantEffortFor(),
+      model: assistant.model,
+      effort: assistant.effort,
       // 与聊天流同款：bypass + 同一份 deny-only settings（2026-09-24）
       bypassPermissions: true,
       allowMidTurnUserInput: false,

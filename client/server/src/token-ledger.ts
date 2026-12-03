@@ -19,7 +19,7 @@ import { createLogger } from "./log.js";
 
 const log = createLogger("token-ledger");
 
-export type LedgerProvider = "claude" | "codex";
+export type LedgerProvider = "claude" | "codex" | "gemini";
 /** 这一笔的钱从哪出：与 `AiBillingMode` 同名同义（platform = API KEY / subscription = 订阅账号）。 */
 export type LedgerChannel = "platform" | "subscription";
 
@@ -90,7 +90,7 @@ export function usageProjectRows(channel: LedgerChannel, now = Date.now(), days 
     return deps.db.tokenUsageSince(since, channel).slice(0, limit).map((r) => ({
       projectId: r.project_id,
       name: deps?.nameOf(r.project_id) ?? r.project_id,
-      provider: r.provider === "codex" ? "codex" : "claude",
+      provider: r.provider === "codex" || r.provider === "gemini" ? r.provider : "claude",
       inputTokens: r.input,
       outputTokens: r.output,
       turns: r.turns,

@@ -247,6 +247,8 @@ export class SeatJournal {
   /** 下一次落库要先清掉旧的轮内行（轮边界 / 这一轮刚变成不能重放）。 */
   private clearPending = false;
   private turn: JournalTurn | null;
+  /** 建账之后记下的宿主事实（`noteSessionFact`），落账时盖在 `init.tag` 之上。 */
+  private readonly sessionFacts: Record<string, unknown> = {};
   private timer: NodeJS.Timeout | null = null;
   private retryTimer: NodeJS.Timeout | null = null;
   private failures = 0;
@@ -403,6 +405,16 @@ export class SeatJournal {
     this.flush();
   }
 
+  /**
+   * 不随轮变、但建账之后才知道的宿主事实（例：Gemini CLI 在 `session/new` 的回答里报的实际模型）：并进 tag 顶层，当场落账。
+   * 值没变 ⇒ 不落。接回时持有方从 `seatTag` 读回、再放进接回那本账的 `tag`。
+   */
+  noteSessionFact(key: string, value: string | number | boolean | null): void {
+    if (this.closed || (this.sessionFacts[key] ?? this.init.tag[key]) === value) return;
+    this.sessionFacts[key] = value;
+    this.flush();
+  }
+
   /** 立刻落一次账（优雅收摊前：轮间已处理的行别等下一拍，免得下一个 Studio 接回时重放它们）。 */
   flushNow(): void {
     this.flush();
@@ -547,6 +559,7 @@ export class SeatJournal {
     const t = this.turn;
     return JSON.stringify({
       ...this.init.tag,
+      ...this.sessionFacts,
       ...(t
         ? {
             turn: {

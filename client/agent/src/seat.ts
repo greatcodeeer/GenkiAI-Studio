@@ -11,7 +11,7 @@
 import { execFile, execFileSync } from "node:child_process";
 import { userInfo } from "node:os";
 import { basename, isAbsolute, resolve } from "node:path";
-import { ACCOUNT_ID_RE, fixedSeatUser, isSeatBinary, parseUnitName, SEAT_BINARIES, UNIT_LOCAL_CACHE_BASE, UNIT_LOCAL_TMP_BASE, workloadUnitOf } from "@genkiai-studio/shared/agent-protocol";
+import { ACCOUNT_ID_RE, ACCOUNT_PROVIDERS, fixedSeatUser, isSeatBinary, parseUnitName, SEAT_BINARIES, UNIT_LOCAL_CACHE_BASE, UNIT_LOCAL_TMP_BASE, workloadUnitOf, type AccountProvider } from "@genkiai-studio/shared/agent-protocol";
 import type { UnitLookup } from "./units.js";
 
 // ─── 与 root 侧逐字相等的常量 ─────────────────────────────────────────────────
@@ -89,7 +89,7 @@ const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /**
  * 席位进程的环境是**白名单**（AI 席位 `env` 一句就读得到整份环境）：只有下面点名的键与 SEAT_ENV_ALLOW_FAMILY 的命名空间进得去，
- * 其余一律不传 —— 平台的 STUDIO_* / AWS_* / GOOGLE_* / APNS_*、`SUDO_*`（平台若经 sudo 起来，SUDO_COMMAND 是那条命令行原文，
+ * 其余一律不传 —— 平台的 STUDIO_* / AWS_* / GOOGLE_* / APNS_*（`GOOGLE_*` 不因 Gemini 放开：Gemini 席位只用绑定的 Google 账号登录）、`SUDO_*`（平台若经 sudo 起来，SUDO_COMMAND 是那条命令行原文，
  * mars 实测带着 OAuth 客户端密钥）、不认识的 `*_KEY`、pm2 的杂项。名单只写**不是平台凭据**的名字：平台新加一把密钥不用改这里，
  * 它默认就进不去（第 9 轮 T297：从前是平台凭据的黑名单，没点到名的 STUDIO_OPENAI_KEY / AWS_ACCESS_KEY_ID … 照进席位）。
  * 这是唯一一份：1-5 起单元文件助手由接入端起，1-3 起 Studio 不再以席位身份发信号。包守卫（scripts/lib/package-guard.mjs）
@@ -104,7 +104,7 @@ const SEAT_ENV_ALLOW: ReadonlySet<string> = new Set([
   "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "NODE_USE_ENV_PROXY", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
   // node / 包管理器 / 网页预览（web-preview-manager 给 dev server 的 PORT / HOST / NODE_ENV / FORCE_COLOR / BROWSER）
   "NODE_ENV", "NODE_OPTIONS", "NODE_PATH", "NODE_COMPILE_CACHE", "NODE_DISABLE_COMPILE_CACHE", "FORCE_COLOR", "NO_COLOR", "CI",
-  "PNPM_HOME", "COREPACK_HOME", "COREPACK_ENABLE_AUTO_PIN", "COREPACK_ENABLE_DOWNLOAD_PROMPT", "COREPACK_ENABLE_STRICT", "BROWSER", "PORT", "HOST",
+  "PNPM_HOME", "COREPACK_HOME", "COREPACK_ENABLE_AUTO_PIN", "COREPACK_ENABLE_DOWNLOAD_PROMPT", "COREPACK_ENABLE_STRICT", "BROWSER", "NO_BROWSER", "PORT", "HOST",
   // 工具链目录（子项目的构建要）
   "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "GOPATH", "GOROOT", "CARGO_HOME", "RUSTUP_HOME", "DEVELOPER_DIR", "PYENV_ROOT", "NVM_DIR",
   "VOLTA_HOME", "BUN_INSTALL",
@@ -120,14 +120,22 @@ const SEAT_ENV_ALLOW: ReadonlySet<string> = new Set([
   "CLOAK_TOKEN", "ANTHROPIC_AUTH_TOKEN",
   // 席位侧工具读的本机路径 / 端口（cloak-browser 的数据目录与 Studio 端口回落、租户机的 skills 根）：路径，不是凭据
   "STUDIO_DATA_DIR", "STUDIO_PORT", "STUDIO_SKILLS_ROOT",
+  // Gemini CLI：只点这三个名字（`GEMINI_*` 不整族放 —— GEMINI_CLI_CUSTOM_HEADERS / GEMINI_TELEMETRY_OTLP_HEADERS 是请求头里的凭据，GEMINI_SANDBOX
+  // 会把 CLI 重起进沙箱，GEMINI_CLI_SYSTEM_SETTINGS_PATH 的系统设置压过席位自己的设置）。它们都经这道筛子：Studio 起 Gemini 席位时在 env 增量里给
+  // GEMINI_CLI_TRUST_WORKSPACE；账号通道起登录 CLI 时给 GEMINI_CLI_HOME 与 GEMINI_FORCE_FILE_STORAGE（席位的这两个由凭据钩子在筛子之后定）。
+  "GEMINI_CLI_HOME", "GEMINI_CLI_TRUST_WORKSPACE", "GEMINI_FORCE_FILE_STORAGE",
 ]);
 /**
- * 整族放的命名空间：席位 CLI 与席位工具自己的配置（CLAUDE_CODE_TMPDIR、MCP_TOOL_TIMEOUT、git 选项压制的 GIT_CONFIG_*、CLOAK_* …）；
- * `MOCK_` / `SMOKE_` 是冒烟里假 claude / codex 的旋钮（client/server/bin/mock-*.mjs、冒烟自写的 shim；生产不设），新旋钮只用这两个前缀。
+ * 整族放的命名空间：席位 CLI 与席位工具自己的配置（CLAUDE_CODE_TMPDIR、MCP_TOOL_TIMEOUT、git 选项压制的 GIT_CONFIG_*、CLOAK_* …）。
+ * Gemini 不在族里：它要的几个名字在 SEAT_ENV_ALLOW 里逐个点名（见那里）。
+ * `MOCK_` / `SMOKE_` 是冒烟里假 claude / codex / gemini 的旋钮（client/server/bin/mock-*.mjs、冒烟自写的 shim；生产不设），新旋钮只用这两个前缀。
  */
 const SEAT_ENV_ALLOW_FAMILY = /^(?:LC|XDG|CLAUDE|ANTHROPIC|CODEX|MCP|DISABLE|GIT|CLOAK|MOCK|SMOKE)_/;
-/** 族里长得像凭据的名字不随族放（CLAUDE_CODE_OAUTH_TOKEN、ANTHROPIC_API_KEY、CODEX_API_KEY …）：账号令牌只经 withSeatCredentials 进。 */
-const SEAT_ENV_CREDENTIAL = /_(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?)$/;
+/**
+ * 族里长得像凭据的名字不随族放（CLAUDE_CODE_OAUTH_TOKEN、ANTHROPIC_API_KEY、CODEX_API_KEY …）：账号令牌只经 withSeatCredentials 进。
+ * `_HEADER` / `_HEADERS` 结尾的也算（ANTHROPIC_CUSTOM_HEADERS、MCP_AUTH_HEADERS 这类是请求头里的凭据）。
+ */
+const SEAT_ENV_CREDENTIAL = /_(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|HEADERS?)$/;
 
 /** 这个键能不能进席位进程的环境（seatEnv 的唯一判据）。 */
 function seatEnvAllowed(key: string): boolean {
@@ -179,7 +187,7 @@ export type SeatProbe = (user: string, bin: string, switchVar: string) => boolea
  * 缺席 / 形状不对 ⇒ null = 用注册表的活跃账号。
  */
 export interface SeatAccountRef {
-  provider: "claude" | "codex";
+  provider: AccountProvider;
   id: string;
 }
 /** `tag.account` → 账号引用（纯函数；形状不对当没给 —— tag 是 Studio 的元数据，接入端只认这一格）。 */
@@ -187,8 +195,8 @@ export function seatAccountOf(tag: Readonly<Record<string, unknown>> | null | un
   const raw = tag?.["account"];
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const { provider, id } = raw as Record<string, unknown>;
-  if ((provider !== "claude" && provider !== "codex") || typeof id !== "string" || !ACCOUNT_ID_RE.test(id)) return null;
-  return { provider, id };
+  if (!(ACCOUNT_PROVIDERS as readonly unknown[]).includes(provider) || typeof id !== "string" || !ACCOUNT_ID_RE.test(id)) return null;
+  return { provider: provider as AccountProvider, id };
 }
 /**
  * 凭据钩子给钩子的现场：用哪个账号、席位是单元身份（`unit`：CLI 家目录已由 unitEnvFor 钉在单元自己的目录，钩子只许给令牌）还是宿主身份
@@ -198,11 +206,13 @@ export interface SeatCredentialOpts {
   account: SeatAccountRef | null;
   scope: "host" | "unit";
   customEndpoint: boolean;
+  /** Gemini 席位家（`tag.geminiHome`，gemini-seat-home.ts `geminiHomeOf`）：只有 gemini 席位二进制带；没给 ⇒ 不设。 */
+  geminiHome?: string | null;
 }
 /**
  * W6 凭据钩子（模型账号，E11 —— 账号通道 2-8 装，account.ts `seatCredentials`）：返回要并进席位环境的键，值 `null` = 删掉这个键（缺省账号目录的
- * 语义是「身份变量不设」，并集表达不了删除）。没装 ⇒ env 不动。`bin` = 席位二进制（claude / codex），或宿主身份的 node 跑手（`node`：
- * 只定 CODEX_HOME，给它里面再起的 codex 用）。
+ * 语义是「身份变量不设」，并集表达不了删除）。没装 ⇒ env 不动。`bin` = 席位二进制（claude / codex / gemini），或宿主身份的 node 跑手（`node`：
+ * 只定 CODEX_HOME，给它里面再起的 codex 用）。钩子可以抛（带 code）：这一次不起，原因原样回给 Studio（指名的账号已不在、单元身份的 gemini 席位）。
  */
 export type SeatCredentials = (ctx: SeatCtx, bin: string, opts: SeatCredentialOpts) => Record<string, string | null> | null;
 
@@ -223,6 +233,8 @@ export interface SpawnInput {
   secrets: Readonly<Record<string, string>> | null;
   /** 2-8 · 这一次用哪个模型账号（`tag.account`，见 seatAccountOf）；缺席 ⇒ 注册表的活跃账号。 */
   account?: SeatAccountRef | null;
+  /** Gemini 席位家（`tag.geminiHome`）：凭据钩子把账号状态链进去、`GEMINI_CLI_HOME` 指它；缺席 ⇒ 账号家目录。 */
+  geminiHome?: string | null;
 }
 
 export interface SpawnPlan {
@@ -281,6 +293,19 @@ function execUserFrom(env: NodeJS.ProcessEnv): string | null {
 }
 
 /**
+ * 席位以接入端自己的身份跑吗：隔离关着、也没有（与接入端不同的）固定席位用户。Gemini 账号只在这样的机器上管（account.ts）：登录目录与席位家
+ * 由接入端以 0700 建，另一个用户进不去。固定席位用户的名字不合规 ⇒ 假（起席位时同一处判成 EPERM）。
+ */
+export function seatsRunAsAgent(env: NodeJS.ProcessEnv, isolation: boolean): boolean {
+  if (isolation) return false;
+  try {
+    return execUserFrom(env) === null;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 某个席位负载该以哪个 OS 用户跑（exec.ts `seatUserFor` + registry.ts `seatUserOf`）。**隔离开关是唯一的判据**（5-2 review，与 Studio 的
  * units/identity.ts 同一条：从前「没设 STUDIO_EXEC_USER ⇒ 一律 null」把它当成了第二个开关 —— 隔离开着、agent.env 漏写固定席位用户 ⇒ 每只席位都以接入端自己跑）：
  * - 开关关着 ⇒ 固定的 `STUDIO_EXEC_USER`；没设（母舰 / 开发态）⇒ null = 与接入端同一用户（切换前的行为逐字节不变）；
@@ -323,13 +348,13 @@ export function seatEnv(env: Readonly<Record<string, string>>, secrets?: Readonl
 
 /**
  * 单元用户的环境修正（决议 29 ④ / 40 ②）：平台的 HOME / XDG_CONFIG_HOME / CLI 家目录 / GENKIAI_ROOT / PM2_HOME 不带过去，
- * 缓存与临时区指到单元的本地目录，CLI 家目录钉在租户根 `units/<user>/{claude,codex}`。非单元用户（固定席位）原样。
+ * 缓存与临时区指到单元的本地目录，CLI 家目录钉在租户根 `units/<user>/{claude,codex}`（gemini 在单元里没有家目录：平台的 GEMINI_CLI_HOME 只摘掉）。非单元用户（固定席位）原样。
  * GENKIAI_TENANT_ROOT 缺席 ⇒ 抛（fail closed：不知道家目录在哪就不起，绝不退回平台目录）。
  */
 export function unitEnvFor(user: string, env: Readonly<Record<string, string>>, tenantRoot: string | null): Record<string, string> {
   if (!parseUnitName(user)) return { ...env };
   if (!tenantRoot) throw new SeatError("EPERM", `uid isolation: GENKIAI_TENANT_ROOT is not set — cannot place the CLI homes for ${user}`);
-  const { HOME: _home, XDG_CONFIG_HOME: _xdg, CLAUDE_CONFIG_DIR: _claude, CODEX_HOME: _codex, GENKIAI_ROOT: _root, PM2_HOME: _pm2, ...rest } = env;
+  const { HOME: _home, XDG_CONFIG_HOME: _xdg, CLAUDE_CONFIG_DIR: _claude, CODEX_HOME: _codex, GEMINI_CLI_HOME: _gemini, GENKIAI_ROOT: _root, PM2_HOME: _pm2, ...rest } = env;
   const tmp = `${UNIT_LOCAL_TMP_BASE}/${user}`;
   return {
     ...rest,
@@ -383,10 +408,11 @@ export function isCustomAnthropicEndpoint(baseUrl: string | undefined): boolean 
     return true;
   }
 }
-function withSeatCredentials(env: Record<string, string>, command: string, ctx: SeatCtx, hook: SeatCredentials | undefined, account: SeatAccountRef | null | undefined, scope: "host" | "unit"): Record<string, string> {
+function withSeatCredentials(env: Record<string, string>, command: string, ctx: SeatCtx, hook: SeatCredentials | undefined, account: SeatAccountRef | null | undefined, scope: "host" | "unit", geminiHome: string | null = null): Record<string, string> {
   if (!hook) return env;
   const customEndpoint = isCustomAnthropicEndpoint(env["ANTHROPIC_BASE_URL"]);
-  const extra = hook(ctx, basename(command), { account: account ?? null, scope, customEndpoint });
+  const bin = basename(command);
+  const extra = hook(ctx, bin, { account: account ?? null, scope, customEndpoint, ...(bin === "gemini" && geminiHome ? { geminiHome } : {}) });
   if (!extra) return env;
   const out = { ...env };
   for (const [k, v] of Object.entries(extra)) {
@@ -534,12 +560,12 @@ export function planSpawn(studioInput: SpawnInput, host: SeatHost, deps: SeatDep
     return sudoAsSeat(user, cmd, hardened, cwd, withAsk(unitEnvFor(user, env, host.tenantRoot), host), host, false);
   }
   if (!user) {
-    const env = isSeatBinary(cmd) ? withSeatCredentials(seatEnv(input.env, secrets), cmd, ctx, deps.credentials, input.account, "host") : { ...input.env, ...(secrets ?? {}) };
+    const env = isSeatBinary(cmd) ? withSeatCredentials(seatEnv(input.env, secrets), cmd, ctx, deps.credentials, input.account, "host", input.geminiHome ?? null) : { ...input.env, ...(secrets ?? {}) };
     return direct(cmd, [...args], cwd, withAsk(env, host));
   }
   // 单元身份：CLI 家目录已钉在单元自己的目录（unitEnvFor）⇒ 钩子只许给令牌（scope "unit"）；固定席位用户（非单元）照宿主身份定目录
   const scope = parseUnitName(user) ? "unit" : "host";
-  const env = withSeatCredentials(unitEnvFor(user, seatEnv(input.env, secrets), host.tenantRoot), cmd, ctx, deps.credentials, input.account, scope);
+  const env = withSeatCredentials(unitEnvFor(user, seatEnv(input.env, secrets), host.tenantRoot), cmd, ctx, deps.credentials, input.account, scope, input.geminiHome ?? null);
   return sudoAsSeat(user, cmd, args, cwd, withAsk(env, host), host, true);
 }
 
@@ -674,8 +700,15 @@ export function sudoersProbe(env: NodeJS.ProcessEnv = process.env): SeatProbe {
 
 const binCache = new Map<string, string>();
 
+/** 引擎二进制的裸名：Studio 与接入端自己都只说名字，路径按本机 PATH 解析。 */
+const ENGINE_BINS = ["claude", "codex", "gemini"] as const;
+export type EngineBin = (typeof ENGINE_BINS)[number];
+export function isEngineBin(cmd: string): cmd is EngineBin {
+  return (ENGINE_BINS as readonly string[]).includes(cmd);
+}
+
 /** 引擎二进制在**这台机器**上的路径（`which`，找不到回落裸名 —— PATH 可能在子进程里才对）。体检与 spawn 必须同解。 */
-export function resolveEngineBin(name: "claude" | "codex"): string {
+export function resolveEngineBin(name: EngineBin): string {
   const cached = binCache.get(name);
   if (cached) return cached;
   let bin: string = name;
