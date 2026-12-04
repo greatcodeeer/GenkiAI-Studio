@@ -459,7 +459,7 @@ export const VERIFY_SCRIPT_WHITELIST: readonly string[] = [
   "smoke:verify-parallel", // 宿主 Verify 与宿主 reviewer 管线并行起跑、机械关闸等两者、stop 同杀两者、跑完同树复用（假 CLI + 自证脚本）；十秒级、纯本机
   "smoke:review-minor-close", // 投票后只剩 minor ⇒ 宿主机械关闸、逐条写 AUDIT.md `## Carry-over`、不起引擎轮（假 reviewer 机器块 + 临时项目）；秒级、纯本机
   "smoke:review-evals-build", // 评测集 build.mjs：临时 git 仓里的 `audit @` / fix 提交切 recall / clean / missed 三类 case（只存 sha 与标签）；秒级、纯本机、不跑模型
-  "smoke:review-evals-fresh", // 评测守卫：evals/last-run.json 的 reviewHash 与 review 四个文件现算 sha256 不符 ⇒ 红（只读本仓文件）；秒级、纯本机、不跑模型
+  "smoke:review-evals-fresh", // 评测守卫：evals/last-run.json 的 reviewHash 与 review 五个文件现算 sha256 不符 ⇒ 红（只读本仓文件）；秒级、纯本机、不跑模型
   "smoke:risk-tier", // 风险分档纯函数 risk-tier.ts（敏感词 / 部署面 / 文档与冒烟 ⇒ high / low，计划 `Risk:` 只升不降）；毫秒级、纯本机、用 dist
   "smoke:ops-activation-facts", // ops `/api/ops/status` 的 git 事实（head / dirty / 最近 audit / pending 与最高档，临时 git 仓 + 进程内 handleOpsApi）+ 在线 build 认激活戳 builds/active.json（指纹对不上 ⇒ HEAD）；秒级、纯本机、零外呼
   "smoke:rollback-build", // build 过后把 dist 拍进 builds/pending、后半程都过才激活（live → prev（一代）、pending → live、active.json），后半程失败 ⇒ live / prev 不动；「回到上一个 build」恢复 prev 再重启；ops 口 rollback 预检与真 Hub 转交选项（临时目录里的假 dist，重启链打桩、不真重启）；秒级、纯本机

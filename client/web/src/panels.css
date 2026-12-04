@@ -4016,6 +4016,12 @@ a.cli-login-link,
 }
 /* 悬停时保持在跑的蓝：theme.css 的 button.ghost:hover:not(:disabled)（0,3,1）压过上一条（0,2,0），从前一悬停就回到 --text */
 .chat-task-button.run-live:hover:not(:disabled) { color: var(--info); }
+/* 2026-12-04 Ethan · 标题行右端亮着的键（Notepad 开着、手机画面开着、任务在跑）只换字形颜色，键后面不垫底：
+   悬停也不垫 —— 浮层开着时指针常停在键上，悬停底就成了常亮的一块；字形保持亮色，不随悬停变回 --text。
+   只管这一组（.chat-room-actions 里的这三颗）；暗着的键悬停照旧（theme 的 button.ghost:hover）。 */
+.chat-room-actions > .chat-notepad-button[aria-expanded="true"]:hover:not(:disabled),
+.chat-room-actions > .chat-phone-button[aria-pressed="true"]:hover:not(:disabled) { background: transparent; color: var(--accent); }
+.chat-room-actions > .chat-task-button.run-live:hover:not(:disabled) { background: transparent; color: var(--info); }
 .workspace-preview { position: relative; flex-shrink: 0; align-self: stretch; }
 .workspace-preview-trigger { width: 32px; height: 100%; padding: 0; display: flex; align-items: center; justify-content: center; }
 .workspace-preview-menu { position: absolute; top: calc(100% + 8px); right: 0; width: 236px; max-width: 85vw; max-height: 75vh; overflow-y: auto; overscroll-behavior: contain; z-index: 65; padding: 6px; border: var(--hair) solid var(--border-strong); border-radius: var(--r-lg); box-shadow: var(--shadow-pop); background: var(--surface); }
