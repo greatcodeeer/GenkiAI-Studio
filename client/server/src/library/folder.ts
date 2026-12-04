@@ -83,15 +83,22 @@ export function safeDisplayName(s: string): string {
 }
 
 /**
- * Gemini CLI 的上下文文件名。库的写入口（上传 / mkdir / rename-to）拒收叶子名是它的新条目（不分大小写：大小写不敏感的文件系统上
- * `gemini.md` 就是它）：Gemini CLI 把工作区里每个 `GEMINI.md` 当项目指令读进请求，没有设置能关（`engine/gemini-session.ts` 头注），
- * 而库对每个成员可写、内容只是参考资料。Gemini 席位不挂库（`GeminiAcpOptions.libraryDir`）；库落在项目目录里面的那一种布局
- *（源码形态主机的主项目）靠这一条。写入口之外放进库的同名文件不在这条判据里。
+ * Antigravity CLI（Gemini 席位的引擎）在工作区文件夹（cwd 与每个 `--add-dir`）里按名字认的东西，库的写入口（上传 / mkdir / rename-to）拒收
+ * 叶子名是其中之一的新条目（不分大小写：大小写不敏感的文件系统上 `gemini.md` 就是 `GEMINI.md`）：
+ *  - 上下文文件 `GEMINI.md` 与 `AGENTS.md`：根层的这两个文件被当指令读进每次请求（1.5.23 实测）；
+ *  - 定制目录 `.agents`、`.agent`、`_agents`、`_agent`：里面的 hook、MCP 服务、插件会被 CLI 起成进程，agent / skill / rule 定义会被加载，都不问信任。
+ * 没有开关能关，而库对每个成员可写、内容只是参考资料。目录只能经 mkdir / rename-to 出现，所以判叶子名就管住了任何深度。Gemini 席位不把库
+ * 交给 `--add-dir`（`GeminiAcpOptions.libraryDir`）；库落在项目目录里面的那一种布局（源码形态主机的主项目）靠这一条。
+ * 写入口之外放进库的同名条目不在这条判据里。
  */
-const LIBRARY_CONTEXT_FILE_RE = /^gemini\.md$/i;
+const LIBRARY_CONTEXT_FILE_RE = /^(gemini|agents)\.md$/i;
+const LIBRARY_CUSTOMIZATION_DIR_RE = /^[._]agents?$/i;
 
-function refuseContextFileName(leaf: string): void {
-  if (LIBRARY_CONTEXT_FILE_RE.test(leaf.trim())) throw new LibraryFolderError("bad_name", "GEMINI.md is a reserved name in the Library: choose another file name");
+function refuseReservedName(leaf: string): void {
+  const name = leaf.trim();
+  const m = LIBRARY_CONTEXT_FILE_RE.exec(name);
+  if (m) throw new LibraryFolderError("bad_name", `${m[1]!.toUpperCase()}.md is a reserved name in the Library: choose another file name`);
+  if (LIBRARY_CUSTOMIZATION_DIR_RE.test(name)) throw new LibraryFolderError("bad_name", `${name.toLowerCase()} is a reserved name in the Library: choose another name`);
 }
 
 export function relGuard(rel: string): string {
@@ -327,7 +334,7 @@ export async function libraryMkdir(root: string, rel: string): Promise<void> {
   const fs = unitFsFor(root);
   const { abs } = await containedForCreateWith(fs, root, rel);
   // 判真正要建的叶子名（`docs/GEMINI.md/.`、`docs/x/../GEMINI.md` 归一后才是它），不判原串
-  refuseContextFileName(basename(abs));
+  refuseReservedName(basename(abs));
   await fs.mkdir(abs);
   bumpLibraryFolderRevision();
 }
@@ -337,7 +344,7 @@ export async function libraryRename(root: string, from: string, to: string): Pro
   const src = await containedExistingWith(fs, root, from);
   const dst = await containedForCreateWith(fs, root, to);
   // 同 libraryMkdir：判归一后的落点叶子名
-  refuseContextFileName(basename(dst.abs));
+  refuseReservedName(basename(dst.abs));
   try {
     await fs.rename(src.lst.isSymbolicLink() ? src.lexical : src.real, dst.abs);
   } catch (err) {
@@ -375,9 +382,9 @@ export interface LibraryUploadHandle {
 export async function libraryUploadTarget(root: string, dirRel: string, rawName: string): Promise<LibraryUploadHandle> {
   await ensureLibraryRoot(root);
   const name = rawName.replace(/[/\\]/g, "_").trim().slice(0, 160);
+  refuseReservedName(name);
   if (!name || name === "." || name === ".." || name.startsWith(".")) throw new LibraryFolderError("bad_name", "invalid file name");
   if (LIBRARY_NAME_BAD_RE.test(name)) throw new LibraryFolderError("bad_name", "file name must not contain control characters");
-  refuseContextFileName(name);
   const fs = unitFsFor(root);
   let base: string;
   if (dirRel.trim()) {

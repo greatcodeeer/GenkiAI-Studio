@@ -12,7 +12,7 @@ pty 中继（接入端协议 §4.1 `stdio:"pty"`，工作包 1-10）—— 接�
   （贴进去的一次性授权码不回流进输出 / 日志）；SIGPIPE / SIGXFSZ 复位成缺省（python 启动时把它们设成忽略，忽略会跨 exec 遗传给真命令）；
   再 exec 真命令（argv 逐字，不经 shell；fd 3 —— genkiai-seat-run 的 env 块 —— 原样带过 exec）。exec 不成 ⇒ 127（shell 的约定）。
 - 父进程侧：stdin 是接入端的**控制流**（帧 = 1 字节类型 + 4 字节大端长度 + 载荷；0 = 键入字节，原样写进 pty；1 = 改窗口，载荷是
-  rows / cols 各 2 字节大端），pty 输出原样抄到 stdout；TERM / INT / HUP 转发给子进程；子进程退出后最多再收 1 s 输出就收口 ——
+  rows / cols 各 2 字节大端），键入的字节写不进终端（写报错）⇒ 给子进程发 SIGHUP（`hang_up`），pty 输出原样抄到 stdout；TERM / INT / HUP 转发给子进程；子进程退出后最多再收 1 s 输出就收口 ——
   攥着 pty 不放的孙进程拖不住我们。接入端整棵树的 TERM / INT / HUP 看得见子进程的组时直接打它、**不打中继**（proc.ts / pty.ts
   `ptyDeliveryTargets`：否则子进程收两次）；这里的转发只服务 `leader` 范围、进程表读不到时的退路、以及外人直接发给中继的信号。
 - 退出：子进程正常退出 ⇒ 同一个退出码；死于信号 ⇒ 中继以同一个信号结束自己（先关 core），接入端看到的 exit 与 pipe 会话同形
@@ -146,15 +146,26 @@ def apply_frames(control, to_pty, master):
 
 
 def flush_to_pty(master, to_pty):
-    """主端是非阻塞的：pty 输入缓冲满（macOS 规范模式只有 1 KiB）时剩下的留着，下一拍可写了再写。"""
+    """主端是非阻塞的：pty 输入缓冲满（macOS 规范模式只有 1 KiB）时剩下的留着，下一拍可写了再写。
+    写报错（不是「缓冲满」）⇒ 排着的字节丢掉、回 False。"""
     try:
         n = os.write(master, to_pty)
     except BlockingIOError:
-        return
+        return True
     except OSError:
         to_pty.clear()
-        return
+        return False
     del to_pty[:n]
+    return True
+
+
+def hang_up(pid):
+    """键入的字节写不进终端：给子进程发 SIGHUP（终端挂断）。接入端已经把这些字节当作交给了中继，子进程不能接着等一份永远到不了的输入 ——
+    它退了，会话按退出收局（登录会话以失败的终局结束）。"""
+    try:
+        os.kill(pid, signal.SIGHUP)
+    except OSError:
+        pass
 
 
 def pump(pid, master):
@@ -190,8 +201,8 @@ def pump(pid, master):
             else:
                 control.extend(chunk)
                 apply_frames(control, to_pty, master)
-        if master in ready_w:
-            flush_to_pty(master, to_pty)
+        if master in ready_w and not flush_to_pty(master, to_pty):
+            hang_up(pid)
 
 
 def exit_like(status):

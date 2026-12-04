@@ -59,16 +59,36 @@
       ]
     },
     {
-      "id": "gemini-3.1-pro-preview",
-      "label": "Gemini 3.1 Pro",
+      "id": "gemini-4-neon",
+      "label": "Gemini 4 Neon",
       "provider": "gemini",
-      "efforts": []
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ]
     },
     {
-      "id": "gemini-3.5-flash",
-      "label": "Gemini 3.5 Flash",
+      "id": "gemini-4-carbon",
+      "label": "Gemini 4 Carbon",
       "provider": "gemini",
-      "efforts": []
+      "efforts": [
+        "low",
+        "medium",
+        "high"
+      ]
+    },
+    {
+      "id": "gemini-4-hydrogen",
+      "label": "Gemini 4 Hydrogen",
+      "provider": "gemini",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ]
     }
   ],
   "defaults": {

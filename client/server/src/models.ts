@@ -1,4 +1,4 @@
-import { CHAT_MODELS, CLAUDE_MODELS, DESIGN_MODELS, DEV_MODELS, modelIds, modelsFor, REVIEW_MODELS, STAFF_MODELS, type ModelProvider, type ModelRole } from "@genkiai-studio/shared/models";
+import { CHAT_MODELS, CLAUDE_MODELS, DESIGN_MODELS, DEV_MODELS, MODEL_PROVIDERS, modelIds, modelsFor, REVIEW_MODELS, STAFF_MODELS, type ModelProvider, type ModelRole } from "@genkiai-studio/shared/models";
 import { currentCatalog, providerOf } from "./model-config.js";
 /**
  * 模型档位白名单 —— **由共享阵容派生**（T164）。
@@ -31,6 +31,10 @@ export function modelWhitelist(role: ModelRole): Set<string> {
 }
 
 export type { ModelProvider };
+/** The providers the Review role admits (`ServerMeta.reviewProviders`): each provider `modelsFor("review")` keeps. */
+export function reviewProviders(): ModelProvider[] {
+  return MODEL_PROVIDERS.filter((provider) => modelsFor("review", [{ id: "probe", label: "probe", provider, efforts: [] }]).length > 0);
+}
 export function providerForModel(model: string): ModelProvider {
   return providerOf(model);
 }

@@ -18,8 +18,8 @@ export const CATALOG_PROVIDERS = ["claude", "codex", "gemini"] as const;
 export type CatalogProvider = (typeof CATALOG_PROVIDERS)[number];
 
 /** Effort tiers the page offers as toggles. claude = the Claude CLI `--effort` enum (low…max); codex = the app-server's
- *  reasoning levels (the catalog's union). **gemini** has no tiers at all (the Gemini CLI takes no effort parameter):
- *  its toggle row is empty, its models carry `efforts: []` and the seats pass no effort.
+ *  reasoning levels (the catalog's union); gemini = the Antigravity CLI's thought levels (the catalog's union: a model
+ *  may carry fewer, Gemini 4 Carbon has no `xhigh`).
  *  A **custom** endpoint has no toggle row (2026-09-22 night, Ethan: "the effort
  *  here should all be typed by hand — different models take none or other values"): its list is free text, one value at
  *  a time (`CUSTOM_EFFORT_PATTERN`, at most `CUSTOM_EFFORT_MAX`), stored verbatim in typed order, may be **empty**
@@ -30,7 +30,7 @@ export type CatalogProvider = (typeof CATALOG_PROVIDERS)[number];
 export const EFFORT_CHOICES: Record<ModelProvider, readonly string[]> = {
   claude: ["low", "medium", "high", "xhigh", "max"],
   codex: ["low", "medium", "high", "xhigh", "max", "ultra"],
-  gemini: [],
+  gemini: ["low", "medium", "high", "xhigh"],
   custom: [],
 };
 /** A typed custom effort value: letters, digits, `.` `_` `-`; no leading `-` (the settings' `-N` shorthand must not collide); 1–32 chars. */
@@ -112,7 +112,7 @@ export interface AssistantModelInput {
 export interface SpaceModelConfigView {
   claude: ProviderModelConfig;
   codex: ProviderModelConfig;
-  /** The Gemini model list. Its `efforts` is always empty. */
+  /** The Gemini model list and effort list, edited like the Codex ones. */
   gemini: ProviderModelConfig;
   customs: CustomEndpointConfig[];
   /** Shipped-catalog lists (the page shows a "Catalog" tag while a provider still matches them; no Reset button since 2026-09-22 pm). */
@@ -131,7 +131,8 @@ export interface SpaceModelConfigView {
 }
 /** What the page writes back — the whole list of custom endpoints replaces the stored one (absent = leave it alone).
  *  `gemini` and `assistant` are optional: absent = leave the stored value alone (a client that predates them sends
- *  neither); `assistant: null` = follow the release default. */
+ *  neither); `assistant: null` = follow the release default. A client that knows no Gemini tiers sends
+ *  `gemini.efforts: []`, which means the shipped tiers (`providerEfforts`). */
 export interface SpaceModelConfigInput {
   claude: ProviderModelConfig;
   codex: ProviderModelConfig;
@@ -139,7 +140,8 @@ export interface SpaceModelConfigInput {
   customs: CustomEndpointInput[];
   assistant?: AssistantModelInput | null;
 }
-/** The server's stored shape minus the secrets (each endpoint's apiKey lives beside it, server-only). `null` = follow the catalog. */
+/** The server's stored shape minus the secrets (each endpoint's apiKey lives beside it, server-only). `null` = follow the catalog.
+ *  A Gemini list may be stored with `efforts: []`: it follows the shipped tiers (`providerEfforts`). */
 export interface StoredProviderLists {
   claude: ProviderModelConfig | null;
   codex: ProviderModelConfig | null;
@@ -166,9 +168,8 @@ export interface CustomEndpointTestResult {
   detail: string;
 }
 
-/** Canonical effort order for a provider: the choices' order, unknown tiers dropped (`gemini` has no choices, so its
- *  list is always empty). `custom` has no choices either — its typed values are kept verbatim (trimmed, de-duplicated,
- *  typed order); whether each is acceptable is `customEffortError`. */
+/** Canonical effort order for a provider: the choices' order, unknown tiers dropped. `custom` has no choices — its
+ *  typed values are kept verbatim (trimmed, de-duplicated, typed order); whether each is acceptable is `customEffortError`. */
 export function orderEfforts(provider: ModelProvider, efforts: readonly string[]): string[] {
   if (provider === "custom") return [...new Set(efforts.map((e) => e.trim()).filter(Boolean))];
   const wanted = new Set(efforts);
@@ -182,13 +183,21 @@ export function customEffortError(raw: string): string | null {
   return CUSTOM_EFFORT_PATTERN.test(s) ? null : "Effort values use letters, digits and . _ - only (up to 32 characters, no leading -).";
 }
 
-/** The shipped catalog's lists for a provider (model order preserved; efforts = union in canonical order, empty for `gemini`). */
+/** The shipped catalog's lists for a provider (model order preserved; efforts = union in canonical order). */
 export function catalogProviderConfig(provider: CatalogProvider, base: readonly ModelOption[] = MODEL_CATALOG): ProviderModelConfig {
   const models = base.filter((m) => m.provider === provider);
   return {
     models: models.map((m) => ({ id: m.id, label: m.label })),
     efforts: orderEfforts(provider, models.flatMap((m) => [...m.efforts])),
   };
+}
+
+/** The effort list a configured provider list runs with: its own tiers in canonical order. A list without a known tier
+ *  follows the shipped tiers of the provider. That is how a Gemini list stored as `efforts: []` reads: "follow the
+ *  catalog", never "no tiers". The live catalog (`mergeModelCatalog`) reads a stored list through this function. */
+export function providerEfforts(provider: CatalogProvider, cfg: Pick<ProviderModelConfig, "efforts">, base: readonly ModelOption[] = MODEL_CATALOG): string[] {
+  const own = orderEfforts(provider, cfg.efforts);
+  return own.length ? own : catalogProviderConfig(provider, base).efforts;
 }
 
 /** Ids that must stay offered: catalog role defaults plus whatever this instance's env defaults point at. */
@@ -217,8 +226,8 @@ export function customEndpointFor<T extends { endpoint: string; models: readonly
 /**
  * The live catalog = shipped catalog ⊕ this configuration. Per provider the configured list wins (labels and
  * `defaultFor` are taken from the shipped entry when the id is known); pinned ids are re-added if a list dropped
- * them (the server rejects such a save, this is the belt to that suspender). A configured list with no efforts takes
- * the shipped catalog's tiers for that provider, which for `gemini` is the empty list. Custom models come last, endpoint
+ * them (the server rejects such a save, this is the belt to that suspender). A configured list's efforts (`providerEfforts`:
+ * a list without tiers takes the shipped ones) go to each model; a shipped Gemini model keeps only the ones it has itself. Custom models come last, endpoint
  * by endpoint (each endpoint's own effort list; an id already taken by an earlier provider / endpoint is skipped).
  */
 export function mergeModelCatalog(config: Partial<StoredProviderLists> | null | undefined, base: readonly ModelOption[] = MODEL_CATALOG, pinned: readonly string[] = pinnedModelIds([], base)): ModelOption[] {
@@ -230,13 +239,17 @@ export function mergeModelCatalog(config: Partial<StoredProviderLists> | null | 
       out.push(...shipped);
       continue;
     }
-    const efforts = cfg.efforts.length ? orderEfforts(provider, cfg.efforts) : catalogProviderConfig(provider, base).efforts;
+    const efforts = providerEfforts(provider, cfg, base);
     const seen = new Set<string>();
     for (const entry of [...cfg.models, ...shipped.filter((m) => pinned.includes(m.id))]) {
       if (seen.has(entry.id)) continue;
       seen.add(entry.id);
       const known = shipped.find((m) => m.id === entry.id);
-      out.push({ id: entry.id, label: entry.label || known?.label || entry.id, provider, efforts, ...(known?.defaultFor?.length ? { defaultFor: known.defaultFor } : {}) });
+      // A shipped Gemini model keeps only the configured tiers it has itself: its shipped tiers are what the Antigravity CLI offers
+      // for it (Gemini 4 Carbon has no xhigh). An id the shipped catalog does not know takes the provider-level list. Claude and
+      // Codex models take the list as is (a shipped Claude entry's tiers may be only the Assistant pin, not a CLI limit).
+      const own = provider === "gemini" && known ? efforts.filter((e) => known.efforts.includes(e)) : efforts;
+      out.push({ id: entry.id, label: entry.label || known?.label || entry.id, provider, efforts: own, ...(known?.defaultFor?.length ? { defaultFor: known.defaultFor } : {}) });
     }
   }
   const taken = new Set(out.map((m) => m.id));

@@ -6,7 +6,7 @@
  *   studio → account.manage { id, provider, op, accountId, label, dir } → { added, providers }
  *   studio → account.login { id, ch, provider, accountId }              → { pid, mode, dir, bin, pty }
  *   agent  → account.login-event { ch, kind, text, … }                   （链接 / 设备码 / 提示 / 错误 / 终局）
- *   studio → account.login-input { ch, text } · account.login-cancel { ch }   （通知）
+ *   studio → account.login-input { ch, text, attempt? } · account.login-cancel { ch }   （通知）
  *   studio → account.usage { id, provider|null }                        → { fetchedAt, claude:{id:额度}, codex:{id:额度}, gemini:{}, providers }
  *   studio → account.probe { id, accountId, tokenIssuedAt, model, effort|null } → { status, headers }   （setup-token 账号的 1 token 探测，Assistant 席那一对模型 / effort）
  *   studio → account.token-rejected { id, accountId, tokenIssuedAt }     → { marked, providers } （席位吃到 401）
@@ -20,21 +20,25 @@
  *   只在席位启动时重写。所以 master 的 access token 由这里在到期前刷新；它变了之后（提前刷新、探针里 codex 到期自刷、第一次登录、重新登录）codex 凭据版本 +1，
  *   Studio 从下一份视图看到（`account.usage` 的回执也带），活着的席位在下一轮前重建、副本跟着重写。
  *
- * Gemini 账号（`provider:"gemini"`）：注册表、登录、切号、会话定位都在这里，没有额度读数（`account.usage` 的 `gemini` 恒为空表）。只有席位以接入端自己的身份跑的
- * 机器才管 Gemini（seat.ts `seatsRunAsAgent`：隔离关着、没有另设的固定席位用户）—— 登录目录与席位家由接入端以 0700 建，单元或固定席位用户进不去。
- * 别的机器：不声明 `ACCOUNT_GEMINI_CAPABILITY`、视图里没有 `gemini`、点名 gemini 的请求一律 ENOTSUP、gemini 席位拒起（`geminiUnsupported` 说原因）。
+ * Gemini 账号（`provider:"gemini"`，跑在 Antigravity CLI `agy` 上，account-agy.ts）：注册表、登录、切号、会话定位都在这里，没有额度读数（`account.usage` 的
+ * `gemini` 恒为空表）。只有席位以接入端自己的身份跑的机器才管 Gemini（seat.ts `seatsRunAsAgent`：隔离关着、没有另设的固定席位用户）—— 账号的家目录由接入端
+ * 以 0700 建，单元或固定席位用户进不去。别的机器：不声明 `ACCOUNT_ANTIGRAVITY_CAPABILITY`、视图里没有 `gemini`、点名 gemini 的请求一律 ENOTSUP、
+ * `agy` 席位拒起（`geminiUnsupported` 说原因）、席位环境里没有 `AGY_HOME_ENV`。
+ * `AGY_HOME_ENV` 的值是一个固定的路径（注册表 `loc.geminiActiveHomeLink`）：那里的软链指向在用且登录着的账号的家目录，由 `syncGeminiActiveHome` 照看。
+ * 切号 / 签入只换链接的指向，席位环境里的值不变，所以 Gemini 账号的变动不用重建 claude / codex 席位。
  *
  * 登录会话绑在起它的那条链路上：链路一断就收掉（Studio 的会话视图在它自己的内存里，换了 Studio 进程没人接得回 —— 与从前 Studio 关停时
  * `stopAllCliLogins` 同一个结局，不留等 stdin 的 CLI）。
  */
 import { existsSync } from "node:fs";
-import { open, readdir, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { readdir, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import type { FrameLink } from "@genkiai-studio/shared/agent-link";
-import { ACCOUNT_CAPABILITIES, ACCOUNT_GEMINI_CAPABILITY, type AccountLoginEventFrame, type AccountProvider, type AccountQuota, type AccountSessionLocation, type AccountTokenRejectedResult, type AccountUsage } from "@genkiai-studio/shared/agent-protocol";
+import { ACCOUNT_CAPABILITIES, ACCOUNT_ANTIGRAVITY_CAPABILITY, AGY_HOME_ENV, isSeatBinary, type AccountLoginEventFrame, type AccountProvider, type AccountQuota, type AccountSessionLocation, type AccountTokenRejectedResult, type AccountUsage } from "@genkiai-studio/shared/agent-protocol";
 import type { Channel } from "./agent.js";
+import { agyConversationMtime, agyEnvDelta, agyTokenLanded, pointAgyHomeLink, prepareAgyHome, readAgyHomeLink, removeAgyHomeLink } from "./account-agy.js";
 import { LoginSession } from "./account-login.js";
-import { prepareGeminiSeatHome } from "./gemini-seat-home.js";
 import { AccountRegistry, codexMasterFacts, registryLocationFromEnv, type CodexEntry, type CodexMasterFacts } from "./account-registry.js";
 import { ClaudeUsage, codexRefreshDue, fetchCodexAccountQuota, refreshCodexLogin, type CodexChildWatch, type UsageDeps } from "./account-usage.js";
 import type { InternalChild, InternalSpawnSpec } from "./internal-spawn.js";
@@ -98,8 +102,6 @@ const errWith = (code: string, message: string): Error => Object.assign(new Erro
 /** Gemini 在这台机器上用不了的那一句（账号请求与 gemini 席位 spawn 同一句）：UID 隔离 / 席位以另一个 OS 用户跑。 */
 const GEMINI_UNIT_UNSUPPORTED = "Gemini seats are not supported on UID-isolated hosts yet";
 const GEMINI_SEAT_USER_UNSUPPORTED = "Gemini seats are not supported on hosts that run seats as another OS user yet";
-/** Gemini 会话文件的开头只读这么多（第一行是带 `sessionId` 的元数据）。 */
-const GEMINI_SESSION_HEAD_BYTES = 4096;
 
 /**
  * 席位用哪一行账号：`tag.account` 指名了本提供方 ⇒ 就是它；注册表里已经没有（Studio 钉住之后被删）⇒ 抛 ESTALE、这一次不起 ——
@@ -126,37 +128,6 @@ async function codexRolloutMtime(root: string, sessionId: string): Promise<numbe
   return null;
 }
 
-/**
- * Gemini 的会话文件：`<home>/.gemini/tmp/<项目短名>/chats/session-<时刻>-<id 前 8 位>.jsonl`（旧版 `.json`），开头记着完整的 `sessionId`。
- * 文件名只有前 8 位，所以读开头一小段核对完整 id（只读元数据那一段，不读对话）。
- */
-async function geminiSessionMtime(root: string, sessionId: string): Promise<number | null> {
-  const list = (dir: string): Promise<string[]> => readdir(dir).catch(() => [] as string[]);
-  const short = sessionId.slice(0, 8);
-  const idField = new RegExp(`"sessionId"\\s*:\\s*"${sessionId}"`);
-  let best: number | null = null;
-  for (const project of await list(root)) {
-    const chats = join(root, project, "chats");
-    for (const f of await list(chats)) {
-      if (!f.startsWith("session-") || !(f.endsWith(`-${short}.jsonl`) || f.endsWith(`-${short}.json`))) continue;
-      const file = join(chats, f);
-      const fh = await open(file, "r").catch(() => null);
-      if (!fh) continue;
-      try {
-        const { buffer, bytesRead } = await fh.read(Buffer.alloc(GEMINI_SESSION_HEAD_BYTES), 0, GEMINI_SESSION_HEAD_BYTES, 0);
-        if (!idField.test(buffer.toString("utf8", 0, bytesRead))) continue;
-      } catch {
-        continue;
-      } finally {
-        await fh.close().catch(() => undefined);
-      }
-      const at = await fileMtime(file);
-      if (at !== null && (best === null || at > best)) best = at;
-    }
-  }
-  return best;
-}
-
 function seatAccountRow<T extends { id: string }>(provider: AccountProvider, s: { accounts: T[]; active: string }, opts: SeatCredentialOpts): T {
   const want = opts.account?.provider === provider ? opts.account.id : null;
   if (want === null) return s.accounts.find((a) => a.id === s.active)!;
@@ -168,8 +139,12 @@ function seatAccountRow<T extends { id: string }>(provider: AccountProvider, s: 
 export class AccountChannel implements Channel {
   readonly prefix = "account";
   readonly capabilities: readonly string[];
-  /** 这台机器不管 Gemini 时，gemini 请求与 gemini 席位拒绝的原因（隔离 / 固定席位用户各一句）。 */
+  /** 这台机器不管 Gemini 时，gemini 请求与 `agy` 席位拒绝的原因（隔离 / 固定席位用户各一句）。 */
   private readonly geminiUnsupported: string;
+  /** 接入端用户自己的家目录（接入端进程环境里的 `HOME`，没有就问系统）：Gemini 账号家目录里的两份 shell 文件把席位命令的 `HOME` 设回它。 */
+  private readonly realHome: string;
+  /** 指针上一次没对上的原因（同一个原因只记一行 WARN：对指针在每次起席位时都做）。 */
+  private pointerError: string | null = null;
   readonly registry: AccountRegistry;
   private readonly usage: ClaudeUsage;
   private readonly logins = new Map<string, { session: LoginSession; link: FrameLink }>();
@@ -187,10 +162,11 @@ export class AccountChannel implements Channel {
   private readonly codexHomeTail = new Map<string, Promise<void>>();
 
   constructor(private readonly opts: AccountChannelOptions) {
-    // Gemini 只在席位以接入端自己的身份跑的机器上管（见文件头）：能力名、视图里的 gemini 段、请求的闸、gemini 席位的凭据四处同一个开关
+    // Gemini 只在席位以接入端自己的身份跑的机器上管（见文件头）：能力名、视图里的 gemini 段、请求的闸、`agy` 席位的凭据四处同一个开关
     this.registry = new AccountRegistry(registryLocationFromEnv(opts.env, opts.agentDir), opts.log, { gemini: seatsRunAsAgent(opts.env, opts.isolation) });
     this.geminiUnsupported = opts.isolation ? GEMINI_UNIT_UNSUPPORTED : GEMINI_SEAT_USER_UNSUPPORTED;
-    this.capabilities = this.registry.geminiEnabled ? [...ACCOUNT_CAPABILITIES, ACCOUNT_GEMINI_CAPABILITY] : ACCOUNT_CAPABILITIES;
+    this.realHome = resolve((opts.env["HOME"] ?? "").trim() || homedir());
+    this.capabilities = this.registry.geminiEnabled ? [...ACCOUNT_CAPABILITIES, ACCOUNT_ANTIGRAVITY_CAPABILITY] : ACCOUNT_CAPABILITIES;
     this.usage = new ClaudeUsage(this.registry.claudeDefaultDir, opts.usage);
     this.adoptHandover(opts.handover);
   }
@@ -212,7 +188,7 @@ export class AccountChannel implements Channel {
   }
 
   /** 启动一次：迁移旧注册表、收回决议 48 之前的 codex 共享残留（home 0710 / auth.json 0660 交给 gk-cred + 活跃链接；审 6f5a25ba #1）、
-   *  放回上一个接入端在 gemini 登录中途搁开的凭据。失败只记日志 —— 账号面坏了不该拦接入端起来。 */
+   *  放回上一个接入端在 gemini 登录中途搁开的令牌，再把在用 Gemini 账号的指针对到此刻的事实。失败只记日志 —— 账号面坏了不该拦接入端起来。 */
   start(): void {
     try {
       this.registry.migrate();
@@ -220,6 +196,47 @@ export class AccountChannel implements Channel {
       this.registry.restoreGeminiSetAsides();
     } catch (err) {
       this.opts.log.warn("account registry start-up step failed", { err: err instanceof Error ? err.message : String(err) });
+    }
+    this.syncGeminiActiveHome();
+  }
+
+  // ─── 在用 Gemini 账号的指针 ──────────────────────────────────────────────────
+
+  /**
+   * 把 `loc.geminiActiveHomeLink` 这条软链对到此刻的事实：这台机器管 Gemini、活跃账号登录着（令牌文件解析得出）⇒ 指向它的家目录；否则不在。
+   * 指过去之前先把那个家目录备好（`prepareAgyHome`：经指针起的 `agy` 也要那两份 shell 文件）；备不了（账号就在接入端用户自己的家目录）⇒ 不指。
+   * 幂等，已经对着就什么都不写。调用点：接入端启动、`account.list` / `account.usage`、切号、增删改、登录起止、每次起席位（令牌被别处删掉 / 在终端里手工签入，
+   * 下一次起席位或下一份视图就跟上）。永不抛：指针坏了不该拦席位与账号请求。
+   */
+  private syncGeminiActiveHome(): void {
+    const link = this.registry.loc.geminiActiveHomeLink;
+    try {
+      let target: { id: string; home: string } | null = null;
+      if (this.registry.geminiEnabled) {
+        const s = this.registry.gemini();
+        const acc = s.accounts.find((a) => a.id === s.active);
+        if (acc && agyTokenLanded(acc.home)) {
+          prepareAgyHome(acc.home, this.realHome);
+          target = acc;
+        }
+      }
+      const current = readAgyHomeLink(link);
+      if (target === null) {
+        if (removeAgyHomeLink(link)) this.opts.log.info("gemini active home pointer removed (no signed-in account in use)", { link, was: current });
+      } else if (current !== target.home) {
+        pointAgyHomeLink(link, target.home);
+        this.opts.log.info("gemini active home pointer updated", { link, accountId: target.id, home: target.home, was: current });
+      }
+      this.pointerError = null;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      try {
+        removeAgyHomeLink(link);
+      } catch {
+        /* 删不掉：下面那一行已经说了指针不可信 */
+      }
+      if (message !== this.pointerError) this.opts.log.warn("gemini active home pointer could not be set — Gemini reviewers on this host see no signed-in account", { link, err: message });
+      this.pointerError = message;
     }
   }
 
@@ -384,9 +401,12 @@ export class AccountChannel implements Channel {
    *   席位 stage2 / 单元 node 跑手的 `--import` 预载以单元身份落成 CODEX_HOME/auth.json 0600；
    * - 宿主身份的 claude 席位与 node 跑手（review）同样定 CODEX_HOME = 活跃 codex 账号：它们里面再起的 codex（review skill 的
    *   reviewer）不定就落到刻意留空的缺省目录 `~/.codex`、当场 401；
-   * - gemini：只有宿主身份 —— `GEMINI_CLI_HOME` = 这只进程的席位家（`tag.geminiHome`：账号状态链进去，见 gemini-seat-home.ts），没带席位家 ⇒ 账号的家目录
-   *   （总是显式给：缺省域 `~/.gemini` 刻意留空、不是席位身份，种子账号一也不在那里），凭据一律走文件（不进系统钥匙串、不走加密文件）；席位自己在 shell 里跑
-   *   review / bugfinder 的 cli.mjs，所以和 codex 席位一样两家凭据都带。单元身份 ⇒ 抛 ENOTSUP、这一次不起（单元的家目录里没有 Gemini 的凭据）；
+   * - agy（Gemini 席位）：只有宿主身份 —— 在用账号的 `agy` 进程环境（account-agy.ts `agyEnvDelta`：`HOME` = 账号的家目录，等等），起之前把家目录与两份
+   *   shell 文件备好（`prepareAgyHome`）；席位自己在 shell 里跑 review / bugfinder 的 cli.mjs，所以和 codex 席位一样另外两家凭据都带。
+   *   单元身份 ⇒ 抛 ENOTSUP、这一次不起（单元的家目录里没有 Gemini 的令牌）；
+   * - `AGY_HOME_ENV`（Gemini reviewer 以它为 `HOME` 起 `agy -p`）：宿主身份、这台机器管 Gemini ⇒ 每只席位二进制与宿主 node 跑手都给，值恒是指针的路径
+   *   （`loc.geminiActiveHomeLink`；没有登录着的在用账号时那条软链不在，reviewer 据此报「没有登录着的 Gemini 账号」）；其余（单元身份、不管 Gemini 的机器）
+   *   ⇒ 删掉这个键，继承来的值也不进席位；
    * - node 跑手里再起的是 claude 还是 codex 由项目的 Review 行定（review / bugfinder 都按 provider 分派）⇒ 两家凭据都给
    *   （audit @ 84a0f226 #2：以前只给 codex，Review 行选 Claude 时宿主起的跑手没有登录）；codex 席位同款：席位自己在 shell 里跑这三个 skill 的
    *   cli.mjs，跑手只继承席位的 env（audit @ 270f9ba6 #1：以前 codex 席位只给 codex 的，Dev 选 Codex、Review 选 Claude 时席位起的 Claude 跑手
@@ -395,23 +415,34 @@ export class AccountChannel implements Channel {
    */
   seatCredentials = (ctx: SeatCtx, bin: string, opts: SeatCredentialOpts): Record<string, string | null> | null => {
     if (ctx.projectId?.startsWith("cli-login:")) return null;
-    if (bin === "claude") return { ...this.codexSeatEnv(opts), ...this.claudeSeatEnv(opts) };
-    if (bin === "codex" || bin === "node") return { ...this.codexSeatEnv(opts), ...this.claudeSeatEnvIfAny(opts) };
-    if (bin === "gemini") {
+    if (bin === "agy") {
       // 先取 gemini 的：单元身份在这里就拒，不先去动另外两家的凭据
-      const gemini = this.geminiSeatEnv(opts);
-      return { ...this.codexSeatEnv(opts), ...this.claudeSeatEnvIfAny(opts), ...gemini };
+      const agy = this.agySeatEnv(opts);
+      return { ...this.codexSeatEnv(opts), ...this.claudeSeatEnvIfAny(opts), ...agy };
     }
-    return null;
+    if (bin === "claude") return { ...this.codexSeatEnv(opts), ...this.claudeSeatEnv(opts), ...this.agyHomeEnv(opts) };
+    if (bin === "codex" || bin === "node") return { ...this.codexSeatEnv(opts), ...this.claudeSeatEnvIfAny(opts), ...this.agyHomeEnv(opts) };
+    // 其余席位二进制（包管理器）：没有模型账号的凭据，只有 Gemini 账号家目录那一格；不是席位二进制 ⇒ 什么都不给
+    return isSeatBinary(bin) ? this.agyHomeEnv(opts) : null;
   };
 
-  /** 带了席位家（`tag.geminiHome`，gemini-seat-home.ts）⇒ 先把账号状态链进去，`GEMINI_CLI_HOME` = 席位家；没带（别的调用方 / 旧 Studio）⇒ 账号家目录。 */
-  private geminiSeatEnv(opts: SeatCredentialOpts): Record<string, string | null> {
+  /** `agy` 席位：指名（或活跃）账号的进程环境（它的 `HOME` 是账号的家目录本身，不是指针），外加 `AGY_HOME_ENV`。起之前把账号家目录备好；备不了 ⇒ 抛、这一次不起。 */
+  private agySeatEnv(opts: SeatCredentialOpts): Record<string, string | null> {
     if (opts.scope === "unit") throw errWith("ENOTSUP", GEMINI_UNIT_UNSUPPORTED);
     if (!this.registry.geminiEnabled) throw errWith("ENOTSUP", this.geminiUnsupported);
     const acc = seatAccountRow("gemini", this.registry.gemini(), opts);
-    const home = opts.geminiHome ? prepareGeminiSeatHome(opts.geminiHome, acc.home) : acc.home;
-    return { GEMINI_CLI_HOME: home, GEMINI_FORCE_FILE_STORAGE: "true", GEMINI_FORCE_ENCRYPTED_FILE_STORAGE: null };
+    prepareAgyHome(acc.home, this.realHome);
+    return { ...agyEnvDelta(acc.home), ...this.agyHomeEnv(opts) };
+  }
+
+  /**
+   * 每只席位二进制与宿主 node 跑手的 `AGY_HOME_ENV`：恒是指针的路径（先把指针对一遍）。它的值不随切号 / 签入变，所以带着它的席位不用为 Gemini 账号的变动重建。
+   * 单元身份 / 这台机器不管 Gemini ⇒ 删掉这个键。
+   */
+  private agyHomeEnv(opts: SeatCredentialOpts): Record<string, string | null> {
+    if (opts.scope !== "host" || !this.registry.geminiEnabled) return { [AGY_HOME_ENV]: null };
+    this.syncGeminiActiveHome();
+    return { [AGY_HOME_ENV]: this.registry.loc.geminiActiveHomeLink };
   }
 
   /** codex 席位与 node 跑手用：指名的 claude 账号已不在 ⇒ 照样抛 ESTALE（不换账号）；根本没有 claude 账号 ⇒ 空（席位 / 跑手里起 codex 不受影响）。 */
@@ -446,8 +477,8 @@ export class AccountChannel implements Channel {
 
   /**
    * 没有来处的 resume id（T295 之前存下的 / 接回的流记下的）落在哪个账号的家目录：claude `<目录>/projects/<任一项目>/<id>.jsonl`，
-   * codex `<home>/sessions/<年>/<月>/<日>/rollout-<时刻>-<id>.jsonl`，gemini 见 `geminiSessionMtime`。几处都有 ⇒ 最后写入的那个。claude / codex 只 stat、
-   * 不读内容；sessionId 已过 SHAPES（只有字母数字与连字符，没有 `/` `.`）。
+   * codex `<home>/sessions/<年>/<月>/<日>/rollout-<时刻>-<id>.jsonl`，gemini 见 account-agy.ts `agyConversationMtime`。几处都有 ⇒ 最后写入的那个。
+   * 三家都只 stat、不读内容；sessionId 已过 SHAPES（只有字母数字与连字符，没有 `/` `.`）。
    */
   private async locateSession(provider: AccountProvider, sessionId: string): Promise<AccountSessionLocation | null> {
     let best: AccountSessionLocation | null = null;
@@ -462,7 +493,7 @@ export class AccountChannel implements Channel {
     } else if (provider === "codex") {
       for (const a of this.registry.codex().accounts) seen(a.id, await codexRolloutMtime(join(a.home, "sessions"), sessionId));
     } else {
-      for (const a of this.registry.gemini().accounts) seen(a.id, await geminiSessionMtime(join(a.home, ".gemini", "tmp"), sessionId));
+      for (const a of this.registry.gemini().accounts) seen(a.id, await agyConversationMtime(a.home, sessionId));
     }
     return best;
   }
@@ -492,6 +523,8 @@ export class AccountChannel implements Channel {
       // 登录换了 master：终局事件发出去之前当场看一眼（同步读文件）。变了 ⇒ 版本先 +1，Studio 收到终局再要的那份视图里就已经是新版本
       const session = this.logins.get(frame.ch)?.session;
       if (session?.provider === "codex") this.observeCodexAccount(session.accountId);
+      // gemini 登录收了尾（新令牌落了 / 搁开的旧令牌放回去了）：指针在终局事件发出去之前对好
+      if (session?.provider === "gemini") this.syncGeminiActiveHome();
       this.logins.delete(frame.ch);
     }
     if (this.link && this.link.notify("account.login-event", frame)) return;
@@ -505,22 +538,28 @@ export class AccountChannel implements Channel {
     if (f["provider"] === "gemini" && !this.registry.geminiEnabled) throw errWith("ENOTSUP", this.geminiUnsupported);
     switch (t) {
       case "account.list":
+        this.syncGeminiActiveHome();
         link.reply(id, { providers: this.registry.view() });
         return;
       case "account.switch": {
         const r = this.registry.switchTo(f["provider"] as AccountProvider, f["accountId"] as string);
+        this.syncGeminiActiveHome();
         link.reply(id, { ...r, providers: this.registry.view() });
         return;
       }
-      case "account.manage":
-        link.reply(id, { added: this.manage(f), providers: this.registry.view() });
+      case "account.manage": {
+        const added = this.manage(f);
+        this.syncGeminiActiveHome();
+        link.reply(id, { added, providers: this.registry.view() });
         return;
+      }
       case "account.login":
         link.reply(id, this.login(f, link));
         return;
       case "account.usage": {
         // 探针里 codex 可能刚把 master 刷了（observeCodexMaster 已 bump）：视图随回执带回去，Studio 不用等下一次 account.list 才看到版本变了
         const usage = await this.collectUsage(f["provider"] as AccountProvider | null);
+        this.syncGeminiActiveHome();
         link.reply(id, { ...usage, providers: this.registry.view() });
         return;
       }
@@ -544,7 +583,16 @@ export class AccountChannel implements Channel {
     const entry = this.logins.get(f["ch"] as string);
     if (!entry) return; // 已终局 / 别的链路的 / 不认识的 ch：什么也不做
     if (t === "account.login-input") {
-      if (!entry.session.input(f["text"] as string)) this.opts.log.info("account login input ignored (session is not waiting for a code)", { ch: entry.session.ch });
+      const { ch, provider } = entry.session;
+      const attempt = f["attempt"];
+      // 回执等写的回调（LoginSession.input）。提交带了 attempt ⇒ 每一次都回 `input`，attempt 原样带回：写成了（taken）或没写、原因（text）。
+      // Studio 只按自己那一次的回执结那一次提交。没带 attempt（上一版 Studio）⇒ 只有 gemini 写成了才回一条不带 attempt 的确认：
+      // 那一版把任何 `input` 都当「写进去了」。claude 的登录在上一版 Studio 下不回：它的 CLI 拒了码会再问，Studio 的视图一直留在等码
+      void entry.session.input(f["text"] as string).then((result) => {
+        if (!result.taken) this.opts.log.info("account login input ignored", { ch, reason: result.reason });
+        if (typeof attempt === "string") this.emit({ ch, kind: "input", text: result.reason, attempt, taken: result.taken });
+        else if (result.taken && provider === "gemini") this.emit({ ch, kind: "input", text: null });
+      });
     } else if (t === "account.login-cancel") {
       entry.session.cancel("studio");
     }
@@ -569,8 +617,14 @@ export class AccountChannel implements Channel {
     if (f["provider"] === "codex") this.observeCodexAccount(f["accountId"] as string);
     const session = new LoginSession(ch, f["provider"] as AccountProvider, f["accountId"] as string, {
       registry: this.registry, usage: this.usage, spawn: this.opts.spawn, emit: this.emit, log: this.opts.log, tokenMode: loginUsesToken(this.opts.env, this.opts.isolation),
+      realHome: this.realHome,
     });
-    session.start();
+    try {
+      session.start();
+    } finally {
+      // gemini：起登录时令牌被搁开（指针随之拿掉）；没起来 ⇒ 令牌已放回，指针跟着回来
+      if (session.provider === "gemini") this.syncGeminiActiveHome();
+    }
     this.logins.set(ch, { session, link });
     this.opts.log.info("account login started", { ch, provider: session.provider, accountId: session.accountId, mode: session.mode, pid: session.pid ?? null, pty: session.pty ? `${session.pty.rows}x${session.pty.cols}` : null });
     return { pid: session.pid ?? 0, mode: session.mode, dir: session.dir, bin: session.bin, pty: session.pty };

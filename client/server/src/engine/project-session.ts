@@ -2,7 +2,7 @@ import { visibleToChatSeat } from "../chat/transcript.js";
 import { providerForModel, type ModelProvider } from "../models.js";
 import { cliUsageProviderOf, currentCatalog, customTransportEnv, modelConfig, platformBillingRevision, transportOf } from "../model-config.js";
 import { effortForModel, MODEL_PROVIDERS } from "@genkiai-studio/shared/models";
-import { reviewSettings, reviewEnvironment, reviewEnvFiles, subagentFloorSection } from "../project-settings.js";
+import { reviewSettings, reviewEnvironment, reviewEnvFiles, reviewSecrets, reviewSeatKey, subagentFloorSection } from "../project-settings.js";
 /**
  * ProjectSessionManager — 每项目一条 CLI 会话的编排层。
  * 2026-07 单房间 Chat 起，引擎不再接收用户聊天消息（旧 submitUser/投递队列/门卫已退役）：
@@ -52,7 +52,7 @@ import { rebuildFacts } from "./rebuild-facts.js";
 import { AskTally, AskWaitClock, type AskAnswerFacts } from "../ask-wait-clock.js";
 import type { AskTurnRef } from "../chat/chat-turns.js";
 import { CodexAppSession } from "./codex-session.js";
-import { GeminiAcpSession } from "./gemini-session.js";
+import { GeminiAcpSession, mcpLauncherOf, staleResumeFailure } from "./gemini-session.js";
 import type { CodexPluginInstallHost } from "./codex-plugin-install.js";
 import { buildHistoryReplayBlock, buildStudioSystemPrompt, stripProtocolMarkers } from "./prompts.js";
 import { buildSkillsContext } from "./skills-context.js";
@@ -365,6 +365,8 @@ interface ProjState {
   streamUnitLibKey?: string;
   /** 2026-09-22 · 建流时的 Space model configuration 修订号（只对 custom 流有意义：端点 / key 换了要换新进程） */
   streamModelConfigRev?: number;
+  /** 建流时 Review 这格的复用键（model / effort / 自建端点传输的修订号，不含秘密）：管理员换了 Review 端点或 key ⇒ 下一轮换新进程。 */
+  streamReviewKey?: string;
   /** W6（决议 40 ④）· 建流时该 provider 的凭据版本（cli-credentials）：切号 / 重签 ⇒ 下一轮换新进程，跑着的这一轮不打断。 */
   streamCredRev?: number;
   /** T295 · 建流时这只席位落进哪个家（账号 / 单元身份）：session id 记下时与它一起存（`cli-session-origin:*`），失败行的 accountId 取它。
@@ -1550,7 +1552,9 @@ export class ProjectSessionManager {
       const retryFields = () => turnRetryFields(projectId, turnId, stream.getSessionId() ?? this.sessionIdForProvider(projectId, provider), msg);
       const retryStartedAt = Date.now();
       // resume 自愈：会话在 CLI 侧丢了 → 清 id 开新会话重试一次
-      if (opts.allowRetry && hadResume && /No conversation found|Failed to resume|session.+not.+found|thread.+not.+found|failed to load.+thread/i.test(msg)) {
+      // 判据是 `staleResumeFailure`（gemini-session.ts）：Gemini 席只认 session/load 被拒的显式标记（`resumeRejected`），
+      // 不看错误文字（load 成功后的 prompt 报错、配置项被拒都不清 id）；Claude / Codex 席看「会话找不到」那族文字，带 `sessionKept` 的除外
+      if (opts.allowRetry && hadResume && staleResumeFailure(provider, err)) {
         // T59 · 带上失败原因（msg 已含 cli-session withStderrTail 的 CLI 侧尾部）——
         // 事故实证 4 条只有 projectId 的裸行，出了事答不出「为什么 resume 失败」。
         // T160 review#1 F1 同族：`msg` 里裹着**原始 CLI stderr**，这行是落盘的 pm2 日志 ——
@@ -2129,8 +2133,11 @@ export class ProjectSessionManager {
     // 2026-09-22 · 自建端点的 env 同样停在 spawn 那一刻：管理员改了 endpoint / key ⇒ custom 流下一轮前重建；
     // 2026-10-25 · claude / codex 这格放计费段的版本：owner 切了平台额度 / 订阅、或换了 key ⇒ 下一轮前重建（旧进程还按旧的计费源跑）
     const modelConfigRev = provider === "custom" ? modelConfig().revision() : platformBillingRevision();
-    // W6 · 凭据版本：按这只席位带的几家算（audit @ a1cb56f7 #2 / #4：每个席位都带 claude + codex 两家账号凭据 —— 自建端点流也带改名的 claude
-    // 令牌与 CODEX_HOME 给独立跑手，它的 endpoint / key 另走 modelConfigRev；gemini 席位再加 gemini —— 切这几家任一家的号都重建）
+    // Review 的 env / key 同样停在 spawn 那一刻：同一条自建 Review model 换了端点或 key ⇒ 下一轮前重建（键里只有修订号，没有秘密）
+    const reviewKey = reviewSeatKey(meta, cfg);
+    // W6 · 凭据版本（`seatCredentialRevision`）：每个席位都带 claude + codex 两家的账号凭据（自建端点流也带改名的 claude 令牌与 CODEX_HOME
+    // 给独立跑手，它的 endpoint / key 另走 modelConfigRev）⇒ 切这两家任一家的号都重建；Gemini 席再算上 gemini。别的席位带的 `GENKIAI_AGY_HOME`
+    // 是一条路径固定的指针（接入端换它指向的账号），值不随切号变 ⇒ 切 gemini 的号不让它们重建
     const credRev = seatCredentialRevision(provider);
     // 2026-09-17 · 共享域上下文：每次取流**只算一次**（指纹比对 / 提示段 / --add-dir / --settings 四处同一份）。
     // 主项目入域只拿域目录（挂载 + 提示段，不写 settings；没入域 ⇒ 空上下文、指纹 "none"）—— domains/seat.ts 文件头。
@@ -2157,6 +2164,8 @@ export class ProjectSessionManager {
       // CancelReason 归 cli-session.ts ⇒ 复用 "bindings_rebuild"（同一语义：席位环境要换新进程才到；2026-09-24 · Space 级绑定已删，名字只剩这层语义）。
       const domainChanged = s.streamDomainKey !== dctx.fingerprint;
       const modelConfigChanged = (s.streamModelConfigRev ?? 0) !== modelConfigRev;
+      // Review 的复用键（自建端点传输的修订号在里面）变了：旧流 env / secrets 里的 Review 传输停在 spawn 那一刻 ⇒ 重建
+      const reviewKeyChanged = (s.streamReviewKey ?? "") !== reviewKey;
       // W6（决议 40 ④）· 凭据版本变了（切号 / 重签 / 令牌 401）：旧流的 CLAUDE_CONFIG_DIR / 令牌 / CODEX_HOME 停在 spawn 那一刻 ⇒ 重建。
       const credChanged = s.streamCredRev !== credRev;
       // W7 · 席位自己装 / 删了私有 skill / MCP：旧流的清单与 --mcp-config 停在 spawn 那一刻 ⇒ 重建
@@ -2166,15 +2175,15 @@ export class ProjectSessionManager {
       const settingsChanged = s.streamModel !== model || s.streamEffort !== effort || s.streamSubagentFloor !== subagentFloor;
       const policyRev = libraryPolicy().revision();
       const libraryRev = libraryFolderRevision();
-      if (settingsChanged || (s.streamKind === "plan") !== usePlan || s.streamProvider !== provider || s.streamPolicyRev !== policyRev || s.streamLibraryRev !== libraryRev || domainChanged || modelConfigChanged || credChanged || unitLibChanged) {
+      if (settingsChanged || (s.streamKind === "plan") !== usePlan || s.streamProvider !== provider || s.streamPolicyRev !== policyRev || s.streamLibraryRev !== libraryRev || domainChanged || modelConfigChanged || reviewKeyChanged || credChanged || unitLibChanged) {
         const st = s.stream;
         s.stream = null;
         // T318 B1 · 哪几格变了随 cancel 交下去，并进这只进程的 `CLI closed` / `Codex app-server closed`（rebuild.changed）
         const rebuild = rebuildFacts(
-          { model: s.streamModel ?? null, effort: s.streamEffort ?? null, subagentFloor: s.streamSubagentFloor ?? null, plan: s.streamKind === "plan", provider: s.streamProvider ?? null, policyRev: s.streamPolicyRev ?? null, libraryRev: s.streamLibraryRev ?? null, domainKey: s.streamDomainKey ?? null, modelConfigRev: s.streamModelConfigRev ?? null, credRev: s.streamCredRev ?? null, unitLibKey: s.streamUnitLibKey ?? null },
-          { model, effort, subagentFloor, plan: usePlan, provider, policyRev, libraryRev, domainKey: dctx.fingerprint, modelConfigRev, credRev, unitLibKey },
+          { model: s.streamModel ?? null, effort: s.streamEffort ?? null, subagentFloor: s.streamSubagentFloor ?? null, plan: s.streamKind === "plan", provider: s.streamProvider ?? null, policyRev: s.streamPolicyRev ?? null, libraryRev: s.streamLibraryRev ?? null, domainKey: s.streamDomainKey ?? null, modelConfigRev: s.streamModelConfigRev ?? null, reviewKey: s.streamReviewKey ?? null, credRev: s.streamCredRev ?? null, unitLibKey: s.streamUnitLibKey ?? null },
+          { model, effort, subagentFloor, plan: usePlan, provider, policyRev, libraryRev, domainKey: dctx.fingerprint, modelConfigRev, reviewKey, credRev, unitLibKey },
         );
-        void st.cancel(0, domainChanged || modelConfigChanged || credChanged || unitLibChanged ? "bindings_rebuild" : "model_rebuild", { rebuild });
+        void st.cancel(0, domainChanged || modelConfigChanged || reviewKeyChanged || credChanged || unitLibChanged ? "bindings_rebuild" : "model_rebuild", { rebuild });
       } else {
         s.stream.updateCallbacks(this.buildCallbacks(s, turnId));
         return s.stream;
@@ -2188,7 +2197,7 @@ export class ProjectSessionManager {
     // 补不上 ⇒ 不续（engine/resume-origin.ts 头注释），新会话一报 id 就覆盖它
     let resumeSessionId = this.sessionIdForProvider(projectId, provider) ?? undefined;
     const known = this.resumeOriginOf(projectId, provider, resumeSessionId);
-    // 三家同一条路：gemini 的帧只发给声明了 `account.locate-session` 与 `account.gemini` 的接入端（recoverResumeOrigin 里把关），否则 `agent_unsupported` ⇒ 不续
+    // 三家同一条路：gemini 的帧只发给声明了 `account.locate-session` 与 `account.antigravity` 的接入端（recoverResumeOrigin 里把关），否则 `agent_unsupported` ⇒ 不续
     const accountProvider = accountProviderOf(provider);
     const recovered = !resumeSessionId ? null : await recoverResumeOrigin(accountProvider, resumeSessionId, { projectId }, known);
     const origin = recovered?.origin ?? null;
@@ -2298,7 +2307,7 @@ export class ProjectSessionManager {
       boundedContext: true,
       addDirs,
       // Gemini seats do not mount the company Library (gemini-session.ts `libraryDir`)
-      ...(provider === "gemini" ? { libraryDir: cfg.libraryRoot } : {}),
+      ...(provider === "gemini" ? { libraryDir: cfg.libraryRoot, mcpLauncher: mcpLauncherOf(tools) } : {}),
       settings,
       resumeSessionId,
       resumeOrigin: resumeSessionId ? origin : null,
@@ -2318,6 +2327,8 @@ export class ProjectSessionManager {
       // genkiai-sim（模拟器调试环 CLI）：bin/ 进 PATH + 项目/端口标识，AI 直接 `genkiai-sim <verb>`。
       // 1-8 · review CLI 的合并模型目录：GENKIAI_MODEL_CATALOG_PATH 指席位临时区里那份（工作机上的路径）
       envFiles: reviewEnvFiles(),
+      // 自建端点 Review model 的 key：只走 secrets（不进 env 增量）
+      seatSecrets: reviewSecrets(meta, cfg),
       extraEnv: {
         ...reviewEnvironment(meta, cfg),
         // 2026-09-22 · 自建端点：Claude CLI 改打 ANTHROPIC_BASE_URL（+ token）；按本轮 model id 反查它那条端点（可多条），claude/codex ⇒ 空
@@ -2357,6 +2368,7 @@ export class ProjectSessionManager {
     s.streamLibraryRev = libraryFolderRevision();
     s.streamUnitLibKey = unitLibKey;
     s.streamModelConfigRev = modelConfigRev;
+    s.streamReviewKey = reviewKey;
     // review #1 · 记钉的那个版本（这只流的凭据就是它）：上面取 credRev 之后切了号，下一轮照样认得出要重建
     s.streamCredRev = pin.revision;
     s.streamHome = home;

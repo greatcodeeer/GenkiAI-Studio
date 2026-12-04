@@ -84,13 +84,32 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 # 引擎 CLI：cloud-init 装的是当天 latest（不钉）；镜像里钉版本（缺省 = 母舰 2026-11-18 在用、过了 72 h 冷静期的那一版；Codex 0.169.0 实跑过 `gpt-6.2-sol` 与 `gpt-6.2-astra`，更低的版本没有测过这两档），升级 = 换 build arg 重出镜像。
 # 容器里不自更新：DISABLE_AUTOUPDATER 关 claude 的自更新（npm 全局目录归 root，genkiai 本来也写不了）。
-# gemini（可选引擎）：--ignore-scripts —— 包没有 install 脚本；只少了可选原生模块（node-pty / keytar）的编译，CLI 退回 child_process 与文件存储。它的自更新只在交互界面里跑，npm 全局目录归 root，容器里不会自更新。
 ARG CLAUDE_CODE_VERSION=2.1.325
 ARG CODEX_VERSION=0.169.0
-ARG GEMINI_CLI_VERSION=0.72.0
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" "@openai/codex@${CODEX_VERSION}" \
- && npm install -g --ignore-scripts "@google/gemini-cli@${GEMINI_CLI_VERSION}" \
  && npm cache clean --force
+# agy（Antigravity CLI，Gemini 席位的引擎）不在 npm 上：取钉死版本目录下本架构（BuildKit 的 TARGETARCH，经典构建器没有它 ⇒ dpkg）的 tarball，
+# 按这里钉死的 sha512 核过才解出包里唯一的文件 antigravity，装成 /usr/local/bin/agy（0755，归 root）。不跑 `agy install`（它改 shell rc 文件），
+# 不把厂商脚本接进 shell。哈希取自同一版本的发布清单（manifests/linux_amd64.json、linux_arm64.json 的 sha512）。升级 = 版本目录与两个哈希一起换。
+# 这里的二进制归 root，genkiai 写不了它；Studio 起的 agy 进程都带 AGY_CLI_DISABLE_AUTO_UPDATE=true，后台自更新是关的。最后的 `agy --version` 让架构 / libc 不合的二进制在构建期就失败。
+ARG AGY_VERSION_DIR=1.5.23-4790387785728000
+ARG AGY_SHA512_AMD64=cc4e39f1b45ea810ffebb0616d0d411202462429078fc95bd70ca944f6d9845c55b07c2a768107b19460aa8b7cdd83ec6894d050d43eba56dcee36414ca88397
+ARG AGY_SHA512_ARM64=88cae256113f33260a6bff218c23e69724f07d2e62a50637b0195b5082abd73e7d2189fde58ed7ee8d6014b1720e71feab529f9a3579ddc26834c3c9eeeaa4e3
+ARG TARGETARCH
+RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
+ && case "$arch" in \
+      amd64) asset=linux-x64/cli_linux_x64.tar.gz; sum="$AGY_SHA512_AMD64" ;; \
+      arm64) asset=linux-arm/cli_linux_arm64.tar.gz; sum="$AGY_SHA512_ARM64" ;; \
+      *) echo "no pinned Antigravity CLI build for $arch" >&2; exit 65 ;; \
+    esac \
+ && curl -fsSL --proto =https --proto-redir =https -o /tmp/agy.tar.gz "https://storage.googleapis.com/antigravity-public/antigravity-cli/${AGY_VERSION_DIR}/${asset}" \
+ && echo "${sum}  /tmp/agy.tar.gz" | sha512sum -c - \
+ && test "$(tar -tzf /tmp/agy.tar.gz)" = antigravity \
+ && mkdir /tmp/agy \
+ && tar -xzf /tmp/agy.tar.gz -C /tmp/agy --no-same-owner antigravity \
+ && install -m 0755 /tmp/agy/antigravity /usr/local/bin/agy \
+ && rm -rf /tmp/agy.tar.gz /tmp/agy \
+ && AGY_CLI_DISABLE_AUTO_UPDATE=true /usr/local/bin/agy --version
 # uv（内置 ElevenLabs MCP 经 uvx 起）：与 cloud-init 的 TENANT_UV_VERSION 同一版、同一个落点。不走 `curl … | sh`（构建期执行网上取来的脚本）：
 # 直接取官方发布的二进制压缩包，按这里钉死的 sha256 核过才解 —— 哈希取自同一版的 `<包>.sha256`，已下载实算核对过。
 # 升级 = 版本与两个哈希一起换。解包不留压缩包里的属主（--no-same-owner：root 解包缺省按包里的 uid 落盘）。

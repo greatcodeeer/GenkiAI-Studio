@@ -1,4 +1,4 @@
-import { reviewEnvironment, reviewEnvFiles } from "../project-settings.js";
+import { reviewEnvironment, reviewEnvFiles, reviewModelSecrets } from "../project-settings.js";
 import { effortForModel } from "@genkiai-studio/shared/models";
 import { normalizeEffortSetting } from "@genkiai-studio/shared/effort";
 /**
@@ -28,7 +28,7 @@ import { internalAskUrlFor } from "../config.js";
 import { expectedMcpServers, mcpConfigJson, primeSeatLibrary } from "../engine/mcp-config.js";
 import { CliStreamSession, type CancelReason, type EngineSession } from "../engine/cli-session.js";
 import { CodexAppSession } from "../engine/codex-session.js";
-import { GeminiAcpSession } from "../engine/gemini-session.js";
+import { GeminiAcpSession, mcpLauncherOf } from "../engine/gemini-session.js";
 import { seatEnforcesSettings } from "../domains/seat.js";
 import type { CodexPluginInstallHost } from "../engine/codex-plugin-install.js";
 import type { ChatTurnLease, ChatTurnRegistry } from "../chat/chat-turns.js";
@@ -702,8 +702,8 @@ export class CronSeat {
       addDirs,
       settings,
       model: devModel,
-      // Gemini 一个进程把 settings 里的 ask-user 服务起两次（gemini-session.ts `vouchGate`）：只有它要扣住担保凭据；Claude / Codex 席只起一次，不给
-      ...(provider === "gemini" ? { vouchGate: lease.vouchGate, libraryDir: cfg.libraryRoot } : {}),
+      // Gemini 席的 ask-user 服务由 CLI 在会话请求里才起（gemini-session.ts `vouchGate`）：担保凭据的领取只在那个请求里开放；Claude / Codex 席的服务随进程起，不给
+      ...(provider === "gemini" ? { vouchGate: lease.vouchGate, libraryDir: cfg.libraryRoot, mcpLauncher: mcpLauncherOf(tools) } : {}),
       // audit @ 2deeb563 F0 · effort 按活目录归一（自建模型 / 裁剪后的名单）
       effort: effortForModel(devModel, normalizeEffortSetting(this.deps.devEffortOf?.(projectId) ?? cfg.effort), currentCatalog()),
       // audit @ 2deeb563 F2 · 额度归因：自建端点 ⇒ null（撞限只落日志，不进切号 / 重启的自愈闸）；Codex 传输忽略
@@ -740,6 +740,7 @@ export class CronSeat {
       internalAskUrl: internalAskUrlFor(cfg),
       timezone: cfg.timezone,
       envFiles: reviewEnvFiles(), // 1-8 · review CLI 的合并模型目录（GENKIAI_MODEL_CATALOG_PATH → 席位临时区里那份）
+      seatSecrets: reviewModelSecrets(review), // 自建端点 Review model 的 key：只走 secrets（不进 env 增量）
       extraEnv: {
         ...(silenceWatch?.env ?? {}), // 部署者没设才注入的 CLI 超时默认（设了的经 process.env 原样到场）；与 idleTimeoutMs 同源同刻算
         ...reviewEnvironment({ reviewModel: review.model, reviewEffort: review.effort }, cfg),

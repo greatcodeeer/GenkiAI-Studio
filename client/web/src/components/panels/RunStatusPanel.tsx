@@ -9,6 +9,7 @@ import { formatAccountQuota, QuotaToolRow } from "./QuotaRow.js";
 import { useIsDemo } from "../common/DemoBand.js";
 import { Loading } from "../common/loading.js";
 import { cliAccountPlatformsFor } from "../../lib/account-platforms.js";
+import { cliProviderIconUrl } from "./cliProviderIcons.js";
 import { StatusCard } from "./StatusCard.js";
 import { t } from "../../i18n.js";
 
@@ -633,7 +634,7 @@ export function CliAccountsBlock({ accounts, platforms: only = null, isOwner, di
           return (
             <div key={`${provider}:${account.id}`} className="cli-acct-item">
               <div className={`cli-acct-row${account.inUse ? " active" : ""}`} title={account.dir}>
-                <PlatformBadge provider={provider} />
+                <PlatformIcon provider={provider} />
                 {/* 状态灯（2026-08-21 Ethan 裁定）：绿灯只属于**登录过**且正在用的账号；
                     加了没登录 ⇒ 红灯引导去登录；登录过的待机账号中性灰。 */}
                 <span className={`cli-acct-dot${!signedIn ? " err" : account.inUse ? " on" : pending ? " pending" : ""}`} />
@@ -739,7 +740,8 @@ export function CliAccountsBlock({ accounts, platforms: only = null, isOwner, di
                     title={reason ?? t("run.cliAccountAddFirst", { provider: cliProviderLabel(provider) })}
                     onClick={() => pickPlatform(provider)}
                   >
-                    <PlatformBadge provider={provider} />
+                    <PlatformIcon provider={provider} decorative />
+                    <span className="cli-acct-add-name">{cliProviderLabel(provider)}</span>
                     {reason !== null && <span className="cli-acct-add-reason">{reason}</span>}
                   </button>
                 );
@@ -752,9 +754,14 @@ export function CliAccountsBlock({ accounts, platforms: only = null, isOwner, di
   );
 }
 
-/** 行首平台徽标：平台名的小药丸（一家一个色调，panels.css `.cli-acct-badge`）。是文字，读屏读出来就是平台名。 */
-export function PlatformBadge({ provider }: { provider: CliAccountProvider }) {
-  return <span className={`cli-acct-badge ${provider}`}>{cliProviderLabel(provider)}</span>;
+/**
+ * 平台图标（panels.css `.cli-acct-picon`）。账号行里它就是平台的名字：读屏念平台名、悬停出平台名，旁边不写字。
+ * `decorative`：旁边已经写着平台名（Add 的平台菜单）⇒ 读屏跳过它、不出悬停提示。
+ */
+export function PlatformIcon({ provider, decorative = false }: { provider: CliAccountProvider; decorative?: boolean }) {
+  const name = cliProviderLabel(provider);
+  const style = { "--picon": `url("${cliProviderIconUrl(provider)}")` } as CSSProperties;
+  return decorative ? <span className={`cli-acct-picon ${provider}`} style={style} aria-hidden="true" /> : <span className={`cli-acct-picon ${provider}`} style={style} role="img" aria-label={name} title={name} />;
 }
 
 /** 超长显示名缩字号（**不打省略号**——Ethan 直接指令；昵称（邮箱）合并后行更长，阈值随之放宽）。 */

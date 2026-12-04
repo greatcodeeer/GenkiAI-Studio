@@ -393,9 +393,10 @@ export const PROC_TREE_MAX = 64;
 // ─── 两端（与 root 侧助手）共用的几个机器事实（5-2：从前 Studio / 接入端 / genkiai-seat-run 各抄一份）─────────────────────
 /**
  * 以席位身份起的二进制（按 basename 判）：接入端的起法（seat.ts）、Studio 的预判（engine/exec.ts）、root 侧 genkiai-seat-run 的白名单都是这一份。
+ * 三只引擎 CLI：`claude`、`codex`、`agy`（Antigravity CLI，provider `gemini` 的席位跑的就是它）。
  * genkiai-seat-run 是 python、import 不了 —— proc-smoke「对账·SEAT_BINARIES = genkiai-seat-run」与 relay host-hardening-static ② 逐字对拍。
  */
-export const SEAT_BINARIES: readonly string[] = ["claude", "codex", "gemini", "npm", "npx", "pnpm", "yarn", "bun"];
+export const SEAT_BINARIES: readonly string[] = ["claude", "codex", "agy", "npm", "npx", "pnpm", "yarn", "bun"];
 export function isSeatBinary(command: string): boolean {
   return SEAT_BINARIES.includes(command.slice(command.lastIndexOf("/") + 1));
 }
@@ -484,6 +485,23 @@ export function cbHeaderAllowed(name: string, value: unknown): boolean {
  */
 export const SEAT_TOKEN_ENV = "GENKIAI_SEAT_TOKEN";
 export const SEAT_TOKEN_HEADER = "x-genkiai-seat-token";
+/**
+ * Review 模型的环境变量名（Studio → 席位 → review / bugfinder CLI）。全部可缺，只在用得上时才设。CLI 是纯 `.mjs`、不 import 这里，
+ * 它们读的是同名的字面量（`skills/review/cli.mjs`、`skills/bugfinder/cli.mjs`）。
+ * - `REVIEW_MODEL_ENV` / `REVIEW_EFFORT_ENV`：Review 的 model id 与档位。档位可以是空串（这条 model 没有档位）。
+ * - `REVIEW_PROVIDER_ENV`：这条 model 在目录里的 provider（`claude | codex | gemini | custom`）。CLI 仍按目录文件定 provider，这一格只在它的报错里对账。
+ * - `REVIEW_BASE_URL_ENV` / `REVIEW_AUTH_TOKEN_ENV` / `REVIEW_MAX_CONTEXT_TOKENS_ENV`：Review 是自建端点的 model 时的传输。
+ *   端点不要 key 时这一格是占位值（`genkiai-custom-endpoint`），窗口可缺。key 走席位的 secrets，不进记日志的 env 增量。
+ * - `AGY_HOME_ENV`：接入端账号目录下一条路径固定的软链（`accounts/gemini-active-home`），指向在用且已登录的 Gemini 账号家目录。没有这样的账号时链接不在。
+ *   Gemini reviewer 解析它，以账号家目录为 `HOME` 起 `agy -p`。接入端的凭据钩子在宿主身份下给每只席位二进制与宿主 node 跑手设，值不随切号变。单元身份下不设。
+ */
+export const REVIEW_MODEL_ENV = "GENKIAI_REVIEW_MODEL";
+export const REVIEW_EFFORT_ENV = "GENKIAI_REVIEW_EFFORT";
+export const REVIEW_PROVIDER_ENV = "GENKIAI_REVIEW_PROVIDER";
+export const REVIEW_BASE_URL_ENV = "GENKIAI_REVIEW_BASE_URL";
+export const REVIEW_AUTH_TOKEN_ENV = "GENKIAI_REVIEW_AUTH_TOKEN";
+export const REVIEW_MAX_CONTEXT_TOKENS_ENV = "GENKIAI_REVIEW_MAX_CONTEXT_TOKENS";
+export const AGY_HOME_ENV = "GENKIAI_AGY_HOME";
 /** token 载荷（base64url）的最长字符数：归属 ≤ 120 个字符（UTF-8 至多 480 字节）+ 机器 / 通道 id + 两个时刻，放得下且有余。 */
 const SEAT_TOKEN_PAYLOAD_MAX = 1024;
 /**
@@ -668,10 +686,12 @@ export type AccountProvider = (typeof ACCOUNT_PROVIDERS)[number];
 /** 账号通道的能力名（进 hello.agent.capabilities；每个接入端都声明，Studio 不按它设闸）。 */
 export const ACCOUNT_CAPABILITIES = ["account.list", "account.switch", "account.manage", "account.login", "account.usage", "account.probe", "account.locate-session"] as const;
 /**
- * Gemini 账号的能力名（进 hello.agent.capabilities）：认得 Gemini 注册表与登录的接入端才声明（UID 隔离的机器上不声明）。
- * Studio 按它设闸：带 `provider:"gemini"` 的帧只发给声明了它的接入端 —— 不认识的接入端过不了帧校验、整帧丢掉，请求只会干等到超时。
+ * Gemini 账号的能力名（进 hello.agent.capabilities）：以 Antigravity CLI（`agy`）跑 Gemini 账号的接入端才声明（UID 隔离的机器上不声明）。
+ * Studio 按它设闸：provider `gemini` 只在声明了它的接入端上可用，带 `provider:"gemini"` 的帧只发给这样的接入端 ——
+ * 不认识的接入端过不了帧校验、整帧丢掉，请求只会干等到超时。接入端只声明 `account.gemini`、没有这一条 ⇒ Studio 不读那个名字，
+ * gemini 在它上面就是 `unavailable`。
  */
-export const ACCOUNT_GEMINI_CAPABILITY = "account.gemini";
+export const ACCOUNT_ANTIGRAVITY_CAPABILITY = "account.antigravity";
 /** 账号 id 的形状（= 注册表的 id 判据；多账号化后是自由短串）。 */
 export const ACCOUNT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/i;
 /** 回执有界（S5）：每家账号数、标签、邮箱、目录、事件文本的上限。 */
@@ -683,6 +703,13 @@ export const ACCOUNT_DIR_MAX = 4096;
 export const ACCOUNT_TEXT_MAX = 8192;
 /** 贴回来的授权码上限（真码 100+ 字符；再长就不是码了）。 */
 export const ACCOUNT_LOGIN_INPUT_MAX = 4096;
+/**
+ * gemini 登录（`agy acp --login`）一次输入的上限，按 UTF-8 字节数。输入是当一行写进 pty 的：macOS 的终端规范模式一行最多 1024 字节（含行尾），
+ * 实测 1000 个字符的一行送得到、1024 个字符的送不到（CLI 一个字节都读不出，登录就停在那里）。落地页的整条 URL 在真流程的形状下约 670 个字符。
+ */
+export const ACCOUNT_AGY_LOGIN_INPUT_MAX_BYTES = 1000;
+/** `account.login-input` 的 `attempt`（一次提交的 id，接入端在 `input` 回执里原样带回）。 */
+export const ACCOUNT_LOGIN_ATTEMPT_RE = /^[A-Za-z0-9._:-]{1,64}$/;
 /** 探测用的模型 id（Studio 按自己的模型目录挑、接入端只拿来发那 1 个 token）。 */
 export const ACCOUNT_PROBE_MODEL_RE = /^[a-z0-9][a-z0-9._[\]-]{0,99}$/i;
 /** `account.probe` 可带的 effort：Claude API `output_config.effort` 的档（GA，无 beta 头）。Studio 给的是 Assistant 席的档
@@ -695,7 +722,7 @@ export const ACCOUNT_PROBE_HEADERS: readonly string[] = ["5h", "7d", "7d_oi"].fl
 export interface AccountView {
   id: string;
   label: string;
-  /** claude = CLAUDE_CONFIG_DIR，codex = CODEX_HOME，gemini = `<GEMINI_CLI_HOME>/.gemini`（工作机上的绝对路径）。 */
+  /** claude = CLAUDE_CONFIG_DIR，codex = CODEX_HOME，gemini = `<账号家目录>/.gemini`（工作机上的绝对路径）。 */
   dir: string;
   /**
    * `dir` 就是这台机器上的缺省目录（接入端家目录下的 `~/.claude` / `~/.codex`：席位不设 CLAUDE_CONFIG_DIR / CODEX_HOME，`.claude.json` 在家目录里）。
@@ -718,7 +745,7 @@ export interface AccountProviderView {
   revision: number;
   accounts: AccountView[];
 }
-/** `gemini` 只有声明了 `ACCOUNT_GEMINI_CAPABILITY` 的接入端才带。 */
+/** `gemini` 只有声明了 `ACCOUNT_ANTIGRAVITY_CAPABILITY` 的接入端才带。 */
 export interface AccountsView {
   claude: AccountProviderView;
   codex: AccountProviderView;
@@ -753,7 +780,14 @@ export interface AccountUsage {
   gemini?: Record<string, AccountQuota>;
 }
 export type AccountLoginMode = "token" | "file";
-export type AccountLoginEventKind = "url" | "code" | "prompt" | "error" | "done";
+/**
+ * `input`：接入端对 Studio 交来的那一串的回执。
+ * - 提交带了 `attempt`（claude 与 gemini 的登录都一样）⇒ 每一次都回，`attempt` 原样带回：`taken: true` = 写的回调报成功，
+ *   那一串交进了 CLI 的 stdin 管道（pty 登录是中继的控制管道；中继写不进终端就挂断 CLI，登录以失败的终局结束）。gemini 的会话此后不再收输入。
+ *   `taken: false` = 没写，`text` 是给用户看的原因（会话不在等码、超过一行的上限、CLI 已经退了 / stdin 已经关了、写报错）。
+ * - 提交没带 `attempt`（上一版 Studio）⇒ 只有 gemini 写进去了才回一条 `{ text: null }`，不带 `attempt` / `taken`。
+ */
+export type AccountLoginEventKind = "url" | "code" | "prompt" | "input" | "error" | "done";
 /** 登录终局（`kind:"done"`）带的现场：退出码、令牌落没落（`gotToken`，只是布尔）、凭据落盘核验、凭据版本变没变、打过码的屏幕诊断。 */
 export interface AccountLoginDone {
   ok: boolean;
@@ -767,7 +801,17 @@ export interface AccountLoginDone {
   cancelled: boolean;
 }
 
-export interface AccountLoginEventFrame extends Partial<AccountLoginDone> { t: "account.login-event"; ch: ChannelId; kind: AccountLoginEventKind; text: string | null; reset?: boolean }
+export interface AccountLoginEventFrame extends Partial<AccountLoginDone> {
+  t: "account.login-event";
+  ch: ChannelId;
+  kind: AccountLoginEventKind;
+  text: string | null;
+  reset?: boolean;
+  /** `kind:"input"`：回执对应的那一次提交（`account.login-input` 的 `attempt`）。 */
+  attempt?: string;
+  /** `kind:"input"` 且带 `attempt`：写的回调报成功了吗（含义见 AccountLoginEventKind）。 */
+  taken?: boolean;
+}
 /** `account.login` 的回执：CLI 起来了（`pty` = 向中继要的窗口；管道 ⇒ null）。 */
 export interface AccountLoginStarted { pid: number; mode: AccountLoginMode; dir: string; bin: string; pty: { cols: number; rows: number } | null }
 /** `account.probe` 的回执：上游的 HTTP 状态 + ACCOUNT_PROBE_HEADERS 里带到的那几个头（数字串）。 */
@@ -941,8 +985,9 @@ SHAPES["account.list"] = {};
 SHAPES["account.switch"] = { provider: isProvider, accountId: isAccountId };
 SHAPES["account.manage"] = { provider: isProvider, op: oneOf("add", "remove", "rename"), accountId: isAccountIdOrNull, label: strMaxOrNull(ACCOUNT_LABEL_MAX), dir: strMaxOrNull(ACCOUNT_DIR_MAX) };
 SHAPES["account.login"] = { ch: isCh, provider: isProvider, accountId: isAccountId };
-SHAPES["account.login-event"] = { ch: isCh, kind: oneOf("url", "code", "prompt", "error", "done"), text: strMaxOrNull(ACCOUNT_TEXT_MAX) };
-SHAPES["account.login-input"] = { ch: isCh, text: strMax(ACCOUNT_LOGIN_INPUT_MAX) };
+const isOptAttempt: Check = (v) => v === undefined || (isStr(v) && ACCOUNT_LOGIN_ATTEMPT_RE.test(v as string));
+SHAPES["account.login-event"] = { ch: isCh, kind: oneOf("url", "code", "prompt", "input", "error", "done"), text: strMaxOrNull(ACCOUNT_TEXT_MAX), attempt: isOptAttempt, taken: (v) => v === undefined || isBool(v) };
+SHAPES["account.login-input"] = { ch: isCh, text: strMax(ACCOUNT_LOGIN_INPUT_MAX), attempt: isOptAttempt };
 SHAPES["account.login-cancel"] = { ch: isCh };
 SHAPES["account.usage"] = { provider: (v) => v === null || isProvider(v) };
 SHAPES["account.probe"] = { accountId: isAccountId, tokenIssuedAt: isNumOrNull, model: (v) => isStr(v) && ACCOUNT_PROBE_MODEL_RE.test(v as string), effort: (v) => v === undefined || v === null || (isStr(v) && (ACCOUNT_PROBE_EFFORTS as readonly string[]).includes(v)) };

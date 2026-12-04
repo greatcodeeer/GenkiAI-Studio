@@ -19,7 +19,7 @@
  * - **切换期准入闸**（2026-09-13 直改㉞，`host-drain.ts`）：进 snapshotting / switching / restarting（`HOST_DRAIN_STATES`，
  *   与客户端 Updating 遮罩同表）即关闸，四席拒新轮（对话 / 引擎 / Assistant 持有、cron 跳过、Auto-Run 拒）；
  *   任何退回非切换态（update_failed / idle …）即开闸并放持有的轮。关闸与 busy 判定同一同步段，判空闲后插不进新轮 ——
- *   从前快照 / apply（最坏 13 分钟）期间进来的新轮会被重启砍掉（AUDIT 054c9747 [0]）；
+ *   从前快照 / apply（最坏约 19 分钟）期间进来的新轮会被重启砍掉（AUDIT 054c9747 [0]）；
  * - 切换前**必定**先调备份层的一次性快照当回退点，快照不 ok 就不切；
  * - 切换 = `current` 软链指向新 release + root 助手装 cron/幂等迁移，然后走既有 MainProjectRestarter
  *   （release 形态：不 build、只重启自己，pm2 拉起的就是新软链指向的 dist）。

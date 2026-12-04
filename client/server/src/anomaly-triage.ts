@@ -176,8 +176,8 @@ export interface OneShotRoute {
 /**
  * Model, effort and CLI of a one-shot call (`claude -p` / `codex exec`). The provider comes from the live catalog
  * (`providerOf`), not from the id's prefix, so a model the admin listed under Gemini with any name counts as Gemini.
- * The Gemini CLI is only driven through ACP by the seats: a Gemini model runs on the release default Dev model, with the
- * effort resolved for that model. Custom-endpoint models take the Claude CLI transport (`transportOf`).
+ * One-shots run only `claude -p` and `codex exec`. The Antigravity CLI (`agy`) runs Gemini in the seats only, so a Gemini
+ * model runs on the release default Dev model, with the effort resolved for that model. Custom-endpoint models take the Claude CLI transport (`transportOf`).
  */
 export function oneShotRoute(model: string, effort: string): OneShotRoute {
   const transport = transportOf(providerOf(model));

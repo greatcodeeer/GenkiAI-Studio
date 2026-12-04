@@ -10,7 +10,7 @@
  *
  * 模型路由按活目录给的 provider（`oneShotRoute`）：Codex 模型走 `codex exec`（终稿用 `--output-last-message` 落文件，
  * 它的 stdout 混着会话预告，正则捞终稿必然脆），Claude / 自建端点走 `claude -p`（stdout 即终稿），
- * Gemini 模型改跑出厂缺省 Dev 模型（Gemini CLI 只由席位经 ACP 驱动）。传输（自建端点的 env、平台额度的网关 env / Codex 覆盖参数 / key）
+ * Gemini 模型改跑出厂缺省 Dev 模型（一次性调用只起 `claude -p` / `codex exec`，Gemini 只在席位里经 Antigravity CLI 跑）。传输（自建端点的 env、平台额度的网关 env / Codex 覆盖参数 / key）
  * 按真正跑的那个模型由 `oneShotTransport` 给，与异常分诊同一份。
  * 两种 argv 形状都在 2026-07-30 实测跑通过。
  */

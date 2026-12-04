@@ -13,7 +13,7 @@
  * 身份判据在 units/identity.ts，退役形态的检查在启动时（config.ts `assertExecMode`）。
  */
 import type { ExecFileOptions, SpawnOptions, SpawnOptionsWithStdioTuple, StdioPipe } from "node:child_process";
-import { isSeatBinary, linkGraceMs, SEAT_BINARIES, type ChannelId, type FdOffsets, type ProcMember, type ProcSession, type ProcSignalScope, type ProcStats } from "@genkiai-studio/shared/agent-protocol";
+import { isSeatBinary, linkGraceMs, REVIEW_AUTH_TOKEN_ENV, SEAT_BINARIES, type ChannelId, type FdOffsets, type ProcMember, type ProcSession, type ProcSignalScope, type ProcStats } from "@genkiai-studio/shared/agent-protocol";
 import { mkdirSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
@@ -53,22 +53,34 @@ export function augmentSeatEnv<E extends NodeJS.ProcessEnv>(env: E, ctx: TenantC
 
 /**
  * 2-8（E11 / C13）：席位二进制用哪个模型账号 —— cli-credentials.ts 的镜像里的活跃账号 id（`activeAccountRef`）。Studio 只把 `{provider, id}` 放进
- * `proc.spawn.tag.account`；令牌、CLAUDE_CONFIG_DIR / CODEX_HOME / GEMINI_CLI_HOME 由接入端起进程那一刻按它本地查注册表并入（client/agent/src/account.ts
+ * `proc.spawn.tag.account`；令牌、CLAUDE_CONFIG_DIR / CODEX_HOME / `agy` 的账号环境由接入端起进程那一刻按它本地查注册表并入（client/agent/src/account.ts
  * `seatCredentials`）。自建端点（ANTHROPIC_BASE_URL）不给 CLI 读的令牌名（改名给席位里的独立 Claude 跑手）的那条不变量也在接入端守（seat.ts `withSeatCredentials`）。
- * 只有 claude / codex / gemini 三个引擎二进制问（包管理器与宿主工具用不着模型账号）。
+ * 只有 claude / codex / agy 三个引擎二进制问（包管理器与宿主工具用不着模型账号）。`agy`（Antigravity CLI）跑的是 gemini 账号。
  */
 export type SeatAccountRef = { provider: CliAccountProvider; id: string };
 function seatAccountFor(command: string): SeatAccountRef | null {
   const bin = basename(command);
-  return bin === "claude" || bin === "codex" || bin === "gemini" ? activeAccountRef(bin) : null;
+  if (bin === "agy") return activeAccountRef("gemini");
+  return bin === "claude" || bin === "codex" ? activeAccountRef(bin) : null;
+}
+
+/** 只许经 secrets 指名进席位的键：Review 自建端点的 key（project-settings.ts `reviewModelSecrets`，调用方显式交给 spawn 的 seatSecrets）。
+ *  env 里的同名值（Studio 自己环境里继承来的、调用方误放的）一律剥掉，不进 env 增量，也不升格成 secrets。 */
+const SECRET_ONLY_ENV: readonly string[] = [REVIEW_AUTH_TOKEN_ENV];
+function withoutSecretOnlyEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (!SECRET_ONLY_ENV.some((k) => env[k] !== undefined)) return env;
+  const rest = { ...env };
+  for (const k of SECRET_ONLY_ENV) delete rest[k];
+  return rest;
 }
 
 /**
  * 一次 spawn 要交给接入端的三样东西：**env**（`agentSpawn` 按 `tenantEnvDelta` 只送增量）、**指名放行的凭据**（`proc.spawn.secrets`：只有本 Space
  * 自己绑的 seatSecrets）与**账号引用**（`tag.account`，2-8）。席位环境的白名单（SEAT_ENV_ALLOW）只在接入端做：它对「接入端环境 + 增量」过筛子，
  * 再**之后**并入 secrets、再之后按账号引用本地并入模型账号的令牌 —— review#1 F1 那条「先筛、再指名放」的次序由接入端守。
- * - 席位二进制：env + CDP 网关追加；secrets = 租户绑的 seatSecrets；claude / codex / gemini 另带 `account`（模型账号令牌**不在** secrets 里，E11）；
+ * - 席位二进制：env + CDP 网关追加；secrets = 租户绑的 seatSecrets；claude / codex / agy 另带 `account`（模型账号令牌**不在** secrets 里，E11）；
  * - 其余（git / node / 宿主工具）：env 原样，seatSecrets 原样随 secrets 走（接入端并进去，与从前 `{...env, ...seatSecrets}` 同义）。
+ * - 两种都先从 env 剥掉 `SECRET_ONLY_ENV`：这些键只认调用方显式给的 seatSecrets。
  * 纯函数（除了读账号镜像），冒烟直验。
  */
 export function seatSpawnEnv(
@@ -77,7 +89,7 @@ export function seatSpawnEnv(
   env: NodeJS.ProcessEnv | undefined,
   seatSecrets?: Readonly<Record<string, string>> | null,
 ): { env: NodeJS.ProcessEnv; secrets: Record<string, string> | null; account: SeatAccountRef | null } {
-  const base = env ?? process.env;
+  const base = withoutSecretOnlyEnv(env ?? process.env);
   const tenant = Object.fromEntries(Object.entries(seatSecrets ?? {}).filter(([, v]) => !!v));
   const secrets = Object.keys(tenant).length ? tenant : null;
   if (!isSeatBinary(command)) return { env: base, secrets, account: null };

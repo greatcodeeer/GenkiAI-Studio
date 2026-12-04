@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, confirmDialog, createTeamChoices, defaultCreateTeamId, removeProjectLocal, useAuthStore, useProjectContext, useTeamsStore, useToastStore } from "@genkiai-studio/shared";
-import { EMPTY_MODEL_SETTINGS, defaultProjectSettings, modelSettingsOf, projectModelsDirty, useModelCatalog, type ProjectModelSettings } from "@genkiai-studio/shared";
+import { EMPTY_MODEL_SETTINGS, defaultProjectSettings, modelSettingsOf, projectModelsDirty, reviewProvidersOf, useModelCatalog, type ProjectModelSettings } from "@genkiai-studio/shared";
 import { ProjectModelTable } from "./ProjectModelTable.js";
 import { ContextRow } from "../panels/ContextRow.js";
 import type { ProjectSettings } from "@genkiai-studio/shared";
@@ -192,7 +192,7 @@ export function ProjectSettingsModal(props: ProjectSettingsModalProps) {
               </button>
             )}
             {(!catalogLoaded || catalogFailed) && <div className="ps-load-error"><p>{catalogFailed ? "Could not load models." : "Loading models…"}</p>{catalogFailed && <button onClick={retryCatalog}>Retry</button>}</div>}
-            {advancedOpen && <ProjectModelTable value={draft} defaults={effectiveCfg} catalog={choices} onChange={setDraft} disabled={!catalogLoaded || !isOwner || saving || deleting} />}
+            {advancedOpen && <ProjectModelTable value={draft} defaults={effectiveCfg} catalog={choices} reviewProviders={reviewProvidersOf(cfg?.reviewProviders ? cfg : meta)} onChange={setDraft} disabled={!catalogLoaded || !isOwner || saving || deleting} />}
           </div>
         )}
 

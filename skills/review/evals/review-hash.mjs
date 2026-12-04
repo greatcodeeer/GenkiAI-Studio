@@ -1,6 +1,6 @@
 // skills/review/evals/review-hash.mjs
 //
-// T320 · reviewer 的指纹与评测新鲜度。`reviewHash` = 四个文件内容的 sha256（顺序固定；每个文件前面垫相对路径与 NUL，
+// T320 · reviewer 的指纹与评测新鲜度。`reviewHash` = 五个文件内容的 sha256（顺序固定；每个文件前面垫相对路径与 NUL，
 // 两个文件之间的字节挪动也算变化）。score.mjs 把它写进 last-run.json；smoke:review-evals-fresh 用 `evalsFreshness`
 // 对照活文件 —— 改了 reviewer 的 prompt / 工具 / 传输而没重打分 ⇒ 红。
 import { createHash } from "node:crypto";
@@ -13,6 +13,7 @@ export const REVIEW_HASH_FILES = [
   "skills/review/context.mjs",
   "skills/review/prefetch.mjs",
   "skills/review/claude-runner.mjs",
+  "skills/review/gemini-runner.mjs",
 ];
 export const CODE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 export const LAST_RUN_REL = "skills/review/evals/last-run.json";

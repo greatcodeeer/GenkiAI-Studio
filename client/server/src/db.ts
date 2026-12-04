@@ -1,7 +1,7 @@
 import type { ProjectModelSettings } from "@genkiai-studio/shared/types";
 import { isMeetingOpening, type MeetingOpening } from "@genkiai-studio/shared/meeting";
 import type { ProjectNote } from "@genkiai-studio/shared/project-notes";
-import { MODEL_PROVIDERS, RETIRED_MODEL_IDS } from "@genkiai-studio/shared/models";
+import { MODEL_PROVIDERS, RETIRED_MODEL_IDS, type ModelRole } from "@genkiai-studio/shared/models";
 /**
  * SQLite 持久层（better-sqlite3，同步 API）。
  * 一个文件管 schema + 全部 DAO；行 ↔ 领域对象的映射就地完成。
@@ -1064,9 +1064,17 @@ export function openDb(dataDir: string) {
     // 出厂换代表 `RETIRED_MODEL_IDS`（2026-09-02 fable-5 → fable-5-1 起；2026-11-10 起 fable-5 / fable-5-1 都直指 fable-5-2）：
     // 钉旧 id 的项目行 / 席位行**原地跟随**后继。必须排在下面的通配 NULL 之前 —— 否则换代那一刻旧 id 出白名单，
     // 钉着它的项目会被抹回全局默认。Space 覆写名单里的旧 id 由 model-config.ts 读盘时跟随，所以这里不用再看活目录。
-    for (const [retired, successor] of Object.entries(RETIRED_MODEL_IDS)) {
-      for (const col of ["model", "chat_model", "design_model", "review_model", "subagent_claude_model", "subagent_codex_model"]) db.prepare(`UPDATE projects_meta SET ${col} = ? WHERE ${col} = ?`).run(successor, retired);
-      db.prepare(`UPDATE staffs SET model = ? WHERE model = ?`).run(successor, retired);
+    // 按角色判：这一列所属角色在活目录上的名单（`modelsFor(role)`）列着这个 id 就不跟随（自建端点可以用一个已退役的出厂 id 当自己的
+    // model 名，收自建 model 的角色留着它）；角色不收它（Assistant、Claude / Codex 子代理下限）⇒ 照样跟到后继
+    const columns: [string, string, ModelRole][] = [
+      ["projects_meta", "model", "dev"], ["projects_meta", "chat_model", "chat"], ["projects_meta", "design_model", "design"], ["projects_meta", "review_model", "review"],
+      ["projects_meta", "subagent_claude_model", "subagentClaude"], ["projects_meta", "subagent_codex_model", "subagentCodex"], ["staffs", "model", "staff"],
+    ];
+    for (const [table, col, role] of columns) {
+      const keep = modelWhitelist(role);
+      for (const [retired, successor] of Object.entries(RETIRED_MODEL_IDS)) {
+        if (!keep.has(retired)) db.prepare(`UPDATE ${table} SET ${col} = ? WHERE ${col} = ?`).run(successor, retired);
+      }
     }
     // 2026-09-22 · 白名单取**活目录**（出厂 ⊕ Space model configuration）：studio.ts 在 openDb 之前 initModelConfig ——
     // 否则每次启动都会把钉着自建模型 / 管理员新增档位的项目覆写抹回默认。

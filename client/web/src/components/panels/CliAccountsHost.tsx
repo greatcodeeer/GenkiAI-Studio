@@ -7,13 +7,14 @@
  *    切项目 / 重连都不再弹，刷新归零——设置完成前每次全新进入都该再提醒；rubric R2③）。
  *    判定单源 shared `cliAccountsNeedSetup`。
  */
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import {
   accountSetupPromptVisible,
   AI_GATEWAY_PRICING_URL,
   aiBillingPromptVisible,
   beginCliAccountSetup,
   chooseAiBilling,
+  clearCliAccountError,
   dismissAiBillingPrompt,
   useAiBillingStore,
   cliLoginActive,
@@ -31,7 +32,7 @@ import {
   useCliLoginFlowStore,
   useConnectionStore,
 } from "@genkiai-studio/shared";
-import type { AiBillingMeta, CliAccountProvider, CliAccountsMeta, CliLoginFlow } from "@genkiai-studio/shared";
+import type { AiBillingMeta, CliAccountProvider, CliAccountsMeta, CliAccountView, CliLoginFlow } from "@genkiai-studio/shared";
 import { CliLoginModal } from "./CliLoginModal.js";
 import { t } from "../../i18n.js";
 
@@ -63,8 +64,37 @@ export function CliAccountsHost() {
     return () => clearInterval(timer);
   }, [loginActive]);
 
+  // 登录往前走了（换了链接 / 状态 / 设备码 / CLI 原话）⇒ 上一次交码的失败文案不再属于眼前这一步，清掉
+  const loginStep = cliLoginStepKey(flow, cliLoginFlowAccount(flow, cliAccounts));
+  const seenStep = useRef(loginStep);
+  useEffect(() => {
+    seenStep.current = settleCliLoginError(seenStep.current, loginStep);
+  }, [loginStep]);
+
   return cliAccountsHostView({ cliAccounts, isOwner, ready, flow, busy, codeDraft, dismissed, error, aiBilling, billingBusy, billingError, billingDismissed });
 }
+
+/** 引导里眼前这一步的指纹：哪个账号 + 登录会话的状态、链接、设备码与 CLI 原话。没有引导 = null。 */
+export function cliLoginStepKey(flow: CliLoginFlow | null, account: CliAccountView | null): string | null {
+  if (!flow) return null;
+  const login = account?.login;
+  return JSON.stringify([flow.provider, flow.id, login?.status ?? null, login?.url ?? null, login?.userCode ?? null, login?.message ?? null]);
+}
+
+/**
+ * 同一个引导里登录换了一步 ⇒ 清掉 store 里的账号动作失败（交码被拒、转交失败的文案只属于它出现时那一步）。
+ * 引导刚打开（上一步是 null）或换了账号不清：起登录本身的失败要留在模态上。返回下一次比较用的指纹。
+ */
+export function settleCliLoginError(previous: string | null, next: string | null): string | null {
+  if (previous !== null && next !== null && previous !== next && sameFlowStep(previous, next)) clearCliAccountError();
+  return next;
+}
+
+const sameFlowStep = (a: string, b: string): boolean => {
+  const [pa, ia] = JSON.parse(a) as unknown[];
+  const [pb, ib] = JSON.parse(b) as unknown[];
+  return pa === pb && ia === ib;
+};
 
 /**
  * host 的纯渲染决策（无 hook）：输入就是上面几个 store 切片。拆出来是为了让探针能在 SSR 下

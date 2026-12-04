@@ -2137,33 +2137,26 @@ button.claude-account-switch .spinner {
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
-/* 合并账号列表行首的平台徽标：平台名的小药丸，一家一个色调（Claude 暖黄 / Codex 蓝 / Gemini 紫，取主题的 warn / info / violet），
-   定宽让后面的状态灯与名字对齐。字色往正文色混一点：两个主题里小字都读得清。 */
-.cli-acct-badge {
-  --badge-tint: var(--text-3);
+/* 合并账号列表行首的平台图标（SVG 原文在 components/panels/cliProviderIcons.ts）：16px 方框，没有底、边与药丸，图形按自己的比例缩进方框。
+   Claude / Gemini 是彩色图（背景图），Codex 没有填色（遮罩 + currentColor，跟着两个主题的字色）。
+   行带额度那一行时整块文字居中，图标与状态灯一起上移半个额度行（2px 间距 + 10px×1.55 行高），落在名字那一行的正中。
+   只认行首有平台图标的行：Status 页的 root 放行行也用 .cli-acct-row / .cli-acct-dot / .cli-acct-usage，它的灯不动。 */
+.cli-acct-picon {
   flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 52px;
-  padding: 1px 0;
-  border-radius: var(--r-full);
-  background: color-mix(in srgb, var(--badge-tint) 14%, transparent);
-  color: color-mix(in srgb, var(--badge-tint) 78%, var(--text));
-  font-size: var(--fs-2xs);
-  font-weight: 600;
-  line-height: 1.5;
-  letter-spacing: 0.02em;
-  white-space: nowrap;
+  width: 16px;
+  height: 16px;
+  /* The element sets --picon inline (the provider's SVG as a data URL). `none` is the value when it does not. */
+  --picon: none;
+  background: var(--picon) center / contain no-repeat;
 }
-.cli-acct-badge.claude {
-  --badge-tint: var(--warn);
+.cli-acct-picon.codex {
+  background: currentColor;
+  -webkit-mask: var(--picon) center / contain no-repeat;
+  mask: var(--picon) center / contain no-repeat;
 }
-.cli-acct-badge.codex {
-  --badge-tint: var(--info);
-}
-.cli-acct-badge.gemini {
-  --badge-tint: var(--violet);
+.cli-acct-row:has(> .cli-acct-picon):has(.cli-acct-usage) > .cli-acct-picon,
+.cli-acct-row:has(> .cli-acct-picon):has(.cli-acct-usage) > .cli-acct-dot {
+  transform: translateY(-8.75px);
 }
 button.cli-acct-iconbtn {
   flex: 0 0 auto;
@@ -2613,11 +2606,14 @@ button.cli-acct-pop-item:disabled {
   opacity: 0.45;
   cursor: default;
 }
-/* Add 的平台菜单：一项 = 平台徽标（+ 用不了时的原因，整项置灰） */
+/* Add 的平台菜单：一项 = 平台图标 + 平台名（+ 用不了时的原因，整项置灰） */
 button.cli-acct-pop-item.cli-acct-add-item {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+.cli-acct-add-name {
+  flex: 0 0 auto;
 }
 .cli-acct-add-reason {
   min-width: 0;

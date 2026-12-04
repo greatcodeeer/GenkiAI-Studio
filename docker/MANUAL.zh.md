@@ -107,7 +107,7 @@ docker compose exec studio node client/server/dist/node-reset-link.js
 AI 的计费二选一，选一种席位就能起：
 
 1. **API KEY 模式**：在管理页粘贴一把 Vercel AI Gateway key。Studio 做两件事：把它写到 `/data/gateway.key` 给记忆服务做向量化和抽取；同时把节点的计费段切成「自有 key」，之后 `claude` / `codex` 引擎的模型调用都经网关用这把 key 计费，不需要再登录订阅账号。清掉这把 key 就切回订阅模式。
-2. **订阅模式**：不填 key，在 Studio 的账号页里登录 `claude` / `codex` / `gemini` 订阅账号，流程在容器里完成，登录态落在 `genkiai-home` 卷。Gemini 席位不走网关计费，API KEY 模式下也要在账号页登录 Google 账号。这种模式下记忆服务没有网关 key，向量化和抽取不工作，开机日志里每条通告会有一行 WARN `translation gateway key is not configured`。
+2. **订阅模式**：不填 key，在 Studio 的账号页里登录 `claude` / `codex` / Gemini 订阅账号（Gemini 走 Antigravity CLI，命令 `agy`），流程在容器里完成，登录态落在 `genkiai-home` 卷。Gemini 席位不走网关计费，API KEY 模式下也要在账号页登录 Google 账号。这种模式下记忆服务没有网关 key，向量化和抽取不工作，开机日志里每条通告会有一行 WARN `translation gateway key is not configured`。
 
 两种都想要也可以：填了 key 走 API KEY 模式，账号页的订阅登录仍可做。可选 key（会议转写的 OpenAI、火山 ASR、Jev、ElevenLabs）这一版还没进管理页。
 
@@ -142,7 +142,7 @@ docker run --rm -v genkiai_backups:/b:ro -v "$B":/out debian:bookworm-slim \
 4. 登出再登录；输错密码 10 次后被限流（429），等一分钟恢复。
 5. 改密码：填错当前密码被拒（403）。
 6. 管理页生成邀请链接，用另一个浏览器打开链接注册第二个账号，它进了团队；非 owner 的账号不能生成邀请链接。
-7. 管理页填 Vercel key（或账号页登录 claude / codex / gemini），建一个项目，发一句话，席位能回。
+7. 管理页填 Vercel key（或账号页登录 claude / codex / Gemini），建一个项目，发一句话，席位能回。
 8. Live View 能打开云浏览器画面（`cloak` 容器）。
 9. 浏览器通知：允许通知后，一条项目消息能收到 Web Push。
 10. 管理页：状态、成员、Vercel key、备份（点一次，`backups` 卷里出现文件）。
@@ -160,7 +160,7 @@ iPhone App 连节点：登录页右下角点 ⓘ（Self-hosted nodes），填 `h
 - **codex 席位报 sandbox 错误**：codex 的沙箱要 Linux 命名空间，Docker 默认的 seccomp / AppArmor 多半拒绝。要么给 `studio` 服务加 `security_opt: ["seccomp=unconfined", "apparmor=unconfined"]`（削弱容器隔离），要么让 codex 不开自己的沙箱，由容器做边界。
 - **同一个 uid**：容器里所有项目和席位都以 `genkiai`（uid 1000）运行，互相读得到文件和 CLI 凭据。一个节点给一个互信的团队用。
 - **远程协助**：Windows / Linux / macOS 的 `genkiai-assist` 二进制由节点自己提供，在 `https://<NODE_HOST>/dl/`。
-- **引擎 CLI 版本**：钉在镜像里，不自动升级；新镜像带新版本。
+- **引擎 CLI 版本**：钉在镜像里，不自动升级；新镜像带新版本。Antigravity CLI（`agy`）是 `/usr/local/bin/agy`，归 root，`genkiai` 用户改不了它；Studio 起的每个 `agy` 进程都带 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，它的后台自更新是关的。
 - **主机上还有别的 watchtower**：另一个不带 `--scope` 的 watchtower 启动时会停掉本节点的更新器，给它加 `--scope none`。同一台主机跑两个节点要改 compose 里四处 `genkiai` scope。
 
 ## 11. 镜像里有什么

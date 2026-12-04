@@ -2,9 +2,20 @@
 
 让项目设置中选定的 Review 模型独立审核当前项目的未提交改动，然后由你复核报告、给出最终判定。
 
-**模型选择（2026-09-16）**：Review 与 Design/Dev/Chat 共用完整模型目录。CLI 按 `--model/--effort` → `GENKIAI_REVIEW_MODEL/EFFORT` → 目录默认值取设置，Claude Opus / Fable 走 Claude，Codex 走 Codex；所有 primary/angle/refuter/sweep pass 使用同一设置，勿自行换成固定 Codex。Claude 仅开放 Read/Glob/Grep，禁写工具、MCP、hooks 和交互审批；Codex 保留 read-only 沙箱。切换模型/provider 后自动新建主审会话；同模型可继续，辅助 pass 不留会话。
+**模型选择**：Review 与 Design/Dev/Chat 共用完整模型目录，目录里的每个 provider 都有跑手。CLI 按 `--model/--effort` → `GENKIAI_REVIEW_MODEL/EFFORT` → 目录默认值取设置；所有 primary/angle/refuter/sweep pass 使用同一设置，勿自行换成固定的某个模型。没有档位的模型 effort 是空串，跑手不传 effort 旗标。切换模型/provider 后自动新建主审会话；同模型可继续，辅助 pass 不留会话。
 
-输出增加 `reviewerModel/reviewerProvider/reviewerEffort`，报告 Meta 和回复使用实际模型名。`codexReport/codexError/codexAutoFresh` 与 `## Codex Reviewer 报告` 是兼容旧宿主/审计解析的历史字段和分隔标题，两种 provider 均沿用，不代表本次调用了 Codex。
+- **Claude 模型**走 Claude CLI：仅开放 Read/Glob/Grep，禁写工具、MCP、hooks 和交互审批。
+- **Codex 模型**走 Codex CLI：read-only 沙箱。
+- **自建端点的模型**（provider `custom`）走 Claude CLI，工具限制同上。端点来自席位环境：`GENKIAI_REVIEW_BASE_URL`、`GENKIAI_REVIEW_AUTH_TOKEN`（端点不要 key 时为空）、`GENKIAI_REVIEW_MAX_CONTEXT_TOKENS`（可缺）。这一趟只带端点的 key，不带账号令牌，也不走平台额度。环境里的端点是 `GENKIAI_REVIEW_MODEL` 那个模型的：用 `--model=` 换成另一个自建模型时它在这里没有端点，不会拿第一个模型的端点与 key 去跑。缺端点地址（含这种情形）⇒ `{ok:false, error:"review_transport_missing"}`，什么都不起。会话认端点：session 表里随会话记端点地址的一个哈希（`reviewerEndpoint`，不含 key），管理员把模型挪到另一个端点后主审会话自动全新。
+- **Gemini 模型**走 Antigravity CLI（`agy`）的无头模式，以 `GENKIAI_AGY_HOME` 指向的账号家目录（工作机上在用的 Gemini 账号）为 HOME，prompt 走 stdin。reviewer 只读得到项目目录与本轮证据目录，没有 shell（`git log` / `git blame` 这类做不了）、不能联网。
+  - 读文件用 `agy` 自己的 `read_file`（按路径读一个文件）。`agy` 不给模型目录列表与搜索工具，这三样由跑手代答：reviewer 在回复末尾提一个 `<lookups>` 块（`list` 列目录、`find` 按文件名找、`grep` 按内容找，一块最多 8 条），跑手在自己进程里只读地查，再续接同一条会话把结果带回去。只查项目目录与证据目录，不跟符号链接，跳过 `.git` 与 `node_modules`，`grep` 是字面匹配；Gemini 账号自己的状态目录（令牌、会话）不列、不读，按目录在盘上的身份认，换一种大小写的写法也一样。一趟最多 12 轮，每轮多起一次 `agy`，所以 Gemini 的 pass 比别家慢。
+  - 它自己报出做不了的检查，复核时照常补。
+  - 环境里没有 `GENKIAI_AGY_HOME`、它指向的家目录里没有登录令牌（指针悬空也算）⇒ 不起 `agy`，`codexError` 是 `Gemini review needs a signed-in Gemini account on this host.`：请用户在 Subscription 里登录 Gemini，或给 Review 行换模型。
+  - 项目（一直到仓库根）的 `.agents/`、`.agent/`、`_agents/`、`_agent/` 下有 `hooks.json`、`mcp_config.json`、`plugins` 或 `plugins.json` ⇒ Gemini reviewer 不起（`agy` 会不经询问执行它们），`codexError` 写明是哪个路径：请用户移走它，或给 Review 行换模型。这一趟挂上的每个目录都查（证据目录与跑手自己的临时目录的上级目录也算），每次起 `agy` 之前都查一遍；不在项目里的那种以 `The folder` 开头。
+  - `agy` 每次都把会话存进账号家目录。辅助 pass 跑完由跑手删掉自己那条；被宿主超时或 Stop 杀掉的 pass 来不及删，它的会话 ID 记在账号家目录的 `.genkiai-review-conversations/` 里，这台机器上下一趟 Gemini pass 开始时清掉。只删这本账里记着、且属主进程已经不在的会话。主审新开的会话在 session 表写成之前也一直记在账里：写成了账才放手；没写成（coverage 没认证、或写表失败）这条会话谁也续不上，CLI 当场删掉。
+  - Gemini 账号的家目录落在项目或这一趟挂上的目录里面，或者项目或挂上的目录落在账号的状态目录（`.gemini`）里面 ⇒ Gemini reviewer 不起，`codexError` 以 `The Gemini account home` 或 `The folder` 开头（`agy` 自己那条「不许读状态目录」的规则按路径的写法比对，在不分大小写的卷上换个写法就读得到）：请用户换一个与账号家目录互不包含的项目目录，或给 Review 行换模型。
+
+输出增加 `reviewerModel/reviewerProvider/reviewerEffort`，报告 Meta 和回复使用实际模型名。`codexReport/codexError/codexAutoFresh` 与 `## Codex Reviewer 报告` 是兼容旧宿主/审计解析的历史字段和分隔标题，每种 provider 均沿用，不代表本次调用了 Codex。
 
 ## 何时调用
 
@@ -80,9 +91,9 @@ git -C <projectPath> status --porcelain -uall                        # 数 untra
 
 再读 session 表看本项目有无 reviewer 历史：
 
-`Read `<genkiaiRoot>/data/review-sessions.json`` — 顶层 key 有 `<absoluteProjectPath>` **且** value 满足 schema shape（`reviewCount` 是 number + `codexSessionId` 是 string 或 null）才算「有历史」。其他情况（文件不存在 / 解析失败 / 内容是 `{}` / 顶层 key 存在但 value 不是该 shape —— 例如旧 schema 残留的 sha map `{ "<sha>": {...} }`）一律按「无历史」处理。这里的 shape check 必须与 cli.mjs 的 isValidEntry guard 严格对齐 —— 不然旧 schema 在 Step 1 被认成"有历史"展示「继续 review / 累计 #undefined 次」按钮，用户点了继续后 cli.mjs 的 guard 又 silent fresh，UI 与实际行为脱节。（Claude 会话只在 `reviewerProvider/reviewerModel` 明确匹配时复用；旧 dual-reviewer 的 `claudeSessionId` 不会被误认成当前会话。`codexSessionId` 在 Claude entry 中保留为 null，兼容此 shape。）这一步决定下面 ask_user 的 options 形状。
+`Read `<genkiaiRoot>/data/review-sessions.json`` — 顶层 key 有 `<absoluteProjectPath>` **且** value 满足 schema shape（`reviewCount` 是 number + `codexSessionId` 是 string 或 null）才算「有历史」。其他情况（文件不存在 / 解析失败 / 内容是 `{}` / 顶层 key 存在但 value 不是该 shape —— 例如旧 schema 残留的 sha map `{ "<sha>": {...} }`）一律按「无历史」处理。这里的 shape check 必须与 cli.mjs 的 isValidEntry guard 严格对齐 —— 不然旧 schema 在 Step 1 被认成"有历史"展示「继续 review / 累计 #undefined 次」按钮，用户点了继续后 cli.mjs 的 guard 又 silent fresh，UI 与实际行为脱节。（会话 ID 按跑手各放一格：Codex 在 `codexSessionId`，Claude 与自建端点在 `claudeSessionId`，Gemini 在 `geminiSessionId`。后两格只在 `reviewerProvider/reviewerModel` 明确匹配时复用；旧 dual-reviewer 的 `claudeSessionId` 不会被误认成当前会话。`codexSessionId` 在非 Codex 的 entry 中保留为 null，兼容此 shape。）这一步决定下面 ask_user 的 options 形状。
 
-**历史计数不等于可续接会话**：按 CLI 的 reviewSessionFor 规则解析旧记录（缺 provider 视作 codex、缺 model 视作目录默认 Review 模型），只在 reviewerProvider/reviewerModel 与本轮所选值匹配、且对应的 codexSessionId/claudeSessionId 是非空字符串时提供「继续 review」。旧记录只有次数而 sessionId 为 null（或模型/provider 已切换）时，明确说「已有评审记录，但没有本模型可续接的会话」，只给「全新 review / 取消」，不能承诺带着上次记忆。CLI 现在从 Codex 原生 JSONL 事件直接取得 ID；新调用拿不到 ID、续接 ID 不符、缺完成终态或报告时都报失败且不覆盖历史。
+**历史计数不等于可续接会话**：按 CLI 的 reviewSessionFor 规则解析旧记录（缺 provider 视作 codex、缺 model 视作目录默认 Review 模型），只在 reviewerProvider/reviewerModel 与本轮所选值匹配、且该 provider 那一格（codexSessionId / claudeSessionId / geminiSessionId）是非空字符串时提供「继续 review」。自建端点的模型还要端点没换过（`reviewerEndpoint` 由 CLI 比对，你这边不用算：CLI 发现换了会自己全新）。旧记录只有次数而 sessionId 为 null（或模型/provider 已切换）时，明确说「已有评审记录，但没有本模型可续接的会话」，只给「全新 review / 取消」，不能承诺带着上次记忆。CLI 从各家 CLI 自己的输出直接取得 ID（Codex 的 JSONL 事件、Claude 的结果 JSON、agy 的 stream-json 结果）；新调用拿不到 ID、续接 ID 不符、缺完成终态或报告时都报失败且不覆盖历史。
 
 #### 分支 A — 主审范围全空（工作树 clean 且没有未 push commit）
 
@@ -165,7 +176,7 @@ node <skillsDir>/review/prefetch.mjs <absoluteProjectPath> [--since <sha>] \
 3. 查 `data/review-sessions.json` 拿（或创建）所选模型的 session id（按 `projectPath` 绑定 — 「继续 vs 全新」由 Step 1 决定，「全新」分支已经在 Step 1 把 entry 删掉，所以 cli.mjs 这里看到 miss 自动开 fresh）
 4. 启动 独立 reviewer，喂预拉数据，强制 prompt 限制 read-only（英文 prompt，五个强制 lens：design-alignment / cross-cutting impact / architectural boundary / acceptance（条目立项原文：宿主经 stdin 的 `acceptance` 键、手工经 `--acceptance-file=<json>` 给；没给时回退核 PLAN 的 `[x]`；三种 fail 没实现 / 没证据 / 证据浅各记 major）/ code-quality，特别要求主动 `rg` 找 caller 防止 cross-cutting 破坏；并配有 **Calibration 段**强制反误报、反幻觉——每个 issue 必须带 quoted Evidence，不确定的疑问只能进 `## Open questions`，severity 不确定时**降级**而不是升级）
 5. 等 reviewer 报告完成；仅成功且 coverage 明确完整时推进已完成 reviewCount。成功 auto-fresh 的新会话 ID 无论 coverage 是否完整都替换已撑爆的旧 ID；普通未完整报告不改 session 表
-6. JSON 输出到 stdout，并清理本轮临时快照。Auto-Run 宿主另持有临时父目录，在 abort/超时 SIGKILL 后仍执行父层清理；手工 CLI 单独被 SIGKILL 或整宿主崩溃时仍可能留下 OS 临时目录。主 reviewer 应返回 `coverage: {complete: true, uninspected: []}`。`ok:true` 只表示调用成功、报告可复核。coverage 明确不完整、缺失（包括整块机器 JSON 缺失）、非法或自相矛盾都保留 prose / 已有 findings，并按原 depth 继续 refuter/sweep；不丢弃报告、不回退重跑 reviewer。所有未认证完整的情形均不推进已完成 reviewCount（`reviewCountAdvanced:false`）。普通未完整报告不覆盖 session（`sessionPersisted:false`）；**成功 auto-fresh 例外**：新 ID 必须替换已知撑爆的旧 ID，返回 `sessionPersisted:true`，次数仍不变。`reviewerSessionId` 返回本次成功主审的有效 ID；失败为 null。会话恢复不等于审查完成。`coverage.complete:false` 禁止宿主机械全绿，由 Step 3 补读完整变更范围及相关契约、记录剩余缺口。宿主机械全绿还要求 `primaryMachineOk:true`、合法空 findings 且无丢弃条目；“没有发现问题”不能代替“完整审过”。`contextMetrics` 记录本轮 prompt 字符数和外置快照量；这些是输入规模指标，不是整项任务 token 节省率。Codex 工具历史单条预算为 4,000 tokens；两种 provider 的长历史使用原生约 256k 窗口/阈值压缩。模型、effort、审查轮数不变。
+6. JSON 输出到 stdout，并清理本轮临时快照。Auto-Run 宿主另持有临时父目录，在 abort/超时 SIGKILL 后仍执行父层清理；手工 CLI 单独被 SIGKILL 或整宿主崩溃时仍可能留下 OS 临时目录。主 reviewer 应返回 `coverage: {complete: true, uninspected: []}`。`ok:true` 只表示调用成功、报告可复核。coverage 明确不完整、缺失（包括整块机器 JSON 缺失）、非法或自相矛盾都保留 prose / 已有 findings，并按原 depth 继续 refuter/sweep；不丢弃报告、不回退重跑 reviewer。所有未认证完整的情形均不推进已完成 reviewCount（`reviewCountAdvanced:false`）。普通未完整报告不覆盖 session（`sessionPersisted:false`）；**成功 auto-fresh 例外**：新 ID 必须替换已知撑爆的旧 ID，返回 `sessionPersisted:true`，次数仍不变。`reviewerSessionId` 返回本次成功主审的有效 ID；失败为 null。新开的 Gemini 会话在结算时被删掉的，也为 null。会话恢复不等于审查完成。`coverage.complete:false` 禁止宿主机械全绿，由 Step 3 补读完整变更范围及相关契约、记录剩余缺口。宿主机械全绿还要求 `primaryMachineOk:true`、合法空 findings 且无丢弃条目；“没有发现问题”不能代替“完整审过”。`contextMetrics` 记录本轮 prompt 字符数和外置快照量；这些是输入规模指标，不是整项任务 token 节省率。Codex 工具历史单条预算为 4,000 tokens；两种 provider 的长历史使用原生约 256k 窗口/阈值压缩。模型、effort、审查轮数不变。
 
 如果 cli.mjs 收不到 stdin / stdin 不是合法 JSON，会立即 fail 而不会启动 reviewer——避免在缺数据的情况下烧两个 CLI 的 quota。
 
@@ -214,7 +225,7 @@ stdout 是单行 JSON（不要把它整段贴给用户，太长）：
 - 新一轮仍报同一个错，才说明账号登录本身失效。这时再请用户在 Studio 里重新登录 Codex。
 
 如果 `ok:true` 但 `coverage.complete:false` → 继续 Step 3，保留 prose 与结构化发现，补读完整变更范围和相关契约并逐条复核；AUDIT.md 记录声明缺失/不完整/非法、实际补读和仍未解决的缺口；本次输出的 reviewCount 是未推进的已完成次数，不能把这份部分报告冒充新增一次完整审查，缺口未解决不能判全绿。Auto-Run 保留宿主管线报告，不因此回退模型重跑 reviewer。
-（`codexAutoFresh:true` 表示已尝试 fresh 重跑；仍以 `ok` 判断重跑是否成功。成功时即使 coverage 不完整也已保存新 ID、退役旧 ID；必须在 AUDIT.md 标注“本轮 reviewer 因上下文溢出重开了 session，丢了跨轮记忆”。重跑本身失败则按失败处理，原表不变。）
+（`codexAutoFresh:true` 表示已尝试 fresh 重跑；仍以 `ok` 判断重跑是否成功。成功时即使 coverage 不完整也已保存新 ID、退役旧 ID；必须在 AUDIT.md 标注“本轮 reviewer 因上下文溢出重开了 session，丢了跨轮记忆”。Gemini 另有一种：续接时存着的会话在当前在用的账号下找不到（换过账号），CLI 同样自动全新重跑一次，标注原因写“会话找不到”。重跑本身失败则按失败处理，原表不变。）
 
 ### Step 3 — 你的最终判定 + 写 AUDIT.md + 回频道
 
@@ -449,7 +460,7 @@ node <skillsDir>/review/evals/score.mjs <repoPath> --dry-run --sample 2
 
 被切 / 被打分的仓库不可信：`build.mjs` 与 `score.mjs` 的 git 子进程用同一份加固（`safeGitArgs` + `GIT_SAFE_ENV`：不读全局 / 系统配置，不起 textconv / 外部 diff / fsmonitor / 签名程序，`--no-lazy-fetch` + `GIT_NO_LAZY_FETCH=1` 不懒取，要 git ≥ 2.45）；历史缺对象（部分克隆）不取也不凑合：`build.mjs` 退出 1、不写 cases.json，`score.mjs` 退出 2、不起 reviewer。
 
-**规则**：任何改动 reviewer 的 prompt、工具、传输或模型选择（`review/cli.mjs`、`context.mjs`、`prefetch.mjs`、`claude-runner.mjs`，或换 Review 行的模型）都要重跑 `score.mjs --sample 30`，并把三类分数连同 provider / 模型 / effort / depth 记进当次 AUDIT.md。`reviewHash` = 这四个文件内容的 sha256（`evals/review-hash.mjs`）；`smoke:review-evals-fresh` 拿活文件对照 `last-run.json`，对不上、文件缺、是 dry-run 记录或一条记上分的 case 都没有即红（换模型不改文件，靠这条规矩）。`smoke:review-evals-build` 用合成仓守切分、快照与记分。
+**规则**：任何改动 reviewer 的 prompt、工具、传输或模型选择（`review/cli.mjs`、`context.mjs`、`prefetch.mjs`、`claude-runner.mjs`、`gemini-runner.mjs`，或换 Review 行的模型）都要重跑 `score.mjs --sample 30`，并把三类分数连同 provider / 模型 / effort / depth 记进当次 AUDIT.md。`reviewHash` = 这五个文件内容的 sha256（`evals/review-hash.mjs`）；`smoke:review-evals-fresh` 拿活文件对照 `last-run.json`，对不上、文件缺、是 dry-run 记录或一条记上分的 case 都没有即红（换模型不改文件，靠这条规矩）。`smoke:review-evals-build` 用合成仓守切分、快照与记分。
 
 ## 边界与禁止
 

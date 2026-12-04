@@ -6,7 +6,8 @@ import { t } from "../../i18n.js";
 /**
  * 居中登录引导模态（2026-08-21 Ethan：「点击添加不要只是列表里多一行，屏幕中心大气地引导
  * ——正在添加 xx 账号，请在浏览器打开链接，把结果贴到输入框」）。add 与 signin 共用：
- * 标题按 mode 区分；链接 + （codex）设备码 / （claude、gemini）授权码回贴框 + 终局态。Gemini 的 add 标题是「Sign in with Google」。
+ * 标题按 mode 区分；链接 + （codex）设备码 / （claude、gemini）授权码回贴框 + 终局态。Gemini 的 add 标题是「Sign in with Google」，
+ * 引导语说 Google 登录后把 antigravity.google 页上的授权码贴回来（Antigravity CLI 的登录）。
  * 不做点背景关闭 —— 关闭语义是"取消登录（add 还会摘草稿行）"，必须是明确的按钮动作。
  */
 export function CliLoginModal({
@@ -95,31 +96,34 @@ export function CliLoginModal({
       </>
     );
   } else {
+    // 账号动作（起登录、交授权码）的失败文案与链接互不挤占：有输入框就画在输入框下一行，没有就跟在链接（或「准备中」的位置）后面
+    const awaitingCode = login?.status === "awaiting_code";
+    // 等码时码被拒还有第二路：CLI 拒了码再问，服务端把它的原话（OAuth error: …）放进视图的 message、经轮询带回（贴错码时链接可能已被清掉）。
+    // 等码态的 message 只来自这条路（交码与接入端确认都会把它清空），所以它与这一次动作的失败画在同一行，动作的失败优先
+    const refusal = awaitingCode && login?.message ? login.message : null;
+    const failureText = actionError !== null && actionError !== undefined ? actionError || t("run.cliAccountFailed") : refusal;
+    const failure = failureText !== null ? <div className="cli-login-modal-state err">{failureText}</div> : null;
     body = (
       <>
-        <div className="cli-login-intro">{t("run.cliLoginIntro")}</div>
+        <div className="cli-login-intro">{t(provider === "gemini" ? "run.cliLoginIntroGoogle" : "run.cliLoginIntro")}</div>
         {login?.url ? (
           <a className="cli-acct-cta cli-login-link" href={login.url} target="_blank" rel="noreferrer">
             {t("run.cliLoginOpenLink")}
           </a>
-        ) : actionError !== null && actionError !== undefined ? (
-          <div className="cli-login-modal-state err">{actionError || t("run.cliAccountFailed")}</div>
-        ) : (
+        ) : failure && !awaitingCode ? null : (
           <div className="cli-login-detail">{t("run.cliLoginStarting")}</div>
         )}
-        {login?.status === "awaiting_code" && login.message && (
-          // 2026-09-26 发现 (p) · 贴错码：服务端替用户按了 Enter、换出新链接，把 CLI 原话（OAuth error: …）端到这里 —— 状态仍是等码
-          <div className="cli-login-modal-state err">{login.message}</div>
-        )}
+        {!awaitingCode && failure}
         {login?.userCode && (
           <div className="cli-login-modal-code">
             <div className="cli-login-detail">{t("run.cliLoginDeviceHint")}</div>
             <code>{login.userCode}</code>
           </div>
         )}
-        {login?.status === "awaiting_code" && (
+        {awaitingCode && (
           // T133（Ethan：「字太小、不大气；输入框大一点，按钮在下一行」）：输入框独占整行、提交按钮在下一行
           // 整行宽主色——与标题同级的视觉权重。行为契约原样：onCode(草稿) 后清空、disabled = busy || 空草稿。
+          // 交码失败（服务端拒收、agent 没能转交、CLI 拒了码）的文案在输入框正下方一行，链接照常在上面。
           <div className="cli-login-code-entry">
             <input
               className="cli-login-code-input"
@@ -130,6 +134,7 @@ export function CliLoginModal({
               autoComplete="one-time-code"
               autoFocus
             />
+            {failure}
             <button
               className="cli-acct-cta cli-login-submit"
               disabled={busy || !codeDraft.trim()}

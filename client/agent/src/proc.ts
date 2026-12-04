@@ -88,7 +88,7 @@ import { unitLookupByOwner, type UnitLookup } from "./units.js";
 import { resolveRoot } from "./fs.js";
 import { reapLegacyOrphans, reapUnderRoot } from "./reap.js";
 import { seedWorkspaceTrust } from "./workspace-trust.js";
-import { geminiHomeOf, geminiWorkspaceRefusal } from "./gemini-seat-home.js";
+import { geminiSeatRefusal } from "./gemini-workspace-check.js";
 import { spawnInternal, type InternalChild, type InternalSpawnSpec } from "./internal-spawn.js";
 import { escalationTargets, signalTree, signalUserFor, type KillTree } from "./kill-tree.js";
 
@@ -935,15 +935,15 @@ export class ProcChannel implements Channel {
   private planFor(f: ProcSpawnFrame): SpawnPlan {
     const env = this.opts.env ?? process.env;
     const cmd = isEngineBin(f.cmd) ? resolveEngineBin(f.cmd) : f.cmd;
-    // Gemini 席位：工作目录里有 `.gemini`（或上层有 `.gemini/.env`）就不起 —— CLI 会把它叠在席位设置之上（gemini-seat-home.ts）
-    if (basename(f.cmd) === "gemini") {
-      const refusal = geminiWorkspaceRefusal(f.cwd ?? process.cwd());
+    // Gemini 席位（`agy`）：工作目录或参数里 `--add-dir` 的目录（各自往上到仓库根）有 CLI 不问就执行的定制就不起（gemini-workspace-check.ts）
+    if (basename(f.cmd) === "agy") {
+      const refusal = geminiSeatRefusal(f.cwd ?? process.cwd(), f.args);
       if (refusal) throw Object.assign(new Error(refusal), { code: "EPERM" });
     }
     const base = withSeatTmpRoot(f.cmd, spawnBaseEnv(env, f.env), env);
     if (f.stdio === "pty" && !base["TERM"]) base["TERM"] = PTY_DEFAULT_TERM;
     const plan = planSpawn(
-      { ctx: { projectId: f.ctx.projectId }, cmd, args: f.args, cwd: f.cwd, env: base, secrets: f.secrets, account: seatAccountOf(f.tag), geminiHome: geminiHomeOf(f.tag) },
+      { ctx: { projectId: f.ctx.projectId }, cmd, args: f.args, cwd: f.cwd, env: base, secrets: f.secrets, account: seatAccountOf(f.tag) },
       seatHostFromEnv(env, this.opts.askUrl, this.opts.config.isolation),
       { unitOf: this.unitOf, allowed: this.probe, ...(this.opts.credentials ? { credentials: this.opts.credentials } : {}) },
     );

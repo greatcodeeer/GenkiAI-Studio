@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // skills/review/cli.mjs
 //
-// Launches the project-selected code reviewer (Codex or Claude) against the current project's
+// Launches the project-selected code reviewer (any model of the catalog: Claude, Codex, Gemini or a custom
+// Anthropic-compatible endpoint) against the current project's
 // uncommitted changes + top commit. The reviewer session is bound to
 // projectPath in data/review-sessions.json — the main claude (in SKILL.md
 // Step 1) decides resume vs fresh by asking the user with a button. For
@@ -60,10 +61,11 @@
 //         inline.
 
 import { runClaudeOnce } from "./claude-runner.mjs";
+import { runGeminiOnce } from "./gemini-runner.mjs";
 import { prepareReviewContext, COMMON_BUGS_LABEL } from "./context.mjs";
 import { spawn, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { readFile, writeFile, rename, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { readFile, writeFile, rename, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -77,7 +79,8 @@ let evidenceDirectory = null;
 // store 于是落在同一块可写卷上，而不是 Linux 上既不存在、也无权创建的 `/Users/...`
 // —— 后者会让 saveStore 的递归 mkdir 在 `/Users` 处 EACCES，把已经跑完的一整轮结果丢掉。
 const GENKIAI_ROOT = process.env["GENKIAI_ROOT"]?.trim() || resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
-const SESSION_STORE = `${GENKIAI_ROOT}/data/review-sessions.json`;
+// Absolute once here, whatever GENKIAI_ROOT is: the Gemini runner records this path in its cleanup ledger.
+const SESSION_STORE = resolve(GENKIAI_ROOT, "data", "review-sessions.json");
 
 const argv = process.argv.slice(2);
 const freshMode = argv.includes("--fresh");
@@ -165,7 +168,7 @@ async function loadStore() {
 // last-writer-wins and can drop the other's resume entry; re-read + merge right
 // before the write (or a lockfile) would fix it.
 async function saveStore(store) {
-  await mkdir(`${GENKIAI_ROOT}/data`, { recursive: true });
+  await mkdir(dirname(SESSION_STORE), { recursive: true });
   // Atomic write: serialize to a per-pid temp file in the same directory, then
   // rename over the target. rename(2) is atomic within a filesystem, so a
   // concurrent reader — or this process killed mid-write by !stop / idle
@@ -1064,13 +1067,39 @@ function stampUnverified(findings) {
 const sourceCatalog = new URL("../../client/shared/src/model-catalog.json", import.meta.url);
 const catalogPath = process.env.GENKIAI_MODEL_CATALOG_PATH || (existsSync(sourceCatalog) ? sourceCatalog : new URL("../../client/shared/dist/model-catalog.json", import.meta.url));
 const modelCatalog = JSON.parse(await readFile(catalogPath, "utf8"));
+// Every catalog provider has a launcher: `claude` and `custom` run on the Claude CLI, `codex` on the Codex CLI, `gemini` on
+// the Antigravity CLI. A model without effort tiers takes the empty effort and its launcher passes no effort flag.
+const REVIEW_PROVIDERS = ["codex", "claude", "gemini", "custom"];
 const REVIEW_MODEL = argv.find((a) => a.startsWith("--model="))?.slice(8) || process.env.GENKIAI_REVIEW_MODEL || modelCatalog.defaults.review;
-const REVIEW_EFFORT = argv.find((a) => a.startsWith("--effort="))?.slice(9) || process.env.GENKIAI_REVIEW_EFFORT || "high";
-const reviewOption = modelCatalog.models.find((m) => m.id === REVIEW_MODEL && ["codex", "claude"].includes(m.provider));
-if (!reviewOption || !reviewOption.efforts.includes(REVIEW_EFFORT)) {
-  console.log(JSON.stringify({ ok: false, error: "invalid_review_model_or_effort" }));
+const reviewOption = modelCatalog.models.find((m) => m.id === REVIEW_MODEL && REVIEW_PROVIDERS.includes(m.provider));
+const reviewTiers = Array.isArray(reviewOption?.efforts) ? reviewOption.efforts : [];
+const REVIEW_EFFORT = argv.find((a) => a.startsWith("--effort="))?.slice(9) || process.env.GENKIAI_REVIEW_EFFORT || (reviewTiers.length ? "high" : "");
+// The seat environment names the provider that Studio resolved. The catalog file decides. A difference is reported with the error.
+const seatProvider = process.env.GENKIAI_REVIEW_PROVIDER?.trim() || null;
+const providerNote = reviewOption && seatProvider && seatProvider !== reviewOption.provider
+  ? { detail: `The seat environment names provider ${seatProvider} for this model. The model catalog says ${reviewOption.provider}.` }
+  : {};
+if (!reviewOption || (reviewTiers.length ? !reviewTiers.includes(REVIEW_EFFORT) : REVIEW_EFFORT !== "")) {
+  console.log(JSON.stringify({ ok: false, error: "invalid_review_model_or_effort", ...providerNote }));
   process.exit(1);
 }
+// A custom-endpoint model runs on the Claude CLI against its own endpoint. Studio puts the endpoint in the seat environment
+// (the key may be empty: an endpoint without a key). That endpoint is the one of GENKIAI_REVIEW_MODEL: another custom model
+// (`--model=`) has no transport here, and the first model's endpoint and key are never used for it.
+// `--fresh` only edits the store and needs no transport.
+const transportOwner = process.env.GENKIAI_REVIEW_MODEL?.trim() || null;
+const transportIsOurs = transportOwner === REVIEW_MODEL;
+const reviewTransport = reviewOption.provider === "custom"
+  ? { baseUrl: transportIsOurs ? process.env.GENKIAI_REVIEW_BASE_URL?.trim() ?? "" : "", authToken: transportIsOurs ? process.env.GENKIAI_REVIEW_AUTH_TOKEN ?? "" : "", maxContextTokens: transportIsOurs ? process.env.GENKIAI_REVIEW_MAX_CONTEXT_TOKENS?.trim() ?? "" : "" }
+  : null;
+if (reviewTransport && !reviewTransport.baseUrl && !freshMode) {
+  const ownerNote = !transportIsOurs && transportOwner ? { detail: `The endpoint in the seat environment belongs to ${transportOwner}, not to ${REVIEW_MODEL}.` } : providerNote;
+  console.log(JSON.stringify({ ok: false, error: "review_transport_missing", ...ownerNote }));
+  process.exit(1);
+}
+/** Which endpoint a custom model's session talked to: a hash of the base URL, no key in it. A model that the administrator
+ *  moved to another endpoint must not resume the conversation of the old one. */
+const reviewEndpoint = reviewTransport?.baseUrl ? createHash("sha256").update(reviewTransport.baseUrl.replace(/\/+$/, "")).digest("hex").slice(0, 16) : null;
 
 // ── OS 级沙箱旗标（2026-08-26 加固 + 版本地板）────────────────────────────────
 // 实测基线 **codex-cli 0.149.1（2026-08-26）**：fresh `codex exec` 接受 `--sandbox` 与
@@ -1200,24 +1229,34 @@ function runCodexOnce(prompt, existingSessionId, sessionMarker) {
 
 /** Dispatch every pass through the selected provider. */
 function runReviewOnce(prompt, existingSessionId, sessionMarker) {
-  return reviewOption.provider === "claude"
-    ? runClaudeOnce({ prompt, projectPath, model: REVIEW_MODEL, effort: REVIEW_EFFORT, existingSessionId, persistent: !!sessionMarker, evidenceDirectory })
-    : runCodexOnce(prompt, existingSessionId, sessionMarker);
+  if (reviewOption.provider === "codex") return runCodexOnce(prompt, existingSessionId, sessionMarker);
+  const pass = { prompt, projectPath, model: REVIEW_MODEL, effort: REVIEW_EFFORT, existingSessionId, persistent: !!sessionMarker, evidenceDirectory };
+  return reviewOption.provider === "gemini" ? runGeminiOnce({ ...pass, sessionStore: SESSION_STORE }) : runClaudeOnce({ ...pass, transport: reviewTransport });
 }
 
-/** Retry only an exhausted resumed context, once; other failures remain failures. */
+/** Retry a failed resume fresh, once, in two cases: the resumed context is exhausted, or the Gemini launcher reports
+ *  that the stored conversation is gone (`sessionLost`). Other failures remain failures. */
 async function runReviewer(prompt, existingSessionId, sessionMarker) {
   const first = await runReviewOnce(prompt, existingSessionId, sessionMarker);
   const overflow = isContextOverflow(first.error);
-  if (first.ok || !existingSessionId || !overflow) return first;
-  process.stderr.write(`[cli.mjs] ${reviewOption.provider} review resume exceeded context — retrying fresh\n`);
+  const lost = first.sessionLost === true;
+  if (first.ok || !existingSessionId || !(overflow || lost)) return first;
+  process.stderr.write(overflow
+    ? `[cli.mjs] ${reviewOption.provider} review resume exceeded context — retrying fresh\n`
+    : `[cli.mjs] ${reviewOption.provider} review conversation is gone — retrying fresh\n`);
   return { ...await runReviewOnce(prompt, null, sessionMarker), codexAutoFresh: true };
 }
 
-/** Legacy entries belong only to the old default Codex reviewer. Never cross model/provider sessions. */
+/** The store field that holds this provider's session: a custom-endpoint model runs on the Claude CLI, so its session is a
+ *  Claude CLI session. */
+const SESSION_FIELD = { codex: "codexSessionId", claude: "claudeSessionId", custom: "claudeSessionId", gemini: "geminiSessionId" }[reviewOption.provider];
+
+/** Legacy entries belong only to the old default Codex reviewer. Never cross model/provider sessions. A custom model's
+ *  session also belongs to one endpoint: an entry of another endpoint, or without one, does not resume. */
 function reviewSessionFor(entry) {
   if ((entry.reviewerProvider ?? "codex") !== reviewOption.provider || (entry.reviewerModel ?? modelCatalog.defaults.review) !== REVIEW_MODEL) return null;
-  const id = reviewOption.provider === "claude" ? entry.claudeSessionId : entry.codexSessionId;
+  if (reviewOption.provider === "custom" && (!reviewEndpoint || entry.reviewerEndpoint !== reviewEndpoint)) return null;
+  const id = entry[SESSION_FIELD];
   return typeof id === "string" && id ? id : null;
 }
 
@@ -1242,7 +1281,9 @@ async function main() {
   const rawContext = await gatherContext();
   // Always create and remove our own child, never delete an environment-supplied
   // parent. The gate host owns that parent for cleanup even if this CLI is killed.
-  evidenceDirectory = await mkdtemp(join(process.env.GENKIAI_REVIEW_EVIDENCE_PARENT || tmpdir(), "genkiai-review-context-"));
+  // The physical path: snapshot paths go into the prompt, and a reviewer CLI that checks reads against its workspace
+  // folders must see the same spelling there and in `--add-dir` (the macOS temp directory is behind a symlink).
+  evidenceDirectory = await realpath(await mkdtemp(join(process.env.GENKIAI_REVIEW_EVIDENCE_PARENT || tmpdir(), "genkiai-review-context-")));
   const ctx = await prepareReviewContext(rawContext, evidenceDirectory);
   const store = await loadStore();
 
@@ -1255,8 +1296,9 @@ async function main() {
   // We validate every field cli.mjs actually consumes downstream
   // (codexSessionId is passed to `codex exec resume`; reviewCount is
   // incremented). Any new consumed field added later needs to be added to this
-  // guard. claudeSessionId is consumed only with explicit matching provider/model
-  // metadata; legacy dual-reviewer records cannot accidentally resume Claude.
+  // guard. claudeSessionId and geminiSessionId are consumed only with explicit
+  // matching provider/model metadata; legacy dual-reviewer records cannot
+  // accidentally resume Claude.
   const raw = store[projectPath];
   const isValidEntry =
     raw != null &&
@@ -1314,9 +1356,14 @@ async function main() {
   if (sessionPersisted) {
     entry.reviewerProvider = reviewOption.provider;
     entry.reviewerModel = REVIEW_MODEL;
-    entry.codexSessionId = reviewOption.provider === "codex" ? codexResult.sessionId : null;
-    if (reviewOption.provider === "claude") entry.claudeSessionId = codexResult.sessionId;
-    else delete entry.claudeSessionId;
+    if (reviewEndpoint) entry.reviewerEndpoint = reviewEndpoint;
+    else delete entry.reviewerEndpoint;
+    // Exactly one provider field holds the session. codexSessionId stays in every entry (null for the others): the entry
+    // shape guard reads it.
+    entry.codexSessionId = null;
+    delete entry.claudeSessionId;
+    delete entry.geminiSessionId;
+    entry[SESSION_FIELD] = codexResult.sessionId;
     entry.lastUsedAt = new Date().toISOString();
     if (reviewCountAdvanced) entry.reviewCount += 1;
     store[projectPath] = entry;
@@ -1327,6 +1374,13 @@ async function main() {
       process.stderr.write(`[cli.mjs] session store write failed (${storeError}) — report kept; session continuity degrades to fresh next run\n`);
     }
   }
+  // A launcher that keeps a conversation it opened in a cleanup ledger (Gemini) learns here what became of it: the store
+  // holds the id ⇒ the ledger lets go of it. Not stored (coverage not certified, or the write failed) ⇒ the conversation
+  // is removed, nothing would ever resume it. A resumed session is not the launcher's to remove and is left as it is.
+  const sessionKept = sessionPersisted && storeError === null;
+  await codexResult.settleSession?.(sessionKept);
+  // A conversation that settlement has just removed is no session of anyone's: the result names none.
+  const sessionDiscarded = typeof codexResult.settleSession === "function" && !sessionKept;
 
   // ── findings assembly: primary machine block + angle additions, deduped ──
   // 结构合法 ≠ 字段可用：findings 字段类型错（字符串/对象）时 machineFindings
@@ -1456,7 +1510,7 @@ async function main() {
     sessionPersisted: sessionPersisted && storeError === null,
     storeError,
     reviewCountAdvanced,
-    reviewerSessionId: primaryOk ? codexResult.sessionId : null,
+    reviewerSessionId: primaryOk && !sessionDiscarded ? codexResult.sessionId : null,
     coverage: { complete: coverageComplete, uninspected: Array.isArray(coverage?.uninspected) ? coverage.uninspected.filter((item) => typeof item === "string") : ["coverage declaration missing or invalid"] },
     primaryMachineOk: codexResult.ok ? primaryMachine != null : null,
     contextMetrics: { primaryPromptChars: codexPrompt.length, snapshotChars: ctx.evidenceArtifacts.reduce((sum, entry) => sum + entry.chars, 0), snapshots: ctx.evidenceArtifacts.length },

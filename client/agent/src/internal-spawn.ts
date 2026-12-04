@@ -3,9 +3,9 @@
  *
  * 为什么不走 proc.spawn 的会话表：Studio 的对账（1-3）只认自己起、自己落过账的会话 —— 接入端内部的进程出现在 `proc.list` 里会被当无主会话收掉；
  * 它们也不需要偏移、ack、重附（登录会话随起它的链路走，探针 25 s 就收）。
- * 为什么还要过席位规则：起的仍是席位二进制（claude / codex / gemini），命令表、身份（固定席位用户的 sudo -u）、env 白名单（seatEnv：继承来的
- * CLAUDE_CODE_OAUTH_TOKEN、平台密钥都进不去）、pty 中继一样不少 —— 与 Studio 请求的 spawn 同一份 `planSpawn`，只是不装凭据钩子：账号通道自己定目录，
- * 登录的环境里本来就不许有令牌。
+ * 为什么还要过席位规则：起的仍是席位二进制（claude / codex / agy），命令表、身份（固定席位用户的 sudo -u）、env 白名单（seatEnv：继承来的
+ * CLAUDE_CODE_OAUTH_TOKEN、平台密钥都进不去）、pty 中继一样不少 —— 与 Studio 请求的 spawn 同一份 `planSpawn`，只是不装账号通道的凭据钩子：账号通道自己定目录，
+ * 登录的环境里本来就不许有令牌。调用方要在白名单之后定的键（`accountEnv`：`agy` 登录的账号环境）走钩子的同一个位置并入。
  * 收尾：`terminate` = 先落一行 kill intent（T191），整棵树 TERM → 5 s → 对「TERM 目标 ∪ 重读的树」补 KILL（与 proc.ts 同一份 kill-tree.ts；补刀不因领头先退
  * 而取消 —— setsid 的后代不理 TERM 时正要它，5-2 review）。补了 KILL 的，1 s 后复查一次那批目标，落一行 `kill settled {pid, intent, survivors, ms}`（T306）。
  * 落账（5-2 review）：与会话同一本 `<GENKIAI_AGENT_DIR>/sessions/`（proc 注入 `ledger`，通道 id 记成 `internal/<pid>`）—— 接入端崩了，下一个接入端的启动清扫
@@ -42,7 +42,7 @@ const ROUTINE_SPAWN_CTX: ReadonlySet<string> = new Set(["instance:account-usage"
 
 export interface InternalSpawnSpec {
   ctx: SeatCtx;
-  /** 裸名 `claude` / `codex` / `gemini`（按本机 PATH 解析）或绝对路径（codex 探针的兜底安装位）。 */
+  /** 裸名 `claude` / `codex` / `agy`（按本机 PATH 解析）或绝对路径（codex 探针的兜底安装位）。 */
   cmd: string;
   args: string[];
   /** 工作目录（工作机上的绝对路径）；不给 ⇒ 接入端自己的。gemini 登录给账号的家目录。 */
@@ -51,6 +51,11 @@ export interface InternalSpawnSpec {
   env: Record<string, string>;
   /** 要从底 env 里删掉的键（缺省账号目录 = 「身份变量不设」；继承来的令牌）。 */
   unset?: string[];
+  /**
+   * 席位白名单**之后**并进去的键（值 null = 删掉）：调用方自己定的账号环境，白名单不放的名字也进得去（`agy` 登录的 `SSH_CONNECTION` / `BASH_ENV`，
+   * account-agy.ts `agyEnvDelta`）。与席位凭据钩子同一个位置（seat.ts `withSeatCredentials`），所以只对以接入端自己身份起的席位二进制生效。
+   */
+  accountEnv?: Record<string, string | null>;
   pty: ProcPty | null;
 }
 
@@ -60,8 +65,11 @@ export interface InternalChild {
   /** 进程以谁的身份跑（发信号走 `sudo -u <它> kill`）；null = 接入端自己。 */
   readonly user: string | null;
   readonly pty: boolean;
-  /** 往 stdin 写（pty 会话编成中继的控制帧）。 */
-  write(data: string): void;
+  /**
+   * 往 stdin 写（pty 会话编成中继的控制帧）。等写的回调：true = 字节交进了子进程的 stdin 管道（pty 会话里是中继的控制管道，
+   * 中继再写进终端；写不进终端时中继挂断真命令，见 pty-relay.py `hang_up`）。false = 没写成：进程已经退了、stdin 已经关了，或写报错。
+   */
+  write(data: string): Promise<boolean>;
   /** 收掉整棵树（先落 kill intent）；已经退了 / 根本没起来 ⇒ 落完那一行就返回。 */
   terminate(intent: string, detail?: Record<string, unknown>): Promise<void>;
 }
@@ -85,7 +93,12 @@ export function spawnInternal(spec: InternalSpawnSpec, deps: InternalSpawnDeps):
   const base = spawnBaseEnv(deps.env, spec.env);
   for (const k of spec.unset ?? []) delete base[k];
   if (spec.pty && !base["TERM"]) base["TERM"] = PTY_DEFAULT_TERM;
-  let plan = planSpawn({ ctx: spec.ctx, cmd, args: spec.args, cwd: spec.cwd ?? null, env: base, secrets: null }, seatHostFromEnv(deps.env, deps.askUrl, deps.isolation), { unitOf: deps.unitOf, allowed: deps.probe });
+  const accountEnv = spec.accountEnv;
+  let plan = planSpawn(
+    { ctx: spec.ctx, cmd, args: spec.args, cwd: spec.cwd ?? null, env: base, secrets: null },
+    seatHostFromEnv(deps.env, deps.askUrl, deps.isolation),
+    { unitOf: deps.unitOf, allowed: deps.probe, ...(accountEnv ? { credentials: () => accountEnv } : {}) },
+  );
   if (spec.pty) {
     if (!findExecutable(plan.command, plan.env["PATH"] ?? "/usr/bin:/bin")) throw Object.assign(new Error(`spawn ${plan.command} ENOENT`), { code: "ENOENT" });
     plan = wrapInRelay(plan, deps.ptyRelay!, ptySpec(spec.pty));
@@ -130,9 +143,16 @@ class InternalHandle implements InternalChild {
     return this.proc.pid;
   }
 
-  write(data: string): void {
-    if (this.exited || !this.proc.stdin || this.proc.stdin.destroyed) return;
-    this.proc.stdin.write(this.pty ? ptyDataFrame(Buffer.from(data, "utf8")) : data);
+  write(data: string): Promise<boolean> {
+    const stdin = this.proc.stdin;
+    if (this.exited || !stdin || stdin.destroyed || !stdin.writable) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      try {
+        stdin.write(this.pty ? ptyDataFrame(Buffer.from(data, "utf8")) : data, (err) => resolve(!err));
+      } catch {
+        resolve(false);
+      }
+    });
   }
 
   async terminate(intent: string, detail: Record<string, unknown> = {}): Promise<void> {

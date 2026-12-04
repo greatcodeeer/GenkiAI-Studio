@@ -1,6 +1,6 @@
 # Bug Finder
 
-让一个独立分析器（跑在本项目 **Review 行**的模型上，Claude 或 Codex，read-only）从整个代码库的高度，把一个 bug **症状**追到**真实根因**——症状→根因 why-chain、多候选逐个验证、反表面归因、治标 vs 治本。只定位根因、**不动手改代码**；结果走 /tmp 接水桶回到你（主 claude）手里，你复核后在频道讲给用户，并落进 AUDIT.md 留痕。
+让一个独立分析器（跑在本项目 **Review 行**的模型上：目录里的任何模型，Claude、Codex、Gemini 或自建端点；read-only）从整个代码库的高度，把一个 bug **症状**追到**真实根因**——症状→根因 why-chain、多候选逐个验证、反表面归因、治标 vs 治本。只定位根因、**不动手改代码**；结果走 /tmp 接水桶回到你（主 claude）手里，你复核后在频道讲给用户，并落进 AUDIT.md 留痕。
 
 与 review 的区别：review 是 diff-scoped 的 pre-commit 质量门（审"这次改动有没有问题"）；bugfinder 是 symptom-driven 的根因分析（挖"这个 bug 的真实原因是什么"）。两者共用独立分析 + 复核判定 + AUDIT.md 的工程链路，但输入和 prompt 完全不同。
 
@@ -52,7 +52,7 @@
 
 调 `mcp__genkiai-ask-user__ask_user`：
 
-历史计数不等于可续接会话：只有合法 entry 的 `hunterModel` 等于本项目当前 Review 行的模型（席位环境变量 `GENKIAI_REVIEW_MODEL`），且该 provider 的会话 ID（Codex 看 `codexSessionId`，Claude 看 `claudeSessionId`）是非空字符串，才提供「继续 hunt」。没记 `hunterModel` 的旧 entry、模型换过、或 ID 为 null / 空串时，说明「已有深挖记录，但没有可续接的会话」，只提供「全新 hunt / 取消」，不能承诺保留上轮记忆。
+历史计数不等于可续接会话：只有合法 entry 的 `hunterModel` 等于本项目当前 Review 行的模型（席位环境变量 `GENKIAI_REVIEW_MODEL`），`hunterProvider` 也相同，且该 provider 的会话 ID（Codex 看 `codexSessionId`，Claude 与自建端点看 `claudeSessionId`，Gemini 看 `geminiSessionId`）是非空字符串，才提供「继续 hunt」。自建端点的模型还认端点（表里的 `hunterEndpoint` 是端点地址的哈希）：管理员把模型挪到另一个端点后 CLI 自己全新，不续旧端点的会话。没记 `hunterModel` 的旧 entry、模型换过、或 ID 为 null / 空串时，说明「已有深挖记录，但没有可续接的会话」，只提供「全新 hunt / 取消」，不能承诺保留上轮记忆。
 
 - 无历史（项目第一次 hunt）
   - `question`: `要对这个 bug 跑一遍 bugfinder 深挖根因吗？\n\n症状：<一句话症状>\n线索：<有几条线索 / 无>\n\n独立分析器（本项目 Review 行的模型，read-only）会从整个项目高度追症状→根因，只定位不改代码。`
@@ -90,11 +90,11 @@
    ```
 3. `Read /tmp/bugfinder-out.json` 拿结果。
 
-`cli.mjs` 做的事：读 stdin 的 {symptom,clues} + 项目 docs（PLAN/DESIGN 定向用，无 PLAN 时回退 STEP）→ 拼深挖 prompt（why-chain / 多候选验证 / 反表面归因 + 反自相矛盾 / 治标治本 / **每个承重链节配可证伪验证配方** / Calibration）→ 按 Review 行的 provider spawn 分析器（Codex `exec --json` 或 Claude `-p`；模型 / effort 取 `--model= / --effort=` > 席位环境 `GENKIAI_REVIEW_MODEL / GENKIAI_REVIEW_EFFORT` > 目录 `defaults.review` / high；read-only，cwd=项目，分析器自己 rg/read/git blame/log 探索整个代码库）→ **默认再开一枪对抗 refuter**（fresh 无 session 的分析器，立场"这个根因是错的"，逐链节攻击 + 找被漏掉的替代根因，判 CONFIRMED/PLAUSIBLE/REFUTED；`--no-refute` 可跳过，连续快速迭代 hunt 时省一半 quota）→ 管 session（按 projectPath 绑，只在成功时持久化；refuter 永不进 session——hunt session 不该记得被攻击过，否则下轮会防御而不是挖掘）→ stdout 出 JSON。
+`cli.mjs` 做的事：读 stdin 的 {symptom,clues} + 项目 docs（PLAN/DESIGN 定向用，无 PLAN 时回退 STEP）→ 拼深挖 prompt（why-chain / 多候选验证 / 反表面归因 + 反自相矛盾 / 治标治本 / **每个承重链节配可证伪验证配方** / Calibration）→ 按 Review 行的 provider spawn 分析器（Codex `exec --json`；Claude 与自建端点 `claude -p`，自建端点的地址与 key 来自席位环境的 `GENKIAI_REVIEW_BASE_URL` / `GENKIAI_REVIEW_AUTH_TOKEN`；Gemini 是 Antigravity CLI `agy` 的无头模式，以 `GENKIAI_AGY_HOME` 为 HOME；模型 / effort 取 `--model= / --effort=` > 席位环境 `GENKIAI_REVIEW_MODEL / GENKIAI_REVIEW_EFFORT` > 目录 `defaults.review` / high；read-only，cwd=项目，分析器自己 rg/read/git blame/log 探索整个代码库）→ **默认再开一枪对抗 refuter**（fresh 无 session 的分析器，立场"这个根因是错的"，逐链节攻击 + 找被漏掉的替代根因，判 CONFIRMED/PLAUSIBLE/REFUTED；`--no-refute` 可跳过，连续快速迭代 hunt 时省一半 quota）→ 管 session（按 projectPath 绑，只在成功时持久化；refuter 永不进 session——hunt session 不该记得被攻击过，否则下轮会防御而不是挖掘）→ stdout 出 JSON。
 
 stdout JSON（单行，**不要整段贴给用户**，太长）：
 
-主查与 refuter 均通过原生传输（Codex JSONL / Claude JSON）+ stdin 运行并显式只读。主查的会话 ID 来自本次 `thread.started`（Claude：`--session-id` 的回显），不扫描 rollout 或 SQLite。必须具备匹配的非空 ID、成功终态和非空报告才保存 ID / 推进 huntCount；传输失败、无 ID、续接 ID 不符、失败或缺失终态均保留原会话表。refuter 使用临时会话，永不覆盖主查 ID。旧 null ID 不能追溯恢复记忆。
+主查与 refuter 均通过原生传输（Codex JSONL / Claude JSON / agy stream-json）+ stdin 运行并显式只读。主查的会话 ID 来自本次 `thread.started`（Claude：`--session-id` 的回显；agy：结果里的 `conversation_id`），不扫描 rollout 或 SQLite。Gemini 分析器只读得到项目目录，没有 shell（`git log` / `git blame` 做不了）、不能联网。读文件用 `agy` 的 `read_file`；目录列表、按文件名找、按内容找（字面匹配）由跑手代答：分析器在回复末尾提 `<lookups>` 块，跑手在自己进程里只读地查（Gemini 账号自己的状态目录不列、不读），再续接同一条会话把结果带回去，一趟最多 12 轮、每轮多起一次 `agy`。被杀掉的 pass 留在账号家目录里的会话，由下一趟 Gemini pass 按账号家目录里的 `.genkiai-review-conversations/` 清掉。报告里会写明做不了的检查。必须具备匹配的非空 ID、成功终态和非空报告才保存 ID / 推进 huntCount；传输失败、无 ID、续接 ID 不符、失败或缺失终态均保留原会话表。refuter 使用临时会话，永不覆盖主查 ID。旧 null ID 不能追溯恢复记忆。
 ```json
 {
   "ok": true,
@@ -116,13 +116,15 @@ stdout JSON（单行，**不要整段贴给用户**，太长）：
 }
 ```
 
-- `ok: false` → 把 `codexError ?? error` 告诉用户并停止，不进 Step 3（早期失败如 invalid path / empty symptom / invalid JSON / missing stdin 走 `error` 字段，分析器跑失败走 `codexError`，Claude 与 Codex 同一个字段名）。
+- `ok: false` → 把 `codexError ?? error` 告诉用户并停止，不进 Step 3（早期失败如 invalid path / empty symptom / invalid JSON / missing stdin 走 `error` 字段，分析器跑失败走 `codexError`，每种 provider 同一个字段名）。
 - `ok: false` 且 `codexError` 含 `could not be refreshed`，本席位的 `CODEX_HOME` 又在单元目录下（路径含 `/units/gk-`）→ 过期的是本项目单元里的 Codex 登录副本，不一定是 Studio 的 Codex 账号。副本不能自己刷新，只在本项目的席位启动时由宿主重写。不要让用户重新登录，不要自己改写 `auth.json`，也不要在本轮反复重试。告诉用户副本已过期，请他再发一条消息重新触发。新一轮仍报同一个错，才请用户在 Studio 里重新登录 Codex。
-- `ok: false` 且 `error` 是 `invalid_hunt_model_or_effort` / `model_catalog_unreadable` → 模型没解析出来（席位环境没带 Review 行、目录里没有这个模型或 provider 不是 claude / codex、目录读不到）：把结果里的 `model / effort / catalogPath` 告诉用户并停止，**不要自己猜一个模型重跑**。
+- `ok: false` 且 `error` 是 `invalid_hunt_model_or_effort` / `model_catalog_unreadable` → 模型没解析出来（席位环境没带 Review 行、目录里没有这个模型、effort 不在这个模型的档位里、目录读不到）：把结果里的 `model / effort / catalogPath`（有 `detail` 时连同它）告诉用户并停止，**不要自己猜一个模型重跑**。
+- `ok: false` 且 `error` 是 `review_transport_missing` → Review 行是自建端点的模型，席位环境里却没有它的端点地址（环境里的端点属于 `GENKIAI_REVIEW_MODEL`；用 `--model=` 换成另一个自建模型也是这个结果，`detail` 会写明）：告诉用户并停止。
+- `ok: false` 且 `codexError` 是 `Gemini review needs a signed-in Gemini account on this host.` → Review 行是 Gemini 模型，这台机器上没有登录的 Gemini 账号：请用户在 Subscription 里登录 Gemini，或给 Review 行换模型。`codexError` 以 `The project contains` 或 `The folder` 开头 → 项目（或这一趟挂上的临时目录的上级目录）的 `.agents/` 一类目录里有 `agy` 会直接执行的 hooks / MCP / plugins，Gemini 分析器不起：把那个路径告诉用户，请他移走或换模型。`codexError` 以 `The Gemini account home` 开头 → 项目目录里含着 Gemini 账号的家目录，同样不起：请用户换目录或换模型。
 - `sessionResumed: false` 而用户选的是「继续 hunt」→ 本轮没带上轮记忆（Review 行的模型换过、或旧 entry 没记模型），Step 3 如实标注。
 - `sessionPersisted: false`（+ `storeError` 非空）→ 这一轮**跑成了、报告有效**，但 session 表没写进去（如状态根不可写）：
   结论照用，只是下一轮不会带着本轮记忆（等价于 fresh）。`ok:true` 时它是「本轮有没有记账」的唯一机器可读事实，不要从 `storeError` 的有无反推。
-- `codexAutoFresh: true` → 分析器 resume 撞上下文溢出、已自动 fresh 重跑出结果（不是失败，但 Step 3 要标注"本轮重开了 session，丢了跨轮记忆"）。
+- `codexAutoFresh: true` → 分析器 resume 撞上下文溢出（Gemini 还有一种：存着的会话在当前在用的账号下找不到）、已自动 fresh 重跑出结果（不是失败，但 Step 3 要标注"本轮重开了 session，丢了跨轮记忆"）。
 - `recipes`/`confidence` 为 null = 分析器没吐机器块（旧格式回复）**或 recipes 全部条目结构非法**，rootCause 原文仍权威，Step 3 的实证环节退化为人工抽查。`recipesDropped` > 0 = 有配方条目因结构非法被丢弃（混合时合法条目保留在 `recipes`）——被丢配方的内容可能还在 rootCause 原文里，实证时如实标注并去原文补跑。合法配方 = `claim`/`cmd`/`expected` 三字段均为字符串（缺 `expected` 的配方"能跑不能判"，一样计入丢弃；`refutedBy` 可选）。
 - `refutation.ok: false` = refuter 这一枪失败（不算整体失败，Step 3 注明"无独立对抗判定"即可）。
 - `refutation.ok: true` 但 `verdict: null` + `parseError` = refuter 跑成了但机器块缺失、没给判定、或判定不在 CONFIRMED/PLAUSIBLE/REFUTED 枚举内（"UNKNOWN"/空串等一律拒收，parseError 会点名拒收值；小写等大小写变体会被归一化接受）——**不是"无异议"**，判定要从 `refutation.report` 原文里人工读出来；读不出来就按"无独立对抗判定"处理。

@@ -24,7 +24,8 @@ import { t } from "../../i18n.js";
  * 项目设置页的模型选择即刻换新名单。
  * 被出厂目录遮住的自建 id（升级后撞车，保存时撞不出来）：服务端 `view.shadowed` 下发，chip 标 shadowed + 卡上一条红字提示改名 / 删除（review#2 @ ee8d3214 nit）。
  *
- * Gemini 卡紧跟 Codex 卡：只有 model 名单，没有 effort 行（Gemini CLI 不收 effort）。自建卡之后是 **Assistant 块**：模型下拉
+ * Gemini 卡紧跟 Codex 卡，和 Codex 卡一样是 model 名单 + effort 档位（Antigravity CLI，档位取服务端 `effortChoices.gemini`）。
+ * 服务端没给某个目录 provider 的 `effortChoices`（旧服务端的 Gemini）⇒ 按空读，那张卡不画 effort 行。自建卡之后是 **Assistant 块**：模型下拉
  * （草稿目录的 `modelsFor("staff")`，第一项「Release default」= `assistant: null`）+ 该模型的 effort 下拉（没有档位不画），
  * 与名单同一次 Save。服务端视图没有 `gemini` / `assistant`（旧服务端）⇒ 这两块不画、保存不发，存的值不动。
  */
@@ -60,6 +61,8 @@ const customDraftOf = (c: CustomEndpointConfig): CustomDraft => ({ key: c.id, id
 const newCustomDraft = (): CustomDraft => ({ key: `new-${++newSeq}`, id: null, name: "", endpoint: "", hasKey: false, models: [], efforts: [], apiKey: "", clearKey: false });
 // 旧服务端的视图没有 gemini / assistant：类型说它们恒在，这里按可缺席读
 const viewGemini = (v: SpaceModelConfigView): ProviderModelConfig | undefined => (v as Partial<SpaceModelConfigView>).gemini ?? undefined;
+/** 服务端给的某个 provider 的可选档位；旧服务端没有 `effortChoices.gemini` ⇒ 空。 */
+const effortChoicesOf = (v: SpaceModelConfigView, provider: ModelProvider): readonly string[] => (v.effortChoices as Partial<SpaceModelConfigView["effortChoices"]> | undefined)?.[provider] ?? [];
 const viewAssistant = (v: SpaceModelConfigView): AssistantModelSetting | undefined => (v as Partial<SpaceModelConfigView>).assistant ?? undefined;
 const assistantDraftOf = (a: AssistantModelSetting): AssistantModelInput | null => (a.custom ? { model: a.model, effort: a.effort } : null);
 const draftOf = (v: SpaceModelConfigView): Draft => {
@@ -186,7 +189,7 @@ export function ModelConfigSection({ view, onSaved }: { view: SpaceModelConfigVi
     setDraft((d) => {
       const lists = listsOf(d, target);
       const on = lists.efforts.includes(tier);
-      const efforts = view.effortChoices[providerOf(target)].filter((e) => (e === tier ? !on : lists.efforts.includes(e)));
+      const efforts = effortChoicesOf(view, providerOf(target)).filter((e) => (e === tier ? !on : lists.efforts.includes(e)));
       return patchLists(d, target, { efforts });
     });
   /** 自建卡的 effort 手输一条（格式 / 重复 / 条数在这里就拦；服务端还会再校一遍） */
@@ -266,6 +269,7 @@ export function ModelConfigSection({ view, onSaved }: { view: SpaceModelConfigVi
     const provider = providerOf(target);
     const pinned = new Set(provider === "custom" ? [] : view.pinned);
     const shadowed = new Set(provider === "custom" ? (view.shadowed ?? []) : []);
+    const choices = effortChoicesOf(view, provider);
     return (
       <div className={`space-model-card ${off ? "off" : ""}`} data-testid={testId}>
         <div className="space-model-head">
@@ -292,8 +296,9 @@ export function ModelConfigSection({ view, onSaved }: { view: SpaceModelConfigVi
             ))}
             <ChipInput placeholder={t("models.add")} disabled={saving} onAdd={(v) => addModel(target, v)} testId={`${testId}-add`} />
           </div>
-          {provider === "gemini" ? null : <span className="space-model-label">{t("models.efforts")}</span>}
-          {provider === "gemini" ? null : <div className="space-chips">
+          {/* 目录卡没有可选档位（旧服务端的 Gemini 不带 effortChoices.gemini）⇒ 不画 effort 行 */}
+          {provider !== "custom" && choices.length === 0 ? null : <span className="space-model-label">{t("models.efforts")}</span>}
+          {provider !== "custom" && choices.length === 0 ? null : <div className="space-chips">
             {provider === "custom" ? (
               // 自建卡：手输的自由值，跟 model id 一样是 chip + 输入框（没有预设排）
               <>
@@ -307,7 +312,7 @@ export function ModelConfigSection({ view, onSaved }: { view: SpaceModelConfigVi
                 <span className="space-model-note">{lists.efforts.length === 0 ? t("models.effortsNone") : t("models.effortsFree")}</span>
               </>
             ) : (
-              view.effortChoices[provider].map((tier) => (
+              choices.map((tier) => (
                 <button key={tier} type="button" className={`space-effort ${lists.efforts.includes(tier) ? "on" : ""}`} aria-pressed={lists.efforts.includes(tier)} disabled={saving} onClick={() => toggleEffort(target, tier)}>
                   {tier}
                 </button>

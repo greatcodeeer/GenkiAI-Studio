@@ -80,6 +80,7 @@ import { cachedAccountsQuota, getAccountsQuota } from "./account-usage.js";
 import { manageCliAccount, providerUnavailable, staleSeats, switchCliAccount } from "./cli-credentials.js";
 import { cancelCliLogin, cliLoginViewOf, startCliLogin, submitCliLoginCode } from "./cli-login.js";
 import { ModelConfigError, modelCatalogForMeta, modelConfig, selectableCatalog, type ModelConfigStore } from "./model-config.js";
+import { reviewProviders } from "./models.js";
 import { AiBillingError, type AiBilling } from "./ai-billing.js";
 import type { PhaseManager } from "./engine/phase.js";
 import type { StudioDb } from "./db.js";
@@ -1272,6 +1273,8 @@ export function createHttpHandler(deps: HttpDeps, opts: { slowMs?: number } = {}
           // 2026-09-22 · 活目录：出厂 ⊕ Space model configuration（管理员保存后客户端 refreshMeta 即见）；
           // 选择器只给这台机器跑得了的（`selectableCatalog`：接入端连着却不管 Gemini ⇒ 没有 Gemini 模型）
           modelCatalog: modelCatalogForMeta(selectableCatalog()),
+          // Clients narrow the Review row to these (absent from an older Studio ⇒ Claude and Codex only)
+          reviewProviders: reviewProviders(),
           defaultModel: deps.cfg.model,
           defaultEffort: deps.cfg.effort,
           planModel: deps.cfg.planModel,
@@ -1703,7 +1706,7 @@ export function createHttpHandler(deps: HttpDeps, opts: { slowMs?: number } = {}
               return json(res, 200, { ...cliAccountsMeta(true), restarting: false });
             }
             if (action === "login_code") {
-              submitCliLoginCode(provider, id, typeof body?.code === "string" ? body.code : "");
+              await submitCliLoginCode(provider, id, typeof body?.code === "string" ? body.code : "");
               return json(res, 200, { ...cliAccountsMeta(true), restarting: false });
             }
             if (action === "login_cancel") {
@@ -3162,7 +3165,7 @@ export function createHttpHandler(deps: HttpDeps, opts: { slowMs?: number } = {}
             const stored = deps.db.getProjectMeta(record.id);
             const m = { ...stored, ...normalizeStoredProjectSettings(stored, deps.cfg) };
             // 选择器的名单 = 可选目录；项目已存的、这台机器跑不了的 model 照旧回在设置值里（客户端显示原 id，可换成可选的）
-            return json(res, 200, { ...projectDefaults(deps.cfg), ...m, modelCatalog: selectableCatalog() });
+            return json(res, 200, { ...projectDefaults(deps.cfg), ...m, modelCatalog: selectableCatalog(), reviewProviders: reviewProviders() });
           }
           // 2026-09-29 · 项目设置弹窗的会话上下文行：别的项目不是活跃房、收不到 ctx 帧，开设置时按需拉（可见性闸在上面已过）
           if (sub === "/context" && req.method === "GET") {
@@ -3833,6 +3836,14 @@ function uniqueQueueIds(value: unknown): string[] | null {
   return ids.length === value.length && new Set(ids).size === ids.length ? ids : null;
 }
 
+/** 这枚 nonce 此刻那一轮的 Studio 轮号：本项目的、活着的（`beginTurn` 之后、`endTurn` 之前）、轮号非空的一轮；否则 null。
+ *  破坏性队列确认（archive / delete）的开卡、签凭据与用凭据都只认它。 */
+function activeQueueTurnIdOf(deps: HttpDeps, projectId: string, turnKey: string): string | null {
+  if (!deps.chatTurns.isCurrentTurnKey(projectId, turnKey) || !deps.chatTurns.isTurnActive(turnKey)) return null;
+  const turnId = deps.chatTurns.turnIdOf(turnKey);
+  return turnId ? turnId : null;
+}
+
 function internalQueueIdentity(deps: HttpDeps, body: Record<string, unknown> | null): InternalQueueIdentity {
   const sessionKey = typeof body?.["sessionKey"] === "string" ? body["sessionKey"] : "";
   const projectId = sessionKey.startsWith("studio:") ? sessionKey.slice(7) : "";
@@ -3917,6 +3928,13 @@ async function handleInternalQueueConfirm(
   }
 
   const actionText = action === "archive" ? "归档" : "删除";
+  // 这张卡属于开它的那一轮：nonce 跟着席位进程跨轮不换，所以活性按「这枚 nonce 此刻的活轮还是不是这一轮」判，凭据也记下这一轮。
+  // 没有活轮（轮已结束 / 从没开过轮）⇒ 不开卡：两个「没有轮号」不算同一轮
+  const turnId = activeQueueTurnIdOf(deps, identity.projectId, identity.turnKey);
+  if (turnId === null) {
+    return json(res, 409, { code: "no_live_turn", message: "Archive/delete can be confirmed only inside this project's active chat turn; nothing was confirmed or changed." });
+  }
+  const sameTurn = (): boolean => activeQueueTurnIdOf(deps, identity.projectId, identity.turnKey) === turnId;
   const local = humanAsk(timing, () => deps.asks.registerLocal({
     projectId: identity.projectId,
     header: `队列${actionText}确认`,
@@ -3924,20 +3942,30 @@ async function handleInternalQueueConfirm(
     options: [],
     multiSelect: false,
     questions: queueConfirmationQuestions(action, ownedItems),
-    liveConsumer: () => deps.chatTurns.isCurrentTurnKey(identity.projectId, identity.turnKey),
+    liveConsumer: sameTurn,
     // T156 · 卡是替这一轮对话的提问人问的 ⇒ 记在那一轮名下（chat + askerId 只推他 / 定时轮全员），不是缺省的 local 全员广播
     attribution: deps.chatTurns.attributionOf(identity.turnKey),
     machine: seat?.machine ?? null, // 3-2 · 与询问卡同源：那台机器失去控制面时按同一句撤回
   }));
   deps.chatTurns.askOpened(identity.turnKey);
+  // 等确认的那个请求走了（席位放弃了这次调用、进程没了）⇒ 当场撤卡：没有人在等的确认卡不留给人点（与 /internal/ask 的 res close 同一口径）
+  let waiting = true;
+  res.on("close", () => {
+    if (waiting && !res.writableEnded) deps.asks.withdraw(local.ask.id, withdrawalReason("this confirmation was withdrawn because the tool call that opened it was dropped."));
+  });
   let answer = "";
   try {
     answer = await local.answer;
   } finally {
+    waiting = false;
     deps.chatTurns.askClosed(identity.turnKey);
   }
   if (answer.startsWith("EXPIRED:")) {
     return json(res, 409, { code: "confirmation_expired", message: answer });
+  }
+  // 人点的时候这一轮已经过去了（卡还没来得及被回收）⇒ 同样不签凭据
+  if (!sameTurn()) {
+    return json(res, 409, { code: "confirmation_expired", message: withdrawalReason("this confirmation was answered after the turn that asked for it had ended; nothing changed.") });
   }
   const approvedItemIds = approvedQueueItemIds(action, ownedItems, answer);
   const rejectedItemIds = itemIds.filter((id) => !approvedItemIds.includes(id));
@@ -3947,6 +3975,7 @@ async function handleInternalQueueConfirm(
   const confirmationId = confirmations.issue({
     projectId: identity.projectId,
     turnKey: identity.turnKey,
+    turnId,
     action,
     itemIds: approvedItemIds,
   });
@@ -4057,10 +4086,12 @@ async function handleInternalQueueManage(
     if (before.some((item) => item?.status === "running")) {
       return json(res, 409, { code: "item_running", message: "Running tasks cannot be archived or deleted." });
     }
+    // 动手之前最后一道：凭据只在开卡那一轮里有效（后面的轮拿着同一枚 nonce 也不行；轮结束后谁都不行）
     const confirmed = confirmations.consume({
       id: body?.["confirmationId"],
       projectId: identity.projectId,
       turnKey: identity.turnKey,
+      turnId: activeQueueTurnIdOf(deps, identity.projectId, identity.turnKey),
       action,
       itemIds,
     });
@@ -4269,9 +4300,8 @@ function queueVouchRecorded(deps: HttpDeps, writer: { authoredBy?: string }, ite
  * Assistant 认 seatKey（`authSeat`：聊天席那把与语音查询席那把）。引擎 nonce 一律 403：引擎席的 MCP 服务没有带担保的写工具、从不来领，
  * 能拿它来领的只剩握着 GENKIAI_TURN_KEY 的辅助进程 —— 领到了就能让 genkiai-cron 写入带上担保。
  * 第一次领 ⇒ 200 `{ secret }`；同一把再领 ⇒ 409 `vouch_contested` 并记一行 WARN（两个进程在要同一只席位的凭据：这把键之后谁也用不了）。
- * 键正被扣住 ⇒ 409 `vouch_held`，不记 WARN、不改表：Gemini CLI 一个进程把 settings 里的 MCP 服务起两次（ACP `initialize` 一次，
- * bundle `gemini-WZWZZYPL.js:18743`；`session/new` / `session/load` 再一次，`18448` / `18536`），Gemini 席在握手答完之前扣住这把键，
- * 进程配置那只服务凭标记自己不来领，起错了段来领的在 `open` 之前领到 `vouch_held`；会话配置那只在 `open` 之后领到秘密（vouch-credential.ts 文件头「扣住」）。
+ * 键正被扣住 ⇒ 409 `vouch_held`，不记 WARN、不改表：Gemini 席的 ask-user 服务由 CLI 在 `session/new` / `session/load` 里起一次，Gemini 席在
+ * 发这个请求之前扣住这把键，在那之前来领的领到 `vouch_held`；ask-user 服务在 `open` 之后领到秘密（vouch-credential.ts 文件头「扣住」）。
  * 键已封口（`seal`）且没有条目 ⇒ 同样 409 `vouch_held`，message 改说这次席位租约的领取已经关上、这个进程拿不到担保凭据（文件头「封口」）。
  */
 async function handleInternalVouchClaim(deps: HttpDeps, req: IncomingMessage, res: ServerResponse, rid: string): Promise<void> {

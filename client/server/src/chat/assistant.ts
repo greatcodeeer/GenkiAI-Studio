@@ -1,6 +1,6 @@
 import { effortForModel } from "@genkiai-studio/shared/models";
 import { normalizeEffortSetting } from "@genkiai-studio/shared/effort";
-import { reviewSettings, reviewEnvironment, reviewEnvFiles, subagentFloorSection } from "../project-settings.js";
+import { reviewEnvironment, reviewEnvFiles, reviewSecrets, reviewSeatKey, subagentFloorSection } from "../project-settings.js";
 /**
  * Chat 对话助手（GenkiAI）—— 项目唯一 Chat 房间里的 AI 成员，单次直达式流程。
  * **仅 MAINTAIN 阶段（含 main 项目）的聊天由本模块接**；其余阶段的消息
@@ -45,7 +45,7 @@ export { replyLanguageSection };
 import { answerAudience } from "./engine-chat.js";
 import { lastSuccessfulCompactAt, summarizeTool, type BgTaskReport, type ChatCtxReport } from "../engine/project-session.js";
 import { CodexAppSession } from "../engine/codex-session.js";
-import { GeminiAcpSession } from "../engine/gemini-session.js";
+import { GeminiAcpSession, mcpLauncherOf, staleResumeFailure } from "../engine/gemini-session.js";
 import { seatEnforcesSettings } from "../domains/seat.js";
 import type { CodexPluginInstallHost } from "../engine/codex-plugin-install.js";
 import { claudeSeatSilenceWatch, CliStreamSession, summarizeToolInput, type CancelFacts, type CancelReason, type EngineSession } from "../engine/cli-session.js";
@@ -158,8 +158,6 @@ export function freshLiveTail(transcript: readonly ChatMessage[], prevReadTs: nu
   }
   return transcript.slice(transcript.length - n);
 }
-/** CLI 侧「要续接的会话找不到」这一族错误（与 staff/seat.ts、project-session 的自愈判据同一份文案）。 */
-const STALE_RESUME_RE = /No conversation found|Failed to resume|session.+not.+found|thread.+not.+found|failed to load.+thread/i;
 /** 已退役的归档块（回复末尾的 ```genkiai-file``` JSON）。旧会话仍可能吐出：gate 照旧剥离不外泄，收尾只认出它、明说没入队。 */
 const RETIRED_FILE_BLOCK_RE = /```genkiai-file\s*\n[\s\S]*?\n```\s*$/;
 
@@ -1879,10 +1877,11 @@ ${priorLines ? `\n### Earlier replies under this result (oldest first)\n${priorL
       try {
         out = await st.stream.sendMessage(prompt);
       } catch (err) {
-        // resume 自愈（引擎席 / staff 席同款）：只认续接流的首轮 + CLI 侧「会话找不到」这一族；丢 id、
+        // resume 自愈（引擎席 / staff 席同款）：只认续接流的首轮 + 存着的会话没了；丢 id、
         // fresh 重建重试一次 —— 最坏情况就是改动前的行为。Stop / 删除 / 关停不重试。
         const msg = err instanceof Error ? err.message : String(err);
-        if (!st.resumed || !STALE_RESUME_RE.test(msg) || this.cancelMode.has(projectId) || this.stopped) throw err;
+        // 判据与引擎席同一份（`staleResumeFailure`，gemini-session.ts）：Gemini 席只认 session/load 被拒的显式标记，不看错误文字
+        if (!st.resumed || !staleResumeFailure(st.provider, err) || this.cancelMode.has(projectId) || this.stopped) throw err;
         // T295 · 账号归因（与引擎席 / staff 席同字段）：id 是哪个账号记下的、这次是哪个账号在续、多久没确认过
         log.warn("chat resume failed; rebuilding fresh and retrying", { projectId, turnId, reason: redactTailForLog(msg, 300), ...resumeAttribution(st.resumeOrigin, st.home) });
         this.deps.chatTurns.endTurn(st.lease.key);
@@ -2141,8 +2140,8 @@ Natural markdown prose. No JSON outside a machine block a loaded workflow define
     // 2026-09-22 · 自建端点的 env 停在 spawn 那一刻：endpoint / key 改了 ⇒ custom 流重建（不受名单编辑影响）；
     // 2026-10-25 · claude / codex 这格放计费段的版本：owner 切了平台额度 / 订阅、或换了 key ⇒ 下一轮前重建（旧进程还按旧的计费源跑）
     const modelConfigRev = want.provider === "custom" ? modelConfig().revision() : platformBillingRevision();
-    // W6 · 凭据版本：按这只席位带的几家算（audit @ a1cb56f7 #2 / #4：每个席位都带 claude + codex 两家账号凭据，gemini 席位再加 gemini；
-    // 自建端点流的 endpoint / key 另走 modelConfigRev）
+    // W6 · 凭据版本（`seatCredentialRevision`）：每个席位都带 claude + codex 两家的账号凭据，Gemini 席再算上 gemini；别的席位带的
+    // `GENKIAI_AGY_HOME` 是一条路径固定的指针，值不随切号变，不算在内。自建端点流的 endpoint / key 另走 modelConfigRev
     const credRev = seatCredentialRevision(want.provider);
     // 2026-09-17 · 共享域上下文：每次取流**只算一次**（指纹比对 / 挂载 / --settings / fresh 提示段四处同一份，
     // 经 ChatStreamState.domainCtx 传下去）。主项目入域只拿域目录（不挂兄弟、不写 settings），没入域 ⇒ 空上下文。
@@ -2157,7 +2156,7 @@ Natural markdown prose. No JSON outside a machine block a loaded workflow define
         unitLibKey: st.unitLibKey, modelConfigRev: st.modelConfigRev, credRev: st.credRev, domainKey: st.domainKey,
       });
       const prevSeat = seatOf(prev);
-      const wantSeat = seatOf({ provider: want.provider, reviewKey: JSON.stringify(reviewSettings(this.deps.db.getProjectMeta(projectId), this.deps.cfg)), fullAccess: want.fullAccess, policyRev, libraryRev, unitLibKey, modelConfigRev, credRev, domainKey: dctx.fingerprint });
+      const wantSeat = seatOf({ provider: want.provider, reviewKey: reviewSeatKey(this.deps.db.getProjectMeta(projectId), this.deps.cfg), fullAccess: want.fullAccess, policyRev, libraryRev, unitLibKey, modelConfigRev, credRev, domainKey: dctx.fingerprint });
       const sameSeat = prev.stream.isAlive && (Object.keys(wantSeat) as Array<keyof typeof wantSeat>).every((k) => prevSeat[k] === wantSeat[k]);
       if (sameSeat && prev.model === want.model && prev.effort === want.effort) {
         if (prev.idleTimer) {
@@ -2260,7 +2259,8 @@ Natural markdown prose. No JSON outside a machine block a loaded workflow define
       model: want.model,
       effort: want.effort,
       fullAccess: want.fullAccess,
-      reviewKey: JSON.stringify(reviewSettings(this.deps.db.getProjectMeta(projectId), cfg)),
+      // Review 的 model / effort / 自建端点传输的修订号（不含秘密）：换了 ⇒ 下一轮换新进程
+      reviewKey: reviewSeatKey(this.deps.db.getProjectMeta(projectId), cfg),
       policyRev,
       libraryRev,
       unitLibKey: unitLibraryKey(unit),
@@ -2352,8 +2352,8 @@ Natural markdown prose. No JSON outside a machine block a loaded workflow define
       model: want.model,
       effort: want.effort,
       ...(resumeSessionId ? { resumeSessionId, resumeOrigin: resume } : {}),
-      // Gemini 一个进程把 settings 里的 ask-user 服务起两次（gemini-session.ts `vouchGate`）：只有它要扣住担保凭据；Claude / Codex 席只起一次，不给
-      ...(want.provider === "gemini" ? { vouchGate: lease.vouchGate, libraryDir: cfg.libraryRoot } : {}),
+      // Gemini 席的 ask-user 服务由 CLI 在会话请求里才起（gemini-session.ts `vouchGate`）：担保凭据的领取只在那个请求里开放；Claude / Codex 席的服务随进程起，不给
+      ...(want.provider === "gemini" ? { vouchGate: lease.vouchGate, libraryDir: cfg.libraryRoot, mcpLauncher: mcpLauncherOf(tools) } : {}),
       seatAccount: pin,
       // Claude 流的 raw stdout 静默上限 = CLI 自愈包络之上（2026-09-23：旧的一次性问答 180s 与 CLI 自己的
       // 判卡死窗口同刻到点，正好在 CLI 降级重发那一刻把它杀掉 —— 推导见 claudeSeatSilenceWatch）。
@@ -2400,6 +2400,8 @@ Natural markdown prose. No JSON outside a machine block a loaded workflow define
       timezone: cfg.timezone,
       // 1-8 · review CLI 的合并模型目录：环境变量指席位临时区里那份（工作机上的路径，project-settings.ts reviewEnvFiles）
       envFiles: reviewEnvFiles(),
+      // 自建端点 Review model 的 key：只走 secrets（不进 env 增量）
+      seatSecrets: reviewSecrets(this.deps.db.getProjectMeta(projectId), cfg),
       extraEnv: {
         // 部署者没设才注入的 CLI 超时默认（设了的经 process.env 原样到场）；与上面 idleTimeoutMs 同源同刻算
         ...(silenceWatch?.env ?? {}),

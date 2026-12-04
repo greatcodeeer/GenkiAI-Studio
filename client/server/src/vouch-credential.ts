@@ -16,19 +16,16 @@
  *   余生都验不过（两边都用不了，fail closed），http.ts 记一行 WARN 作为探测信号。
  * - 键退役（对话租约释放、seatKey 轮换 / 席位摘下）⇒ `forget`，接线见各退役点（chat/chat-turns.ts、staff/manager.ts）。
  * - 只在内存里：Studio 重启后全部作废（对话席与 Assistant 席不跨重启接回，重启后起的新进程领新的）。
- * - **扣住**（hold）：Gemini CLI 0.72.0 一个进程把 settings 里定义的 MCP 服务起**两次** —— ACP `initialize` 里为进程配置起一次
- *   （bundle `gemini-WZWZZYPL.js:18743` `config.initialize()`，ACP 模式下等 MCP 起完：`chunk-CP2ZRJOD.js:401115-401127`），
- *   `session/new` / `session/load` 里为会话配置再起一次（`gemini-WZWZZYPL.js:18448` / `18536`）。两只 ask-user 服务领同一把键就是争抢。
- *   两只的 env 一模一样，分辨谁是谁靠 ask-user 服务自己（agent bin/ask-user-server.mjs `claimsInThisPhase`）：settings 给它一个席位家里的
- *   标记路径，先起的那只建出 `<路径>.<CLI pid>`、不领；后起的那只见它已在、照常来领。这里不按到达顺序猜。
- *   闸只兜一种情况：一只起错了段的服务（标记不知怎么已经在了，先起的那只也来领）。Gemini 对话席 / cron 席在每次起进程前 `hold(key)`：
- *   扣住期间来领 ⇒ `{ ok:false, code:"held" }`，什么都不记（不建条目、不标争抢）；`initialize` 答完、发 `session/new` / `session/load`
- *   之前 `open(key)`，当场全开：之后第一次领 ⇒ 秘密，再领 ⇒ 争抢（与从未扣过一样）。从不两次发秘密，领取一律当场回答、从不挂起。
- *   握手在 `open` 之前失败 ⇒ 一直扣着（fail closed），租约释放时 `forget` 一并解除。Claude / Codex 席只起一次服务，从不扣。
- * - **封口**（seal）：领取只在第一轮之前开放。Gemini 席在 `session/new` / `session/load` 落定（成功或失败）之后、发任何 `session/prompt`
- *   之前 `seal(key)`。会话段那只服务在这个请求里起来、先领再接上（最多等 5 秒答复），正常的领取此时已经落定。封口之后，这把键
- *   **还没有条目** ⇒ 任何领取都答 `held`，什么都不改（两只服务都没领 —— 比如标记建不出来 —— 之后模型起的进程拿着同一把键来领，
- *   也拿不到秘密；还在路上的那次领取同样 `held`，fail closed）。**已有条目**的键不受影响（已发的秘密照样验得过，再领 ⇒ 争抢）。
+ * - **扣住**（hold）：Gemini 席（Antigravity CLI，`agy acp`）把 ask-user 服务放在 `session/new` / `session/load` 的 `mcpServers` 里交给 CLI。
+ *   CLI 一个进程只起它一次，就在这个请求里起、等它答完 MCP `initialize` 才回答这个请求（1.5.23 实测）；服务先领再接上（最多等 5 秒答复）。
+ *   所以领取只该落在这一个请求里。Gemini 对话席 / cron 席在每次起进程前 `hold(key)`：扣住期间来领 ⇒ `{ ok:false, code:"held" }`，
+ *   什么都不记（不建条目、不标争抢）—— 会话请求之前来领的不是 ask-user 服务（它在会话请求里才起）。`initialize` 答完、
+ *   发会话请求之前 `open(key)`，当场全开：之后第一次领 ⇒ 秘密，再领 ⇒ 争抢（与从未扣过一样）。从不两次发秘密，领取一律当场回答、从不挂起。
+ *   握手在 `open` 之前失败 ⇒ 一直扣着（fail closed），租约释放时 `forget` 一并解除。Claude / Codex 席的服务随 CLI 进程起来，从不扣。
+ * - **封口**（seal）：领取只在第一轮之前开放。Gemini 席在 `session/new` / `session/load` 落定（成功或失败）之后、发任何
+ *   `session/set_config_option` / `session/prompt` 之前 `seal(key)`。正常的领取此时已经落定。封口之后，这把键 **还没有条目** ⇒ 任何领取都答
+ *   `held`，什么都不改（服务没领到 —— 比如它的领取超过了 5 秒还在路上 —— 之后模型起的进程拿着同一把键来领，也拿不到秘密，fail closed）。
+ *   **已有条目**的键不受影响（已发的秘密照样验得过，再领 ⇒ 争抢）。
  *   封口是粘的：之后的 `hold` / `open` 不再放开领取（同一租约上新起的进程领不到秘密，fail closed），只有 `forget` 清掉它。
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";

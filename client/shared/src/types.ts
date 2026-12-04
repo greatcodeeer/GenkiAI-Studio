@@ -1882,6 +1882,8 @@ export function ancestorDirs(path: string): string[] {
 export interface ServerMeta {
   /** Older clients read the Assistant pin from efforts. projectEfforts contains the configured project tiers when they differ. */
   modelCatalog?: (import("./models.js").ModelOption & { projectEfforts?: readonly string[] })[];
+  /** Providers the Review role admits (`modelsFor("review")`). Absent (an older Studio) ⇒ Claude and Codex only: `reviewProvidersOf`. */
+  reviewProviders?: import("./models.js").ModelProvider[];
   name: string;
   version: string;
   tailnetHost?: string;
@@ -2022,7 +2024,7 @@ export interface CliAccountQuota {
 export interface CliAccountView {
   id: string;
   label: string;
-  /** claude=CLAUDE_CONFIG_DIR，codex=CODEX_HOME，gemini=`<GEMINI_CLI_HOME>/.gemini`（绝对路径）。 */
+  /** claude=CLAUDE_CONFIG_DIR，codex=CODEX_HOME，gemini=`<账号家目录>/.gemini`（绝对路径）。 */
   dir: string;
   /** 目录存在 ≠ 已登录（凭据可能在 Keychain）——只做"还没设置过"的提示。 */
   exists: boolean;
@@ -2044,10 +2046,10 @@ export interface CliAccountView {
   login?: CliLoginView | null;
 }
 
-/** 远端登录会话视图（服务端 spawn `claude auth login` / `codex login --device-auth` / `gemini` 的实时状态）。
+/** 远端登录会话视图（服务端 spawn `claude auth login` / `codex login --device-auth` / `agy acp --login` 的实时状态）。
  *  - starting：进程已起，还没吐出链接；
  *  - awaiting_code：链接已出，等用户把浏览器给的授权码贴回来（claude 与 gemini）；
- *  - awaiting_confirmation：链接 + 一次性设备码已出，等用户在浏览器完成（codex 设备码流）；
+ *  - awaiting_confirmation：链接 + 一次性设备码已出，等用户在浏览器完成（codex 设备码流）；gemini 的授权码已交给 CLI、等它答复（不再收码）；
  *  - success / failed：进程终局（failed 带 message）。 */
 export interface CliLoginView {
   status: "starting" | "awaiting_code" | "awaiting_confirmation" | "success" | "failed";
@@ -2275,6 +2277,8 @@ export interface ProjectSettings extends ProjectModelSettings {
   defaultSubagentClaudeModel: string;
   defaultSubagentCodexModel: string;
   modelCatalog?: import("./models.js").ModelOption[];
+  /** Providers the Review role admits, sent with the project settings GET (same value as `ServerMeta.reviewProviders`). */
+  reviewProviders?: import("./models.js").ModelProvider[];
 }
 
 /**

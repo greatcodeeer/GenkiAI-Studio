@@ -406,7 +406,7 @@ export class SeatJournal {
   }
 
   /**
-   * 不随轮变、但建账之后才知道的宿主事实（例：Gemini CLI 在 `session/new` 的回答里报的实际模型）：并进 tag 顶层，当场落账。
+   * 不随轮变、但建账之后才知道的宿主事实（例：Gemini 席在会话的 `model` 配置项里读到的实际模型）：并进 tag 顶层，当场落账。
    * 值没变 ⇒ 不落。接回时持有方从 `seatTag` 读回、再放进接回那本账的 `tag`。
    */
   noteSessionFact(key: string, value: string | number | boolean | null): void {

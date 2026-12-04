@@ -9,20 +9,18 @@
  *
  * 判据沿自 cli-login.ts（发现 (p) (r) (s)、audit b60b1ff0 #2、W6 review#1 #3 / review#3 #0、T135、olaf827 逐条保留，注释标了出处）。
  *
- * gemini（Gemini CLI 0.72.0，行号指它的 bundle）：没有登录子命令 —— 交互式的 `gemini` 在 `security.auth.selectedType = "oauth-personal"`、没有缓存凭据、
- * `NO_BROWSER` 非空时，起来第一件事就是 `authWithUserCode`（gemini-WZWZZYPL.js:19786 → chunk-CP2ZRJOD.js:292737 / :292847；早于任何界面，所以信任框、主题框、
- * 更新提示都排在它后面）：切到备用屏幕，打 `Please visit the following URL…` 与一条 `accounts.google.com` 链接，readline 问 `Enter the authorization code: `。
- * 所以：文件模式、但要 pty；登录前把上面那个设置键并进账号家目录的 `settings.json`、把旧凭据搁开；链接端出去、等授权码（`awaiting_code`）；码 + `\r` 写进 pty；
- * `oauth_creds.json` 落盘即成功 —— CLI 此后会进它的界面不退，由这里收掉。一次没成（码不对，或 5 分钟没贴）CLI 换一条**新**链接再问一次（旧链接配的
- * PKCE 校验值已作废）：发一条 `prompt`（`reset`）、再发新链接；第二次还不成它自己以非零退出。readline 会把贴进去的码回显在提示那一行 —— 失败尾巴里那一行
- * 提示之后的内容一律抹掉，码不进任何事件 / 日志。
+ * gemini（Antigravity CLI，`agy acp --login`）：只在终端上问授权码，所以要 pty。起之前把账号家目录备好、把上一份令牌搁开（account-agy.ts）。CLI 先打一条
+ * `accounts.google.com` 的授权链接，再问 `Then paste the authorization code, or the full URL of the page you land on, and press Enter:`。链接端出去、
+ * 等输入（`awaiting_code`）；用户贴回来的那一串（授权码，或落地页的整条 URL）原样 + `\r` 写进 pty。CLI 打出 `Logged in as <邮箱>` 然后退 0。
+ * 成功 = CLI 说登录了（那一行，或退 0）而且令牌文件解析得出 refresh token。非零退出、或贴码之后先出了一行报错 ⇒ 失败，原因取 CLI 的原话；没成 ⇒ 搁开的令牌放回去。
+ * 贴进去的那一串在失败尾巴里一律抹掉，不进任何事件 / 日志。
  */
-import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import type { AccountLoginDone, AccountLoginEventFrame, AccountLoginMode, AccountProvider } from "@genkiai-studio/shared/agent-protocol";
-import { geminiAccountsFileMtime, geminiCredsLanded, geminiCredsStamp, PROVIDER_NAME, restoreGeminiCreds, setAsideGeminiCreds, type AccountRegistry } from "./account-registry.js";
+import { existsSync, mkdirSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { ACCOUNT_AGY_LOGIN_INPUT_MAX_BYTES, type AccountLoginDone, type AccountLoginEventFrame, type AccountLoginMode, type AccountProvider } from "@genkiai-studio/shared/agent-protocol";
+import { AGY_STATE_DIR, agyEnvDelta, agyTokenLanded, prepareAgyHome, restoreAgyToken, setAsideAgyToken } from "./account-agy.js";
+import { PROVIDER_NAME, type AccountRegistry } from "./account-registry.js";
 import type { ClaudeUsage } from "./account-usage.js";
-import { writeFileAtomic } from "./config.js";
 import { redactSecrets } from "@genkiai-studio/shared/redact";
 import type { Logger } from "./log.js";
 import type { InternalChild, InternalSpawnSpec } from "./internal-spawn.js";
@@ -72,95 +70,40 @@ const PLAIN_URL_RE = /https:\/\/[^\s"'\x1b\x07]+/;
 const OSC_UNTERMINATED_TAIL_RE = /\x1b\][^\x07\x1b]*\x1b?$/;
 const DEVICE_CODE_RE = /^[A-Z0-9]{3,8}-[A-Z0-9]{3,8}$/;
 
-/** Gemini 的授权链接：整条在一次 write 里、后面跟着换行 —— 等到结尾的空白才认（被 chunk 切半的不端出去）。 */
-const GEMINI_URL_RE = /https:\/\/accounts\.google\.com\/\S+(?=\s)/;
-/** 一次授权没成之后 CLI 打的那一行（`…authorization code:<原因>` = 码不对，`…user code:<原因>` = 别的，如 5 分钟没贴）；不带冒号的那句是汇总，不认。 */
-const GEMINI_ATTEMPT_FAILED_RE = /Failed to authenticate with (authorization|user) code:([^\n]*)\n/;
-/** readline 的贴码提示：这一行提示之后的内容是回显的授权码。 */
-const GEMINI_CODE_ECHO_RE = /(Enter the authorization code:)[^\n]*/g;
-/** 凭据落盘的轮询间隔，与落盘之后等 CLI 写邮箱（`google_accounts.json`，紧跟在换令牌之后的一次请求）的上限。 */
-const GEMINI_LAND_POLL_MS = 400;
-const GEMINI_EMAIL_GRACE_MS = 5_000;
-/** Gemini 登录的 Google 登录方式（settings 的 `security.auth.selectedType`）。 */
-const GEMINI_GOOGLE_AUTH = "oauth-personal";
-
-const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
-
-/** 去掉 JSON 里的 `//` 与 `/* *\/` 注释（字符串里的不动）—— 只用来**读**带注释的 settings.json（CLI 自己认注释），从不拿去写回。 */
-function stripJsonComments(text: string): string {
-  let out = "";
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i]!;
-    if (c === '"') {
-      const start = i;
-      for (i++; i < text.length && text[i] !== '"'; i++) if (text[i] === "\\") i++;
-      out += text.slice(start, i + 1);
-    } else if (c === "/" && text[i + 1] === "/") {
-      while (i < text.length && text[i] !== "\n") i++;
-      out += "\n";
-    } else if (c === "/" && text[i + 1] === "*") {
-      const end = text.indexOf("*/", i + 2);
-      i = end < 0 ? text.length : end + 1;
-    } else out += c;
-  }
-  return out;
-}
+/** Gemini 授权链接的开头。 */
+const AGY_URL_PREFIX = "https://accounts.google.com/";
+/** 链接那一段到哪里为止：一个空行，或紧跟在下一行的贴码提示。 */
+const AGY_URL_END_RE = /\n[ \t]*\n|\n[ \t]*Then paste\b/;
+/** CLI 说登录成了的那一行。 */
+const AGY_LOGGED_IN_RE = /Logged in as\b/;
+/** 贴码提示的结尾：这一行里它之后的内容是回显的输入。 */
+const AGY_INPUT_ECHO_RE = /(press Enter:)[^\n]*/g;
+/** 贴码之后 CLI 打出的报错行（带这些词之一的整行）。 */
+const AGY_ERROR_LINE_RE = /^.*\b(?:error|failed|failure|invalid|denied|expired|unauthori[sz]ed|cannot|could ?n[o']t)\b.*$/im;
+/** CLI 说登录了 / 报了错之后留给它自己退出的时间；到点还没退 ⇒ 按此刻的事实收局、收掉它。 */
+const AGY_SETTLE_MS = 3_000;
 
 /**
- * 登录前对账号家目录 `settings.json` 的改法（纯函数；与 workspace-trust.ts 的两个 edit 同一套回法）：返回 null = 不用写；`{ error }` = 放弃（绝不重建）；
- * `{ body }` = 要原子落盘的新全文。只动三个键、其余逐字保留：
- * - `security.auth.selectedType` 定成 Google 登录（交互式 CLI 与 ACP 的 `session/new` 都按它选登录方式）；
- * - `general.enableAutoUpdate` / `general.enableAutoUpdateNotification`：**没写过**才补成 false —— 登录要进 CLI 的交互界面，那里的更新检查会自己跑
- *   `npm install -g`（chunk-2LTJFX55.js:1622）；用户自己写了值（含旧名 `disableAutoUpdate` / `disableUpdateNag`）的不动。
- * 带注释的文件（CLI 认）不写回（写回会丢注释）：登录方式已经对 ⇒ 不用写；不对 ⇒ 放弃并说明。
+ * 从 CLI 的输出（转义序列已去掉）里取授权链接：从 `https://accounts.google.com/` 起，到空行或贴码提示为止。链接是一整行；终端窄的时候 CLI 可能把它
+ * 折成几行（续行可带缩进），各行去掉首尾空白接起来。那一段还没收完（后面的空行 / 提示还没到）⇒ null：被 chunk 切半的链接不端出去。
  */
-export function geminiLoginSettingsEdit(raw: string | null): { body: string } | { error: string } | null {
-  let json: Record<string, unknown> = {};
-  let commented = false;
-  if (raw !== null && raw.trim() !== "") {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      try {
-        parsed = JSON.parse(stripJsonComments(raw));
-        commented = true;
-      } catch {
-        return { error: "settings.json is not parseable JSON — refusing to write" };
-      }
-    }
-    if (!isObject(parsed)) return { error: "settings.json is not a JSON object — refusing to write" };
-    json = parsed;
+export function agyLoginUrlOf(text: string): string | null {
+  const start = text.indexOf(AGY_URL_PREFIX);
+  if (start < 0) return null;
+  const rest = text.slice(start);
+  const end = rest.search(AGY_URL_END_RE);
+  if (end < 0) return null;
+  let url = "";
+  for (const line of rest.slice(0, end).split("\n")) {
+    const part = line.trim();
+    const run = /^[!-~]+/.exec(part)?.[0] ?? "";
+    if (!run) break;
+    url += run;
+    if (run.length !== part.length) break; // 这一行后面还有别的字：链接到此为止
   }
-  const child = (parent: Record<string, unknown>, key: string): Record<string, unknown> | null => {
-    if (parent[key] === undefined) return (parent[key] = {}) as Record<string, unknown>;
-    return isObject(parent[key]) ? (parent[key] as Record<string, unknown>) : null;
-  };
-  const security = child(json, "security");
-  const auth = security ? child(security, "auth") : null;
-  const general = child(json, "general");
-  if (!auth || !general) return { error: "settings.json has an unexpected shape (security / security.auth / general is not an object) — refusing to write" };
-  const authOk = auth["selectedType"] === GEMINI_GOOGLE_AUTH;
-  if (commented) return authOk ? null : { error: `settings.json has comments and cannot be rewritten safely — set security.auth.selectedType to "${GEMINI_GOOGLE_AUTH}" in it by hand` };
-  let changed = !authOk;
-  auth["selectedType"] = GEMINI_GOOGLE_AUTH;
-  for (const [key, legacy] of [["enableAutoUpdate", "disableAutoUpdate"], ["enableAutoUpdateNotification", "disableUpdateNag"]] as const) {
-    if (general[key] !== undefined || general[legacy] !== undefined) continue;
-    general[key] = false;
-    changed = true;
-  }
-  return changed ? { body: `${JSON.stringify(json, null, 2)}\n` } : null;
-}
-
-/** 把 `geminiLoginSettingsEdit` 落到 `<home>/.gemini/settings.json`（原子写；沿用原文件的权限位，新建 0600、目录 0700）。改不了 ⇒ 抛。 */
-function prepareGeminiSettings(home: string): void {
-  const file = join(home, ".gemini", "settings.json");
-  const exists = existsSync(file);
-  const edit = geminiLoginSettingsEdit(exists ? readFileSync(file, "utf8") : null);
-  if (edit === null) return;
-  if ("error" in edit) throw Object.assign(new Error(`${file}: ${edit.error}`), { code: "EINVAL" });
-  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  writeFileAtomic(file, edit.body, exists ? statSync(file).mode & 0o777 : 0o600);
+  // 链接被写成 `<…>` 时结尾的 `>` 不是它的一部分
+  if (text[start - 1] === "<" && url.endsWith(">")) url = url.slice(0, -1);
+  return url.length > AGY_URL_PREFIX.length ? url : null;
 }
 
 function stripAnsi(text: string): string {
@@ -186,13 +129,20 @@ export interface LoginDeps {
   log: Logger;
   /** 隔离开着（单元只认令牌）或显式 token 模式 ⇒ claude 走 setup-token。 */
   tokenMode: boolean;
+  /** 接入端用户自己的家目录（gemini：写进账号家目录的两份 shell 文件把 `HOME` 设回它，account-agy.ts `prepareAgyHome`）。 */
+  realHome: string;
 }
 
 type Stage = "starting" | "awaiting_code" | "awaiting_confirmation" | "done";
 
+/** `LoginSession.input` 的结果：写进 CLI 了（`taken`），或没写、为什么。 */
+export type LoginInputResult = { taken: true; reason: null } | { taken: false; reason: string };
+
+const CHILD_GONE = "The sign-in process has already ended or could not be written to, so it did not receive that input. Start the sign-in again.";
+
 /**
- * gemini 账号家目录 → 此刻搁着它旧凭据的那个登录会话。Studio 重开登录是「先发取消、紧跟着发新的 login」，旧会话的 CLI 要过一会儿才退：
- * 新会话已经接手了搁开的凭据，旧会话收尾时不许再去动它（放回去的话新起的 CLI 会看到可用的缓存凭据、不再问授权码）。
+ * gemini 账号家目录 → 此刻搁着它旧令牌的那个登录会话。Studio 重开登录是「先发取消、紧跟着发新的 login」，旧会话的 CLI 要过一会儿才退：
+ * 新会话已经接手了搁开的令牌，旧会话收尾时不许再去动它（放回去的话，新会话的「令牌落盘了」说的就不是它自己那一次登录）。
  */
 const geminiSetAsideOwner = new Map<string, LoginSession>();
 
@@ -215,19 +165,19 @@ export class LoginSession {
   private cancelled = false;
   private finalized = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
-  /** gemini：账号的家目录（`GEMINI_CLI_HOME`）；别家 null。 */
+  /** gemini：账号的家目录（`agy` 进程的 `HOME`）；别家 null。 */
   private readonly home: string | null;
-  /** 这一次会话要 pty 吗：setup-token 与 gemini 的交互式 CLI 都只在终端上出字。 */
+  /** 这一次会话要 pty 吗：setup-token 与 `agy acp --login` 都只在终端上问。 */
   private readonly usePty: boolean;
-  /** gemini：贴进去的授权码 —— 只为把 readline 的回显从失败尾巴里抹掉，终局即清。 */
-  private lastCode: string | null = null;
-  /** gemini：最近一次授权没成的那一行（CLI 原话，已抹码）。 */
+  /** gemini：贴进去的那一串（授权码或落地页 URL）—— 只为把回显从失败尾巴里抹掉，终局即清。 */
+  private lastInput: string | null = null;
+  /** gemini：贴码之后 CLI 打出的报错行（原话，已抹码）。 */
   private attemptFailure: string | null = null;
-  /** gemini：最近一次贴码那一刻凭据文件的身份（`geminiCredsStamp`）；null = 还没贴过码。之后文件换了身份才算这一次登录写的。 */
-  private credsStampAtInput: string | null = null;
-  private startedAt = 0;
-  private landTimer: ReturnType<typeof setInterval> | null = null;
-  private landedAt: number | null = null;
+  /** gemini：CLI 打出了 `Logged in as`。 */
+  private signedIn = false;
+  /** gemini：上一块输出以 `\r` 结尾，它留到下一块前面一起规整行尾（见 `readGemini`）。 */
+  private heldCarriageReturn = false;
+  private settleTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     readonly ch: string,
@@ -252,7 +202,7 @@ export class LoginSession {
       const acc = reg.gemini().accounts.find((a) => a.id === accountId);
       if (!acc) throw unknown();
       home = acc.home;
-      this.dir = join(acc.home, ".gemini");
+      this.dir = join(acc.home, AGY_STATE_DIR);
       this.mode = "file";
     }
     this.home = home;
@@ -263,8 +213,9 @@ export class LoginSession {
   get pid(): number | undefined {
     return this.child?.pid;
   }
+  /** 起的二进制：claude / codex 与 provider 同名，gemini 的是 `agy`。 */
   get bin(): string {
-    return this.provider;
+    return this.provider === "gemini" ? "agy" : this.provider;
   }
   get pty(): { cols: number; rows: number } | null {
     return this.usePty ? { cols: LOGIN_PTY.cols, rows: LOGIN_PTY.rows } : null;
@@ -273,14 +224,15 @@ export class LoginSession {
   /**
    * 起 CLI。env：claude 缺省目录 = **删掉** CLAUDE_CONFIG_DIR（显式写上等于换了凭据域），非缺省显式 set；codex 显式 set CODEX_HOME（先建目录：
    * 不存在的 CODEX_HOME 直接拒载）；继承来的 CLAUDE_CODE_OAUTH_TOKEN 一律删（CLI 见到它会跳过登录）。起不来 ⇒ 抛（带 code）。
-   * gemini：不带参数的交互式 CLI，在账号的家目录里起（家目录当工作目录时 CLI 不另读一份项目设置）；`NO_BROWSER` 让它走贴码流程，`CI` 删掉（有它 CLI 当自己
-   * 不在终端上、拒绝贴码登录），凭据走明文文件（不进钥匙串、不走加密文件 —— 落没落盘按 `oauth_creds.json` 认）。设置与旧凭据在起 CLI 之前就位。
+   * gemini：`agy acp --login`，环境是账号的那一份（account-agy.ts `agyEnvDelta`，经内部 spawn 的 `accountEnv` 在席位白名单之后并入），工作目录是账号的
+   * 家目录（不是任何项目）。家目录与旧令牌在起 CLI 之前就位。
    */
   start(): void {
     const env: Record<string, string> = { ...NO_LOCAL_BROWSER };
     const unset = ["CLAUDE_CODE_OAUTH_TOKEN"];
     let args: string[];
     let cwd: string | null = null;
+    let accountEnv: Record<string, string | null> | null = null;
     if (this.provider === "claude") {
       if (this.dir === this.deps.registry.claudeDefaultDir) unset.push("CLAUDE_CONFIG_DIR");
       else env["CLAUDE_CONFIG_DIR"] = this.dir;
@@ -295,18 +247,19 @@ export class LoginSession {
       args = ["login", "--device-auth"];
     } else {
       const home = this.home!;
-      prepareGeminiSettings(home);
-      setAsideGeminiCreds(home);
+      prepareAgyHome(home, this.deps.realHome);
+      setAsideAgyToken(home);
       geminiSetAsideOwner.set(home, this);
-      Object.assign(env, { GEMINI_CLI_HOME: home, NO_BROWSER: "true", GEMINI_FORCE_FILE_STORAGE: "true" });
-      unset.push("CI", "GEMINI_FORCE_ENCRYPTED_FILE_STORAGE");
-      args = [];
+      accountEnv = agyEnvDelta(home);
+      args = ["acp", "--login"];
       cwd = home;
     }
-    this.startedAt = Date.now();
     let child: InternalChild;
     try {
-      child = this.deps.spawn({ ctx: { projectId: `cli-login:${this.provider}:${this.accountId}` }, cmd: this.provider, args, env, unset, pty: this.usePty ? LOGIN_PTY : null, ...(cwd ? { cwd } : {}) });
+      child = this.deps.spawn({
+        ctx: { projectId: `cli-login:${this.provider}:${this.accountId}` }, cmd: this.bin, args, env, unset, pty: this.usePty ? LOGIN_PTY : null,
+        ...(cwd ? { cwd } : {}), ...(accountEnv ? { accountEnv } : {}),
+      });
     } catch (err) {
       this.restoreGemini();
       throw err;
@@ -328,24 +281,37 @@ export class LoginSession {
   }
 
   /** claude 的一次性授权码 → CLI stdin。pty 里码包在括号粘贴序列里再跟 `\r`（发现 (r)：长码与回车同块到达会被当整段粘贴、回车被吞）。
-   *  gemini 的码进 readline：原样 + `\r`，此后开始看凭据落没落盘。 */
-  input(text: string): boolean {
+   *  gemini：用户贴回来的那一串（授权码或落地页 URL）原样 + `\r`；此后的输出是 CLI 对它的答复，会话不再收输入。超过
+   *  `ACCOUNT_AGY_LOGIN_INPUT_MAX_BYTES` 的不写（终端一行送不到那么长）。gemini 在写之前就不再等码（同时到的第二串当场被拒），写没成再回到等码。
+   *  `taken` 只在写的回调报成功时为 true（含义见 InternalChild.write）；没写（不在等码、太长、CLI 已经退了 / stdin 已经关了 / 写报错）
+   *  ⇒ 会话不推进，`reason` 是给用户看的原因（不含输入本身）。 */
+  async input(text: string): Promise<LoginInputResult> {
     const code = text.trim();
-    if (!this.child || this.stage !== "awaiting_code" || !code) return false;
+    if (!code) return { taken: false, reason: "Code cannot be empty." };
+    const child = this.child;
+    if (!child || this.stage !== "awaiting_code") return { taken: false, reason: "The sign-in process is not waiting for a code." };
     if (this.provider === "gemini") {
-      this.lastCode = code;
-      this.credsStampAtInput = geminiCredsStamp(this.home!);
-      this.child.write(`${code}\r`);
-      this.watchGeminiLanding();
-      return true;
+      if (Buffer.byteLength(code, "utf8") > ACCOUNT_AGY_LOGIN_INPUT_MAX_BYTES) {
+        return { taken: false, reason: `That is longer than the sign-in process can read in one line (limit: ${ACCOUNT_AGY_LOGIN_INPUT_MAX_BYTES} bytes). Paste the code shown on the page.` };
+      }
+      this.lastInput = code;
+      this.rawTail = "";
+      this.tail = "";
+      this.stage = "awaiting_confirmation";
+      if (await child.write(`${code}\r`)) return { taken: true, reason: null };
+      if (this.stage === "awaiting_confirmation") {
+        this.stage = "awaiting_code";
+        this.lastInput = null;
+      }
+      return { taken: false, reason: CHILD_GONE };
     }
-    this.child.write(this.mode === "token" ? `\x1b[200~${code}\x1b[201~\r` : `${code}\n`);
+    if (!(await child.write(this.mode === "token" ? `\x1b[200~${code}\x1b[201~\r` : `${code}\n`))) return { taken: false, reason: CHILD_GONE };
     if (this.mode === "token") {
       this.retryNudged = false;
       this.rawTail = "";
       this.ansiTail = "";
     }
-    return true;
+    return { taken: true, reason: null };
   }
 
   /** Studio 顶替 / 取消 / 自己关停：收掉整棵树（先落 kill intent）；终局帧照发（`cancelled:true`），Studio 按自己记下的意图分流。 */
@@ -381,7 +347,7 @@ export class LoginSession {
       text = this.readTokenMode(raw, text);
       if ((this.stage as Stage) === "done") return; // readTokenMode 可能认出策略拒绝、当场收局
     } else if (this.provider === "gemini") {
-      return this.readGemini(text);
+      return this.readGemini(raw);
     } else {
       this.tail = (this.tail + text).slice(-2000);
     }
@@ -389,68 +355,62 @@ export class LoginSession {
     this.readDeviceCode(text);
   }
 
-  /** gemini 输出里可能带授权码的内容一律抹掉：贴码提示那一行提示之后的回显、贴过的码本身、≥ 24 字符的长串（发现 (s) 的同一把剪刀）。 */
+  /** gemini 输出里可能带输入的内容一律抹掉：贴码提示那一行提示之后的回显、贴过的那一串本身、≥ 24 字符的长串（发现 (s) 的同一把剪刀）。 */
   private scrubGemini(text: string): string {
-    const noEcho = text.replace(GEMINI_CODE_ECHO_RE, "$1");
-    return mangleLongRuns(this.lastCode ? noEcho.split(this.lastCode).join("…") : noEcho);
+    const noEcho = text.replace(AGY_INPUT_ECHO_RE, "$1");
+    return mangleLongRuns(this.lastInput ? noEcho.split(this.lastInput).join("…") : noEcho);
   }
 
   /**
-   * gemini 的输出（见文件头）：授权没成的那一行 ⇒ 发提示、忘掉旧链接（CLI 接着打一条新的）；链接 ⇒ 端出去、等码。
-   * `rawTail` 跨 chunk 累积；截过头时丢掉开头那半行（它可能是被截掉了提示的回显）。
+   * gemini 的输出（见文件头）。贴码之前：认授权链接，端出去、等输入。贴码之后（`rawTail` 从那一刻重新攒）：`Logged in as` ⇒ 记下；
+   * 报错行 ⇒ 记下原话。两种都给 CLI 一点时间自己退（`settle`）。`rawTail` 跨 chunk 累积；截过头时丢掉开头那半行。
+   * 贴错码之后真 CLI 是退出还是再问一次没有测过：两种都按失败收局（它再问，这里也不接着等第二次输入），用户重新起一次登录。
    */
-  private readGemini(text: string): void {
+  private readGemini(raw: string): void {
+    // 行尾在接起来的原文上规整：pty 的换行是 `\r\n`，被块边界切在中间时逐块规整会多出一个空行，折成几行的链接就在第一行那里被当成收完了。
+    // 所以块末尾的 `\r` 留到下一块一起看
+    const joined = this.heldCarriageReturn ? `\r${raw}` : raw;
+    this.heldCarriageReturn = joined.endsWith("\r");
+    const text = stripAnsi(this.heldCarriageReturn ? joined.slice(0, -1) : joined);
     const grown = this.rawTail + text;
     this.rawTail = grown.length > RAW_TAIL_MAX ? grown.slice(-RAW_TAIL_MAX).replace(/^[^\n]*\n?/, "") : grown;
-    for (let failed = GEMINI_ATTEMPT_FAILED_RE.exec(this.rawTail); failed; failed = GEMINI_ATTEMPT_FAILED_RE.exec(this.rawTail)) {
-      this.rawTail = this.rawTail.slice(failed.index + failed[0].length);
-      this.url = null;
-      this.stage = "starting";
-      const why = this.scrubGemini(failed[2] ?? "").trim().replace(/\.+$/, "");
-      this.attemptFailure = `Failed to authenticate with ${failed[1]} code${why ? `: ${why}` : ""}.`.slice(0, 500);
-      this.note("prompt", `${this.attemptFailure} Open the new link and paste a fresh code.`, { reset: true });
+    const scrubbed = this.scrubGemini(this.rawTail);
+    this.tail = scrubbed.slice(-2000);
+    if (this.lastInput === null) {
+      if (this.url) return;
+      const url = agyLoginUrlOf(this.rawTail);
+      if (!url) return;
+      this.url = url;
+      this.stage = "awaiting_code";
+      this.note("url", url.slice(0, 8192));
+      return;
     }
-    this.tail = this.scrubGemini(this.rawTail).slice(-2000);
-    if (this.url) return;
-    const url = GEMINI_URL_RE.exec(this.rawTail)?.[0];
-    if (!url) return;
-    this.url = url;
-    this.stage = "awaiting_code";
-    this.note("url", url.slice(0, 8192));
+    if (AGY_LOGGED_IN_RE.test(this.rawTail)) {
+      this.signedIn = true;
+      return this.settle();
+    }
+    const failed = AGY_ERROR_LINE_RE.exec(scrubbed)?.[0].trim();
+    if (!failed) return;
+    this.attemptFailure = failed.slice(0, 500);
+    this.settle();
   }
 
-  /** 码贴进去之后开始看凭据落没落盘：CLI 换到令牌就写 `oauth_creds.json`，然后进它的界面不退。 */
-  private watchGeminiLanding(): void {
-    if (this.landTimer) return;
-    this.landTimer = setInterval(() => this.checkGeminiLanded(), GEMINI_LAND_POLL_MS);
-    this.landTimer.unref?.();
+  /** CLI 给了答复（登录了 / 报错）：等它自己退出；`AGY_SETTLE_MS` 之后还没退 ⇒ 这里收局，再收掉它。 */
+  private settle(): void {
+    if (this.settleTimer || this.finalized) return;
+    this.settleTimer = setTimeout(() => {
+      if (this.finalized) return;
+      this.finalized = true;
+      this.stage = "done";
+      this.stopTimers();
+      this.deps.log.info("account login answered but the CLI did not exit — ending it", { provider: this.provider, accountId: this.accountId, ch: this.ch, signedIn: this.signedIn });
+      this.concludeGemini(null);
+      void this.child?.terminate("cli_login_stop", { reason: this.signedIn ? "signed_in" : "login_failed" });
+    }, AGY_SETTLE_MS);
+    this.settleTimer.unref?.();
   }
 
-  /**
-   * 这一次登录的凭据落盘了吗：贴过码、凭据文件解析得出、而且贴码之后被重写过。只看「文件在」不够 —— 重新签入期间活着的旧席位刷新令牌时
-   * 会在原处写下它自己的凭据。
-   */
-  private geminiLanded(): boolean {
-    const home = this.home;
-    return !!home && this.credsStampAtInput !== null && geminiCredsLanded(home) && geminiCredsStamp(home) !== this.credsStampAtInput;
-  }
-
-  /** 凭据落了 ⇒ 再等这一次登录把邮箱写下（或等满宽限），然后当场收局、收掉 CLI。 */
-  private checkGeminiLanded(): void {
-    const home = this.home;
-    if (this.finalized || !home || !this.geminiLanded()) return;
-    this.landedAt ??= Date.now();
-    const emailAt = geminiAccountsFileMtime(home);
-    if ((emailAt === null || emailAt < this.startedAt) && Date.now() - this.landedAt < GEMINI_EMAIL_GRACE_MS) return;
-    this.finalized = true;
-    this.stage = "done";
-    this.stopTimers();
-    this.deps.log.info("account login landed — ending the CLI (it stays in its interactive UI)", { provider: this.provider, accountId: this.accountId, ch: this.ch, emailWritten: emailAt !== null && emailAt >= this.startedAt });
-    this.finishGeminiLanded(null);
-    void this.child?.terminate("cli_login_stop", { reason: "signed_in" });
-  }
-
-  /** 新凭据已经落盘：删掉搁着的旧凭据；活跃账号换了登录 ⇒ 凭据版本 +1（活着的席位手里还是旧令牌，下一轮前重建）。 */
+  /** 新令牌已经落盘：删掉搁着的旧令牌；活跃账号换了登录 ⇒ 凭据版本 +1（活着的席位手里还是旧令牌，下一轮前重建）。 */
   private finishGeminiLanded(exit: AccountLoginDone["exit"]): void {
     this.restoreGemini(true);
     const active = this.deps.registry.gemini().active === this.accountId;
@@ -459,22 +419,22 @@ export class LoginSession {
     this.note("done", null, this.doneFields({ ok: true, verified: "landed", revision: active ? "bumped" : "unchanged" }, exit));
   }
 
-  /** 收掉搁开的旧凭据（`keepNew`：这一次登录的凭据落了 ⇒ 删；否则放回去）。别家 / 没搁过 / 已被更新的会话接手 ⇒ 什么都不做；失败只记日志。 */
+  /** 收掉搁开的旧令牌（`keepNew`：这一次登录的令牌落了 ⇒ 删；否则放回去）。别家 / 没搁过 / 已被更新的会话接手 ⇒ 什么都不做；失败只记日志。 */
   private restoreGemini(keepNew = false): void {
     if (!this.home || geminiSetAsideOwner.get(this.home) !== this) return;
     geminiSetAsideOwner.delete(this.home);
     try {
-      restoreGeminiCreds(this.home, keepNew);
+      restoreAgyToken(this.home, keepNew);
     } catch (err) {
-      this.deps.log.warn("gemini credentials set aside for this sign-in could not be restored", { accountId: this.accountId, err: err instanceof Error ? err.message : String(err) });
+      this.deps.log.warn("gemini token set aside for this sign-in could not be restored", { accountId: this.accountId, err: err instanceof Error ? err.message : String(err) });
     }
   }
 
   private stopTimers(): void {
     if (this.timer) clearTimeout(this.timer);
-    if (this.landTimer) clearInterval(this.landTimer);
+    if (this.settleTimer) clearTimeout(this.settleTimer);
     this.timer = null;
-    this.landTimer = null;
+    this.settleTimer = null;
   }
 
   /** 令牌模式：令牌从重建的屏幕行里读、只许变长（发现 (s)）；认出策略拒绝 / 贴错码后替用户按一次 Enter。返回打过码的文本。 */
@@ -520,7 +480,7 @@ export class LoginSession {
     this.urlFromOsc8 = false;
     this.url = null;
     this.note("prompt", `${err} Paste a fresh code.`, { reset: true });
-    this.child?.write("\r");
+    void this.child?.write("\r");
   }
 
   /** 认授权链接（audit b60b1ff0 #2：OSC 8 参数里的整条权威；未终止的 OSC 结尾不做明文回退；明文候选只许变长）。 */
@@ -558,7 +518,7 @@ export class LoginSession {
 
   private clearSecrets(): void {
     this.token = null;
-    this.lastCode = null;
+    this.lastInput = null;
     this.rawTail = "";
     this.ansiTail = "";
     this.screen = null;
@@ -577,7 +537,7 @@ export class LoginSession {
     this.stopTimers();
     const exit = { code, signal };
     this.deps.log.info("account login process ended", { provider: this.provider, accountId: this.accountId, ch: this.ch, code, signal, cancelled: this.cancelled });
-    if (this.provider === "gemini") return this.finalizeGemini(exit);
+    if (this.provider === "gemini") return this.concludeGemini(exit);
     if (this.cancelled) {
       this.clearSecrets();
       this.note("done", null, this.doneFields({}, exit));
@@ -594,16 +554,19 @@ export class LoginSession {
   }
 
   /**
-   * gemini 的终局（CLI 自己退了 / 被我们收掉）：只看凭据落没落盘 —— 落了就是登录成了（哪怕紧跟着被取消：Studio 按自己记的意图分流）；
-   * 没落 ⇒ 搁开的旧凭据放回去，失败原因取最近一次授权没成的那一行，没有就取抹过码的尾巴。
+   * gemini 的终局（CLI 自己退了 / 被我们收掉 / 答复之后到点没退，那时 `exit` 是 null）。CLI 说登录了（`Logged in as`，或退 0）而且令牌文件解析得出
+   * ⇒ 登录成了（哪怕紧跟着被取消：Studio 按自己记的意图分流）。否则搁开的旧令牌放回去：被我们收掉的不报原因；CLI 说成了却没有令牌文件 ⇒ `missing`；
+   * 其余的原因取贴码之后的报错行，没有就取抹过码的尾巴。
    */
-  private finalizeGemini(exit: NonNullable<AccountLoginDone["exit"]>): void {
-    if (this.geminiLanded()) return this.finishGeminiLanded(exit);
+  private concludeGemini(exit: AccountLoginDone["exit"]): void {
+    const said = this.signedIn || exit?.code === 0;
+    if (said && agyTokenLanded(this.home!)) return this.finishGeminiLanded(exit);
     this.restoreGemini();
     const message = this.attemptFailure ?? this.tail.trim();
     this.clearSecrets();
     if (this.cancelled) return this.note("done", null, this.doneFields({}, exit));
-    this.note("done", message || `exited code=${exit.code} signal=${exit.signal}`, this.doneFields({ verified: exit.code === 0 ? "missing" : null }, exit));
+    if (said) return this.note("done", `Login completed but no credential was written to ${this.dir} — check that the directory is writable.`, this.doneFields({ verified: "missing" }, exit));
+    this.note("done", message || `exited code=${exit?.code ?? null} signal=${exit?.signal ?? null}`, this.doneFields({}, exit));
   }
 
   private finalizeToken(code: number | null, signal: NodeJS.Signals | null, exit: AccountLoginDone["exit"]): void {

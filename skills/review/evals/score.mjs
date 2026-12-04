@@ -152,9 +152,10 @@ export function resolveSelection(argv) {
     try { catalog = JSON.parse(readFileSync(p, "utf8")); break; } catch { /* 下一份 */ }
   }
   const model = flag("--model=") || process.env.GENKIAI_REVIEW_MODEL || catalog?.defaults?.review || null;
-  const effort = flag("--effort=") || process.env.GENKIAI_REVIEW_EFFORT || "high";
-  const provider = catalog?.models?.find((m) => m.id === model)?.provider ?? null;
-  return { provider, model, effort };
+  const option = catalog?.models?.find((m) => m.id === model) ?? null;
+  // 没有档位的模型（只有自建端点会这样）effort 是空串，与 cli.mjs 同一条规矩
+  const effort = flag("--effort=") || process.env.GENKIAI_REVIEW_EFFORT || (Array.isArray(option?.efforts) && option.efforts.length === 0 ? "" : "high");
+  return { provider: option?.provider ?? null, model, effort };
 }
 
 // ─── 快照与管线 ──────────────────────────────────────────────────────────────

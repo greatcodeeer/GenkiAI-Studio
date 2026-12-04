@@ -1,10 +1,11 @@
 import type { ProjectModelSettings, ProjectSettings } from "@genkiai-studio/shared/types";
 import { EMPTY_MODEL_SETTINGS, PROJECT_MODEL_ROLES, SUBAGENT_FLOOR_ROLES, defaultProjectSettings, modelSettingsOf, projectRoleValue, subagentFloorModel, subagentFloorTitle } from "@genkiai-studio/shared";
-import { MODEL_CATALOG, followRetiredModelId, modelsFor, effortsFor, effortForModel, modelLabel, effortLabel } from "@genkiai-studio/shared/models";
+import { MODEL_CATALOG, followRetiredModelIdFor, modelsFor, effortsFor, effortForModel, modelLabel, effortLabel } from "@genkiai-studio/shared/models";
 import { normalizeEffortSetting, resolveClaudeEffort } from "@genkiai-studio/shared/effort";
 import type { StudioDb } from "./db.js";
 import type { StudioConfig } from "./config.js";
-import { currentCatalog, MERGED_CATALOG_FILE, modelConfig, providerOf, selectableCatalog } from "./model-config.js";
+import { REVIEW_AUTH_TOKEN_ENV, REVIEW_BASE_URL_ENV, REVIEW_EFFORT_ENV, REVIEW_MAX_CONTEXT_TOKENS_ENV, REVIEW_MODEL_ENV, REVIEW_PROVIDER_ENV } from "@genkiai-studio/shared/agent-protocol";
+import { currentCatalog, customReviewTransport, customReviewTransportRevision, MERGED_CATALOG_FILE, modelConfig, providerOf, selectableCatalog } from "./model-config.js";
 import { DESIGN_MODEL_WHITELIST } from "./models.js";
 import type { SeatFile } from "./engine/seat-files.js";
 
@@ -109,9 +110,11 @@ export function settingsChangeScope(before: Partial<ProjectModelSettings>, next:
 /** Validate the complete candidate before any write; absent PATCH keys preserve overrides.
  *  A retired shipped id (`RETIRED_MODEL_IDS`) is accepted and stored as its successor: a client that still runs an older
  *  catalog keeps sending the old id for a while (Ethan 2026-11-10, Fable 5.1 → 5.2), and that must not turn into `bad_model`.
- *  Gemini models are valid for Design / Dev / Chat only (`modelsFor`): Review and the two subagent minimums answer `bad_model`.
- *  A Gemini model has no effort tiers, so an effort override on its role is stored as NULL (effective effort "") instead of
- *  answering `bad_effort`: a client that switches the model alone keeps sending the effort it had.
+ *  An id the role's own list on the live catalog contains is kept as sent (a custom endpoint may list a model under a retired
+ *  shipped id): `followRetiredModelIdFor`.
+ *  Design / Dev / Chat / Review take every model of the catalog (`modelsFor`); the two subagent minimums take their own provider only.
+ *  An effort override is checked against the chosen model's tiers like for every provider. A client that sends no effort leaves the
+ *  role on the inherited effort, resolved to a tier of the model at run time (`effortForModel`).
  *  A model that differs from the stored value must be in `selectableCatalog()` (a host that cannot run Gemini answers
  *  `bad_model` for a new Gemini choice); the stored value itself is checked against the live catalog. */
 export function parseProjectSettings(body: unknown, cfg: StudioConfig, before: ProjectModelSettings = EMPTY_MODEL_SETTINGS):
@@ -128,7 +131,7 @@ export function parseProjectSettings(body: unknown, cfg: StudioConfig, before: P
       if (!Object.prototype.hasOwnProperty.call(input, key)) continue;
       const raw = input[key];
       if (raw !== null && typeof raw !== "string") return { error: key === role.model ? "bad_model" : "bad_effort" };
-      settings[key] = typeof raw === "string" ? (key === role.effort ? normalizeEffortSetting(raw) : followRetiredModelId(raw.trim())) || null : null;
+      settings[key] = typeof raw === "string" ? (key === role.effort ? normalizeEffortSetting(raw) : followRetiredModelIdFor(role.id, raw.trim(), currentCatalog())) || null : null;
     }
     const model = settings[role.model] || defaults[role.defaultModel];
     const choices = settings[role.model] === stored[role.model] ? currentCatalog() : selectable;
@@ -136,7 +139,6 @@ export function parseProjectSettings(body: unknown, cfg: StudioConfig, before: P
     // checked against `selectableCatalog()`: a Gemini default on a host that cannot run Gemini gives a seat start that fails
     // with the agent's ENOTSUP reason.
     if (settings[role.model] && !modelsFor(role.id, choices).some((m) => m.id === model)) return { error: "bad_model" };
-    if (providerOf(model) === "gemini") settings[role.effort] = null;
     const effort = settings[role.effort];
     if (effort && !effortsFor(model, currentCatalog()).includes(normalizeEffortSetting(effort))) return { error: "bad_effort" };
   }
@@ -144,7 +146,7 @@ export function parseProjectSettings(body: unknown, cfg: StudioConfig, before: P
     if (!Object.prototype.hasOwnProperty.call(input, role.model)) continue;
     const raw = input[role.model];
     if (raw !== null && typeof raw !== "string") return { error: "bad_model" };
-    settings[role.model] = typeof raw === "string" ? followRetiredModelId(raw.trim()) || null : null;
+    settings[role.model] = typeof raw === "string" ? followRetiredModelIdFor(role.id, raw.trim(), currentCatalog()) || null : null;
     if (settings[role.model] && !modelsFor(role.id, currentCatalog()).some((m) => m.id === settings[role.model])) return { error: "bad_model" };
   }
   return { settings };
@@ -190,13 +192,48 @@ export function reviewSettings(settings: Partial<ProjectModelSettings>, cfg: Stu
   const model = settings.reviewModel ?? cfg.reviewModel;
   return { model, effort: effortForModel(model, normalizeEffortSetting(settings.reviewEffort ?? cfg.reviewEffort), currentCatalog()) };
 }
-/** The review CLI's model / effort for this seat (its catalog comes as a seat file: `reviewEnvFiles`). */
+/** The review CLI's model, effort and transport for this seat (its catalog comes as a seat file: `reviewEnvFiles`). */
 export function reviewEnvironment(settings: Partial<ProjectModelSettings>, cfg: StudioConfig): Record<string, string> {
-  const selected = reviewSettings(settings, cfg);
+  return reviewModelEnvironment(reviewSettings(settings, cfg));
+}
+/** The Review endpoint key for this seat (`reviewModelSecrets`), or undefined. */
+export function reviewSecrets(settings: Partial<ProjectModelSettings>, cfg: StudioConfig): Record<string, string> | undefined {
+  return reviewModelSecrets(reviewSettings(settings, cfg));
+}
+/**
+ * The Review env of one model (`REVIEW_*_ENV`, shared agent-protocol): model, effort ("" when the model has no tiers), its catalog
+ * provider, and for a custom-endpoint model the endpoint transport (base URL, context window when probed). A Gemini model needs
+ * no transport here: the agent sets `GENKIAI_AGY_HOME` itself. The endpoint key is not in it: `reviewModelSecrets`.
+ */
+export function reviewModelEnvironment(selected: { model: string; effort: string }): Record<string, string> {
+  // A config without a Review model (a hand-built config in a test) has no provider and no transport to name: the CLI falls back to the catalog default.
+  if (!selected.model) return { [REVIEW_MODEL_ENV]: selected.model, [REVIEW_EFFORT_ENV]: selected.effort };
+  const transport = customReviewTransport(selected.model);
   return {
-    GENKIAI_REVIEW_MODEL: selected.model,
-    GENKIAI_REVIEW_EFFORT: selected.effort,
+    [REVIEW_MODEL_ENV]: selected.model,
+    [REVIEW_EFFORT_ENV]: selected.effort,
+    [REVIEW_PROVIDER_ENV]: providerOf(selected.model),
+    ...(transport
+      ? {
+          [REVIEW_BASE_URL_ENV]: transport.baseUrl,
+          ...(transport.maxContextTokens !== undefined ? { [REVIEW_MAX_CONTEXT_TOKENS_ENV]: String(transport.maxContextTokens) } : {}),
+        }
+      : {}),
   };
+}
+/**
+ * The Review endpoint key (`GENKIAI_REVIEW_AUTH_TOKEN`) of a custom-endpoint Review model, as spawn secrets: every caller hands it to
+ * the spawn's `seatSecrets` (the channel `AI_GATEWAY_API_KEY` uses), never to its env. Not a custom model ⇒ undefined.
+ */
+export function reviewModelSecrets(selected: { model: string }): Record<string, string> | undefined {
+  const transport = selected.model ? customReviewTransport(selected.model) : null;
+  return transport ? { [REVIEW_AUTH_TOKEN_ENV]: transport.authToken } : undefined;
+}
+/** The seat reuse key of the Review role: model, effort and a non-secret revision of its transport. A seat whose key differs
+ *  is rebuilt before its next turn (a changed endpoint URL or key of the same custom Review model included). */
+export function reviewSeatKey(settings: Partial<ProjectModelSettings>, cfg: StudioConfig): string {
+  const selected = reviewSettings(settings, cfg);
+  return JSON.stringify({ ...selected, transport: selected.model ? customReviewTransportRevision(selected.model) : "" });
 }
 /**
  * review CLI 的合并模型目录（1-8）：`GENKIAI_MODEL_CATALOG_PATH` 指向的文件由会话在 spawn 前经接入端写进席位临时区（seat-files.ts），

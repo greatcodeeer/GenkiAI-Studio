@@ -1,27 +1,39 @@
 /** Shipped model catalog shared by HTTP validation, both clients and the source-only review CLI.
  * model-catalog.json is the shipped baseline only: since 2026-09-22 the catalog a Space actually serves is
- * shipped ⊕ the admin's Model configuration (trimmed claude/codex lists + up to 8 custom endpoints) — see
+ * shipped ⊕ the admin's Model configuration (trimmed claude/codex/gemini lists + up to 8 custom endpoints) — see
  * model-config.ts on both sides. Servers read `currentCatalog()` at runtime, never MODEL_CATALOG directly.
- * ServerMeta refreshes installed clients' choices. Role filters describe transport support: Assistant is Claude-only.
+ * ServerMeta refreshes installed clients' choices. Role filters (`modelsFor`): Assistant is Claude-only, a subagent
+ * minimum lists its own provider, every other role offers the whole list.
  */
 import catalog from "./model-catalog.json" with { type: "json" };
 
 /** `custom` (2026-09-22) = the Space's own Anthropic-compatible endpoints (one logical provider, several base URLs — see model-config.ts); driven through the Claude CLI, the base URL looked up per model id.
- *  `gemini` = the Gemini CLI on the bound Google account. Its models carry no effort tiers (`efforts: []`). */
+ *  `gemini` = the Antigravity CLI (binary `agy`) on the bound Google account. Its models carry effort tiers like the others. */
 export type ModelProvider = "claude" | "codex" | "gemini" | "custom";
 /** Every logical provider a project may pin — the exhaustive list for provider-keyed kv (`cli-session:<p>:<pid>` / `ctx:<p>:<pid>`);
  *  New Chat and project deletion clear those keys by walking this list (audit @ 2deeb563 F1). */
 export const MODEL_PROVIDERS: readonly ModelProvider[] = ["claude", "codex", "gemini", "custom"];
-/** Retired shipped ids → their successor (Claude Opus 5 → Opus 5.5; Claude Fable 5 → 5.1 → 5.2; Codex Sol 5.6 → 6 → 6.1 → 6.2; Codex Astra 6 → 6.2). The server
+/** Retired shipped ids → their successor (Claude Opus 5 → Opus 5.5; Claude Fable 5 → 5.1 → 5.2; Codex Sol 5.6 → 6 → 6.1 → 6.2; Codex Astra 6 → 6.2;
+ *  Gemini 3.1 Pro → Gemini 4 Carbon; Gemini 3.5 Flash → Gemini 4 Hydrogen). The server
  *  reads this at boot so a project / Assistant pin and an *edited* Model-configuration list follow the successor in place instead of
  *  silently falling back to the role default the moment the old id leaves the whitelist. The write paths read it too
  *  (`parseProjectSettings`, `StaffManager.checkModel`): a client that still carries the old catalog (Ethan 2026-11-10, Fable 5.1 → 5.2)
  *  may keep sending the retired id, and the server stores the successor instead of answering 400.
  *  Every reader follows ONE hop, so every value is a live shipped id: a new generation re-points the older entries too. */
-export const RETIRED_MODEL_IDS: Readonly<Record<string, string>> = { "claude-opus-5": "claude-opus-5-5", "claude-fable-5": "claude-fable-5-2", "claude-fable-5-1": "claude-fable-5-2", "gpt-5.6-sol": "gpt-6.2-sol", "gpt-6-sol": "gpt-6.2-sol", "gpt-6.1-sol": "gpt-6.2-sol", "gpt-6-astra": "gpt-6.2-astra" };
-/** The live id for a model id a client sent: a retired id becomes its successor, anything else is returned as is. */
-export function followRetiredModelId(id: string): string {
-  return Object.hasOwn(RETIRED_MODEL_IDS, id) ? RETIRED_MODEL_IDS[id]! : id;
+export const RETIRED_MODEL_IDS: Readonly<Record<string, string>> = { "claude-opus-5": "claude-opus-5-5", "claude-fable-5": "claude-fable-5-2", "claude-fable-5-1": "claude-fable-5-2", "gpt-5.6-sol": "gpt-6.2-sol", "gpt-6-sol": "gpt-6.2-sol", "gpt-6.1-sol": "gpt-6.2-sol", "gpt-6-astra": "gpt-6.2-astra", "gemini-3.1-pro-preview": "gemini-4-carbon", "gemini-3.5-flash": "gemini-4-hydrogen" };
+/** The live id for a model id a client sent: a retired id becomes its successor, anything else is returned as is.
+ *  `live` = the catalog the id is read against (shipped ⊕ Model configuration). An id that catalog lists is never followed:
+ *  a custom endpoint may list a model under a retired shipped id (`gemini-3.5-flash`), and that is its own model. */
+export function followRetiredModelId(id: string, live?: readonly Pick<ModelOption, "id">[] | ReadonlySet<string>): string {
+  if (!Object.hasOwn(RETIRED_MODEL_IDS, id)) return id;
+  if (live && (live instanceof Set ? live.has(id) : (live as readonly Pick<ModelOption, "id">[]).some((m) => m.id === id))) return id;
+  return RETIRED_MODEL_IDS[id]!;
+}
+/** `followRetiredModelId` for one role: a retired id is kept only when the role's own list on the live catalog
+ *  (`modelsFor(role, live)`) contains it (a custom endpoint that lists it, on a role that admits custom models); for any other
+ *  role the successor applies (the Assistant and the Claude subagent floor never keep a custom model named `claude-fable-5-1`). */
+export function followRetiredModelIdFor(role: ModelRole, id: string, live: readonly ModelOption[]): string {
+  return followRetiredModelId(id, modelsFor(role, live));
 }
 /** `subagentClaude` / `subagentCodex` (2026-10-05, Ethan): the project's minimum model for subagents a seat starts, one per provider. */
 export type ModelRole = "design" | "dev" | "chat" | "review" | "staff" | "subagentClaude" | "subagentCodex";
@@ -35,11 +47,22 @@ export interface ModelOption {
   assistantEffort?: string;
 }
 export const MODEL_CATALOG: readonly ModelOption[] = catalog.models.map((m) => ({ ...m, defaultFor: (Object.entries(catalog.defaults) as [ModelRole, string][]).filter(([, id]) => id === m.id).map(([role]) => role) })) as ModelOption[];
-/** Role filters describe transport support: Assistants are Claude-only; Review runs the review skill's own
- *  launchers (skills/review/cli.mjs), which only know claude/codex — custom endpoints and Gemini are offered to Design/Dev/Chat.
- *  A subagent minimum lists only its own provider's models. */
+/** The models a role offers. Assistants are Claude-only. A subagent minimum lists only its own provider's models.
+ *  Every other role offers the whole list: Design, Dev, Chat and Review each take Claude, Codex, Gemini and custom
+ *  endpoints (the review and bugfinder CLIs have a launcher per provider). */
 export function modelsFor(role: ModelRole, models: readonly ModelOption[] = MODEL_CATALOG): readonly ModelOption[] {
-  return models.filter((m) => role === "staff" || role === "subagentClaude" ? m.provider === "claude" : role === "subagentCodex" ? m.provider === "codex" : role === "review" ? m.provider === "claude" || m.provider === "codex" : true);
+  return models.filter((m) => role === "staff" || role === "subagentClaude" ? m.provider === "claude" : role === "subagentCodex" ? m.provider === "codex" : true);
+}
+/** Providers a Studio admits for the Review role (`ServerMeta.reviewProviders`). A Studio that does not send the field
+ *  (the release before Review took the whole catalog) admits Claude and Codex only. */
+export const LEGACY_REVIEW_PROVIDERS: readonly ModelProvider[] = ["claude", "codex"];
+export function reviewProvidersOf(meta: { reviewProviders?: readonly ModelProvider[] } | null | undefined): readonly ModelProvider[] {
+  return Array.isArray(meta?.reviewProviders) ? meta.reviewProviders : LEGACY_REVIEW_PROVIDERS;
+}
+/** The Review row's choices: the role list (`modelsFor("review")`) narrowed to the providers this Studio admits. */
+export function reviewModelsFor(models: readonly ModelOption[], meta: { reviewProviders?: readonly ModelProvider[] } | null | undefined): readonly ModelOption[] {
+  const providers = reviewProvidersOf(meta);
+  return modelsFor("review", models).filter((m) => providers.includes(m.provider));
 }
 export const CLAUDE_MODELS = MODEL_CATALOG.filter((m) => m.provider === "claude");
 export const CODEX_MODELS = MODEL_CATALOG.filter((m) => m.provider === "codex");
@@ -89,7 +112,7 @@ export function effortsFor(model: string, models: readonly ModelOption[] = MODEL
 /** Inherited effort must remain runnable when switching providers or retiring a tier. */
 export function effortForModel(model: string, value: string, models: readonly ModelOption[] = MODEL_CATALOG): string {
   const entry = models.find((m) => m.id === model);
-  // 2026-09-22 pm · 自建端点的 effort 名单可以为空（管理员一档不勾）：目录认得这条 model 而它没有档位 ⇒ 空串 = 席位不传 --effort
+  // 2026-09-22 pm · 自建端点的 effort 名单可以为空（管理员一档不勾；只有自建端点的 model 会没有档位）：目录认得这条 model 而它没有档位 ⇒ 空串 = 席位不传 --effort
   // （不是「无 effort」：CLI 2.1.278 不带 flag 照发它自己的默认 high，VERIFY 实测；audit @ edfc7a7a F4）。
   // 目录不认得的 id 仍原样透传 value（旧兜底不变）。
   if (entry && entry.efforts.length === 0) return "";

@@ -34,6 +34,7 @@ import { signalOfExit } from "../engine/exit-incident.js";
 import { killTenant, tenantSpawn, type TenantChild, type TenantCtx } from "../engine/exec.js";
 import { seatMachinePath } from "../engine/seat-files.js";
 import { platformKeySecrets } from "../model-config.js";
+import { reviewModelEnvironment, reviewModelSecrets } from "../project-settings.js";
 import { GitCommandError, gitExec } from "../git-exec.js";
 import { seatUserFor } from "../units/identity.js";
 import { createLogger } from "../log.js";
@@ -811,18 +812,25 @@ export function createGateHost(opts: { repoRoot: string; skillsRoot?: string; ti
         const evidenceParent = join(scratch.dir, "evidence");
         await scratch.fs.mkdir(evidenceParent);
         if (signal?.aborted) return null;
+        // Review 的 env（model、effort、provider、自建 model 的端点地址与窗口）；自建端点的 key 走 secrets（与平台额度的网关 key 同一条通道，
+        // 不进 env 增量）。平台额度的网关 key 不看 Review 的 provider：自建端点的 reviewer 有自己的传输，不用它
+        const reviewEnv = selected ? reviewModelEnvironment(selected) : {};
+        const reviewKey = selected ? reviewModelSecrets(selected) : undefined;
+        const platformSecrets = platformKeySecrets();
         // standard = primary reviewer + 一轮独立 refuter 逐条投票（REFUTED 的下面从清单拿掉，另放 `refuted`）；quick 只有 primary；thorough 再加两个窄角度与一轮 sweep
         res = await runNode(reviewCli, [
           project,
           `--depth=${reviewDepth}`,
           ...(securityAngle === true ? ["--angle=security"] : []),
           ...(commonBugsArg ? [`--common-bugs=${commonBugsArg}`] : []),
-          ...(selected ? [`--model=${selected.model}`, `--effort=${selected.effort}`] : []),
+          // 没有档位的 model（effort ""）不带 `--effort`：跑手从 env 读到空串
+          ...(selected ? [`--model=${selected.model}`, ...(selected.effort ? [`--effort=${selected.effort}`] : [])] : []),
         ], {
           stdinData, signal, timeoutMs, ctx, seatSide: seatUser,
+          env: { ...process.env, ...reviewEnv },
           pathEnv: { ...pathEnv, GENKIAI_REVIEW_EVIDENCE_PARENT: evidenceParent },
-          // 2026-10-25 · 平台额度：reviewer（claude-runner / codex）据这把 key 认出模式并走网关；没开 ⇒ null，与从前逐字相同
-          secrets: platformKeySecrets(),
+          // 2026-10-25 · 平台额度：reviewer（claude-runner / codex）据网关 key 认出模式并走网关；没开且 Review 不是自建 model ⇒ null
+          secrets: reviewKey ? { ...(platformSecrets ?? {}), ...reviewKey } : platformSecrets,
         });
         if (scan) scanned = await scan;
       } finally {

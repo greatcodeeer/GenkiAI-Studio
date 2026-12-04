@@ -430,9 +430,10 @@ export class StaffManager {
    * 退役 id（`RETIRED_MODEL_IDS`，如 2026-11-10 的 claude-fable-5-1）先换成后继再过白名单：没更新的客户端还会送旧 id，不能因此拒掉整次保存。
    */
   private static checkModel(model: string | undefined): { value: string } | { error: string } {
-    const v = followRetiredModelId((model ?? "").trim());
-    if (!v) return { value: "" }; // 空 = 跟随目录中的 Assistant 默认
     const allowed = modelWhitelist("staff");
+    // staff 名单里列着的 id 不跟随，别的退役 id 都跟到后继（自建端点用退役 Claude id 起名的 model 不是 staff 档）
+    const v = followRetiredModelId((model ?? "").trim(), allowed);
+    if (!v) return { value: "" }; // 空 = 跟随目录中的 Assistant 默认
     if (allowed.has(v)) return { value: v };
     return { error: `Model "${v}" is not allowed. Pick one of: ${[...allowed].join(", ")} (or leave it blank to follow the Assistant catalog default).` };
   }

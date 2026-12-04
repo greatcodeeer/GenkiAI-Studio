@@ -8,7 +8,7 @@
  * 每步真实结果进日志，状态行与 root 助手同形）。不同的一处：租户机装上游的 latest，母舰只装钉死的确切版本（下一段）。
  *
  * R8-SC-2（第 8 轮安全检测，2026-10-08）· **只装钉死的确切版本：没有 `curl | sh`、没有 `@latest`**。从前每次 Restart services 以 Studio 身份跑
- * `claude update` 与 `curl -fsSL https://chatgpt.com/codex/install.sh | sh` —— 上游一投毒，母舰（发版源头 + relay 管理面）就跟着执行。现在每个 CLI：
+ * `claude update` 与 `curl -fsSL https://chatgpt.com/codex/install.sh | sh` —— 上游一投毒，母舰（发版源头 + relay 管理面）就跟着执行。现在 claude 与 codex：
  *   ① `npm view <包> time versions dist-tags --json` 取发布时间表；② `pickCooldownVersion` 选「发布满 72 小时、不高于 latest 标签的最新正式版」
  *   （冷静期，与 client/pnpm-workspace.yaml 的 minimumReleaseAge 同一思路：恶意版本通常几小时内被报告、撤包）；③ 只有比**引擎实际解析到的那个
  *   二进制**的 `--version` 新才装，装确切版本号；④ 装完核验引擎解析到的就是这个版本（不是 ⇒ warn，终局行带取证，见 updateEngineClis）。
@@ -21,16 +21,23 @@
  *     （主包与各平台子包都没有 install 脚本，`npm view … scripts` 实测为空 ⇒ --ignore-scripts 不缺东西）。落点是 npm 全局 bin（`npm prefix -g` + /bin，
  *     母舰 /opt/homebrew/bin）。引擎按 Studio 进程的 PATH 解析裸名，而那个 PATH 是起 pm2 app 的 shell 烤进去的（ecosystem 不设 PATH），顺序不归这里管：
  *     PATH 上排在 npm bin 前面的另一份（如 standalone 的 ~/.local/bin/codex）会压住新装的这份 ⇒ ④ 报 warn，终局行带 verdict:"shadowed" 与两条路径。
- *   · gemini 是 npm 全局装（`npm install -g --ignore-scripts @google/gemini-cli@<ver>`，落点同 codex：`npm prefix -g` + /bin/gemini）。
- *     它是可选的第三个引擎：PATH 上**没有** gemini ⇒ 装冷静期选出的那一版（claude / codex 缺了只报 warn、不盲装）；有 ⇒ 与 codex 同一条更新规则。没有底线版本。
- * 两种安装都是「并排落新版本 + 换软链」⇒ 正在跑的席位继续用旧二进制，下一次 spawn 才换（`tool-contract.ts` 的 cliBinIdentity 已覆盖翻版）。
+ *   · agy（Antigravity CLI，provider `gemini` 的引擎）不在 npm 上：发布清单 `<AGY_MANIFEST_BASE>/<平台>.json` = `{version, url, sha512}`，url 是只含一个文件
+ *     `antigravity` 的 tar.gz。这里自己装（`updateAgy`）：tarball 下载到目标目录里的临时目录、核 sha512（不符 ⇒ 拒装，旧的留着）、解出 `antigravity`、
+ *     0755、原子 rename 成 `<bin 目录>/agy`。bin 目录 = claude 原生安装的那一个（`~/.local/bin`）。从不跑 `agy install`（它改 shell rc 文件）。
+ *     没有 agy ⇒ 装清单上那一版；有 ⇒ 清单版本与 `agy --version` 不同、且 tarball 的 HTTP Last-Modified 满冷静期才换（读不出发布时间 ⇒ 不换）。
+ *   · npm 全局还装着退役的 Gemini CLI 包（`RETIRED_NPM_PACKAGE`）⇒ 卸掉，记一行；卸不掉也只记一行，不影响状态。
+ * 三种安装都不改正在跑的那个文件（claude / codex 并排落新版本 + 换软链，agy 是 rename 换目录项）⇒ 正在跑的席位继续用旧二进制，下一次 spawn 才换（`tool-contract.ts` 的 cliBinIdentity 已覆盖翻版）。
  */
 // 4-4：这个模块只管母舰，在 Studio 本机跑（exec-seam 守卫白名单）。协议里只有 `agent.update`（接入端包），没有搬引擎 CLI 的帧：拆分形态的工作机
 // 不经 Studio，接入端装好推来的包之后在本机调 root 助手 genkiai-engine-cli-update；自节点（Docker）里引擎 CLI 跟镜像走，不在这里更新
 import { spawn } from "node:child_process";
-import { accessSync, constants as fsConstants, realpathSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { accessSync, chmodSync, constants as fsConstants, createWriteStream, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { confirmKillIntent, noteKillIntent } from "./kill-intent.js";
 import { createLogger } from "./log.js";
 
@@ -49,15 +56,19 @@ const TAIL_CAP = 600;
 export const CLI_MIN_RELEASE_AGE_MS = 72 * 3_600_000;
 export const CLAUDE_NPM_PACKAGE = "@anthropic-ai/claude-code";
 export const CODEX_NPM_PACKAGE = "@openai/codex";
-export const GEMINI_NPM_PACKAGE = "@google/gemini-cli";
+/** 退役的 Gemini CLI 的 npm 包：全局还装着就卸掉（`removeRetiredNpmPackage`）。 */
+export const RETIRED_NPM_PACKAGE = "@google/gemini-cli";
+/** Antigravity CLI 的发布清单根（`<根>/<平台>.json`）。 */
+export const AGY_MANIFEST_BASE = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
 
 /** 母舰自更新管的引擎 CLI，按这个顺序逐个跑（每个 CLI 的失败只影响它自己）。 */
-export type EngineCli = "claude" | "codex" | "gemini";
-export const ENGINE_CLIS: readonly EngineCli[] = ["claude", "codex", "gemini"];
+export type EngineCli = "claude" | "codex" | "agy";
+export const ENGINE_CLIS: readonly EngineCli[] = ["claude", "codex", "agy"];
 /** 引擎 spawn 的二进制（裸名按 PATH 解析）。冒烟换成假路径。 */
 export type EngineCliBins = Record<EngineCli, string>;
-const DEFAULT_BINS: EngineCliBins = { claude: "claude", codex: "codex", gemini: "gemini" };
-const NPM_PACKAGE: Record<EngineCli, string> = { claude: CLAUDE_NPM_PACKAGE, codex: CODEX_NPM_PACKAGE, gemini: GEMINI_NPM_PACKAGE };
+const DEFAULT_BINS: EngineCliBins = { claude: "claude", codex: "codex", agy: "agy" };
+type NpmCli = Exclude<EngineCli, "agy">;
+const NPM_PACKAGE: Record<NpmCli, string> = { claude: CLAUDE_NPM_PACKAGE, codex: CODEX_NPM_PACKAGE };
 /**
  * Codex CLI 的底线：低于 0.159.1 时 Codex sol 档每轮 400，报错文本还像账号问题（`gpt-6.1-sol` 那一代实测）。
  * 现行两档 `gpt-6.2-sol` / `gpt-6.2-astra` 在 0.169.0 上实跑通过。0.159.1 到 0.168.x 没有测过，所以底线没有抬。
@@ -130,12 +141,9 @@ export function pickCooldownVersion(meta: NpmReleaseMeta, installedRaw: string, 
 /**
  * 装确切版本的命令（冒烟钉死形状：没有 shell、没有 `curl | sh`、没有 `@latest` / 范围 / tag）。`version` 只会是 pickCooldownVersion 选出的 x.y.z。
  * claude：原生安装器按版本装（母舰是原生安装）；codex：npm 全局装确切版本，--ignore-scripts（包没有 install 脚本，见文件头）。
- * gemini：同 codex。@google/gemini-cli 的 package.json 没有任何 scripts，CLI 是自带的 bundle/，没有必需依赖；只有 optionalDependencies 里的
- * 原生模块（@lydell/node-pty 各平台预编译包、node-pty、@github/keytar）。--ignore-scripts 下需要 install 脚本才能编出来的那几个（node-pty 的
- * node-gyp、keytar 的预编译下载）装不全：CLI 动态 import 失败就退回 —— shell 工具改用 child_process（core `getPty` 返回 null），
- * 凭据改存文件（席位本来就设 GEMINI_FORCE_FILE_STORAGE=true）。
+ * agy 不走命令，见 `updateAgy`。
  */
-export function installCommand(cli: EngineCli, version: string, bins: Pick<EngineCliBins, "claude">): [string, string[]] {
+export function installCommand(cli: NpmCli, version: string, bins: Pick<EngineCliBins, "claude">): [string, string[]] {
   if (!STABLE_RE.test(version)) throw new Error(`refusing to install non-exact version '${version}'`);
   return cli === "claude" ? [bins.claude, ["install", version]] : ["npm", ["install", "-g", "--ignore-scripts", `${NPM_PACKAGE[cli]}@${version}`]];
 }
@@ -143,8 +151,8 @@ export function installCommand(cli: EngineCli, version: string, bins: Pick<Engin
 export interface EngineCliUpdateResult {
   status: "ok" | "warn";
   /**
-   * `engine CLIs status=ok|warn claude 'a' -> 'b', codex 'c' -> 'd', gemini 'e' -> 'f'` —— 与 root 助手的状态行同形。
-   * 读它的地方（接入端 update.ts、host-update-wiring.ts）只认 `engine CLIs status=ok|warn` 这个前缀，两个 CLI 的旧行照样认得。
+   * `engine CLIs status=ok|warn claude 'a' -> 'b', codex 'c' -> 'd', agy 'e' -> 'f'` —— 与 root 助手的状态行同形。agy 的 'f' 是跑完之后盘上那份的版本。
+   * 读它的地方（接入端 update.ts、host-update-wiring.ts）只认 `engine CLIs status=ok|warn` 这个前缀，旧助手两个 CLI 的行、带 gemini 段的三个 CLI 的行照样认得。
    */
   line: string;
   /** T311 ① · 任一 CLI 的版本变了（读不出前后版本的崩溃路径不带）；重启的 kill intent 行经 `prep.cliChanged` 带出 */
@@ -187,7 +195,7 @@ export interface CliFacts {
   verdict?: "ok" | "shadowed" | "missing" | "broken";
   /** 引擎按 PATH 解析裸名命中的那份（= pathHits[0]） */
   resolved?: CliBinFact | null;
-  /** 这次安装落到的 bin（codex = `npm prefix -g`/bin/codex，claude = 原生安装器的 ~/.local/bin/claude）；算不出 = null */
+  /** 这次安装落到的 bin（codex = `npm prefix -g`/bin/codex，claude = 原生安装器的 ~/.local/bin/claude，agy = 发布通道的 bin 目录/agy）；算不出 = null */
   installedTo?: { path: string; version: string } | null;
   /** PATH 上全部同名可执行文件，按 PATH 顺序 */
   pathHits?: CliBinFact[];
@@ -231,7 +239,7 @@ export function cliProbe(run: CliStepRunner, pathEnv: () => string = () => proce
       }
     },
     async installTarget(cli) {
-      if (cli === "claude") return join(homedir(), ".local", "bin", "claude");
+      if (cli === "claude" || cli === "agy") return join(nativeBinDir(), cli);
       const r = await run("npm", ["prefix", "-g"], VERSION_TIMEOUT_MS).catch(() => null);
       const prefix = r?.ok ? (r.stdout.trim().split("\n")[0] ?? "") : "";
       return prefix.startsWith("/") ? join(prefix, "bin", cli) : null;
@@ -241,14 +249,14 @@ export function cliProbe(run: CliStepRunner, pathEnv: () => string = () => proce
 
 /**
  * 更新命令的环境：剥掉席位级的配置目录（账号家）。安装器不该读写某个席位的配置（从前 codex 安装脚本还把 `CODEX_HOME` 当**包目录**的根 ——
- * 带着某个席位的 CODEX_HOME 跑会把新版本装进那个席位的配置目录；`GEMINI_CLI_HOME` 换掉的是 gemini 眼里的整个家目录）。
- * pm2 起的 Studio 本来就没有这三个变量，这里只是钉死。
+ * 带着某个席位的 CODEX_HOME 跑会把新版本装进那个席位的配置目录）。
+ * pm2 起的 Studio 本来就没有这两个变量，这里只是钉死。
  */
 function updateEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: "/tmp" };
+  // AGY_CLI_DISABLE_AUTO_UPDATE：读 `agy --version` 不许顺手起 agy 的后台自更新（只认小写 true）
+  const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: "/tmp", AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
   delete env["CLAUDE_CONFIG_DIR"];
   delete env["CODEX_HOME"];
-  delete env["GEMINI_CLI_HOME"];
   return env;
 }
 
@@ -291,6 +299,168 @@ export const runStep: CliStepRunner = (command, args, timeoutMs) =>
     });
   });
 
+/** claude 原生安装的 bin 目录，agy 也装在这里。 */
+function nativeBinDir(): string {
+  return join(homedir(), ".local", "bin");
+}
+
+/** 发布清单里的一版 agy（`<AGY_MANIFEST_BASE>/<平台>.json` 的 body）。 */
+export interface AgyRelease {
+  version: string;
+  url: string;
+  sha512: string;
+}
+
+/** 一次打开的 tarball 下载：响应头已到，body 还没读。 */
+export interface AgyDownload {
+  /** HTTP Last-Modified（epoch ms）；没有 / 读不出 = null */
+  lastModified: number | null;
+  /** body 写进 `file`（新建，0600），返回 body 的 sha512（hex） */
+  save(file: string): Promise<string>;
+  /** 不要这个 body 了 */
+  discard(): void;
+}
+
+/**
+ * agy 的发布通道。生产 = `agyChannel()`（真清单、`~/.local/bin`）；冒烟用 `agyChannel({ manifestBase, binDir })` 指向本机 HTTP 假清单与临时目录，
+ * 或整份换成桩（不碰网络、不碰盘）。
+ */
+export interface AgyChannel {
+  /** agy 装到这里；临时目录也建在这里（同一文件系统 ⇒ rename 是原子的） */
+  binDir: string;
+  /** 本机平台的那一版；取不到、形状不对、平台不支持 ⇒ 抛 */
+  manifest(): Promise<AgyRelease>;
+  /** GET tarball；HTTP 非 2xx ⇒ 抛 */
+  open(url: string): Promise<AgyDownload>;
+}
+
+/** 清单的平台名（`darwin_arm64`、`linux_amd64`、`linux_arm64_musl` …）；不支持的平台 = null。Linux 上的 Node 没有 glibc ⇒ musl 版。 */
+export function agyPlatform(platform: string = process.platform, arch: string = process.arch, glibc?: boolean): string | null {
+  const a = arch === "x64" ? "amd64" : arch === "arm64" ? "arm64" : null;
+  if (!a) return null;
+  if (platform === "darwin") return `darwin_${a}`;
+  if (platform !== "linux") return null;
+  const libc = glibc ?? !!(process.report?.getReport() as { header?: { glibcVersionRuntime?: string } } | undefined)?.header?.glibcVersionRuntime;
+  return libc ? `linux_${a}` : `linux_${a}_musl`;
+}
+
+const SHA512_RE = /^[0-9a-f]{128}$/i;
+
+export function agyChannel(opts: { manifestBase?: string; binDir?: string; platform?: string | null } = {}): AgyChannel {
+  const base = (opts.manifestBase ?? AGY_MANIFEST_BASE).replace(/\/+$/, "");
+  const platform = opts.platform === undefined ? agyPlatform() : opts.platform;
+  return {
+    binDir: opts.binDir ?? nativeBinDir(),
+    async manifest() {
+      if (!platform) throw new Error(`no Antigravity CLI build for ${process.platform}/${process.arch}`);
+      const res = await fetch(`${base}/${platform}.json`, { signal: AbortSignal.timeout(META_TIMEOUT_MS) });
+      if (!res.ok) throw new Error(`manifest ${platform}.json: HTTP ${res.status}`);
+      const m = (await res.json()) as Partial<AgyRelease> | null;
+      let url: URL | null = null;
+      try {
+        url = typeof m?.url === "string" ? new URL(m.url) : null;
+      } catch {
+        url = null;
+      }
+      // tarball 只认 https；与清单同源的 http 也认（冒烟的本机清单）。完整性靠清单里的 sha512
+      const urlOk = !!url && (url.protocol === "https:" || url.origin === new URL(base).origin);
+      if (!m || typeof m.version !== "string" || !STABLE_RE.test(m.version) || !urlOk || typeof m.sha512 !== "string" || !SHA512_RE.test(m.sha512)) {
+        throw new Error(`manifest ${platform}.json has an unexpected shape: ${JSON.stringify(m).slice(0, 300)}`);
+      }
+      return { version: m.version, url: m.url!, sha512: m.sha512.toLowerCase() };
+    },
+    async open(url) {
+      const res = await fetch(url, { signal: AbortSignal.timeout(STEP_TIMEOUT_MS) });
+      if (!res.ok || !res.body) {
+        void res.body?.cancel().catch(() => {});
+        throw new Error(`download ${url}: HTTP ${res.status}`);
+      }
+      const at = Date.parse(res.headers.get("last-modified") ?? "");
+      const body = res.body;
+      return {
+        lastModified: Number.isFinite(at) ? at : null,
+        async save(file) {
+          const hash = createHash("sha512");
+          const tap = new Transform({
+            transform(chunk: Buffer, _enc, done) {
+              hash.update(chunk);
+              done(null, chunk);
+            },
+          });
+          await pipeline(Readable.fromWeb(body as WebReadableStream<Uint8Array>), tap, createWriteStream(file, { flags: "wx", mode: 0o600 }));
+          return hash.digest("hex");
+        },
+        discard() {
+          void body.cancel().catch(() => {});
+        },
+      };
+    },
+  };
+}
+
+/** tarball 里唯一的那个文件。 */
+const AGY_TAR_ENTRY = "antigravity";
+
+/**
+ * 把一次已打开的下载装成 `<binDir>/agy`：tarball 落进 binDir 里的临时目录、核 sha512、只解出 `antigravity`、0755、先跑它的 `--version`
+ * （跑得起来、报的正是清单版本），再 rename 盖过 agy。
+ * 任何一步不对 ⇒ 不碰装着的 agy，`ok: false` 带原因。临时目录无论成败都删掉。
+ */
+export async function installAgy(channel: AgyChannel, release: AgyRelease, download: AgyDownload): Promise<CliStepResult> {
+  const fail = (why: string): CliStepResult => ({ ok: false, stdout: "", tail: `${why}; the installed agy is unchanged`.slice(-TAIL_CAP) });
+  let tmp: string | null = null;
+  let saved = false;
+  try {
+    mkdirSync(channel.binDir, { recursive: true });
+    tmp = mkdtempSync(join(channel.binDir, ".agy-install-"));
+    const tarball = join(tmp, "agy.tar.gz");
+    saved = true;
+    const sha = await download.save(tarball);
+    if (sha !== release.sha512.toLowerCase()) return fail(`sha512 mismatch for ${release.url}: manifest ${release.sha512}, download ${sha}`);
+    // 解包前先看清单：只认恰好一个条目 `antigravity`（或 `./antigravity`）
+    const list = await runStep("tar", ["-tzf", tarball], STEP_TIMEOUT_MS);
+    const entries = list.stdout.split("\n").map((l) => l.trim()).filter(Boolean);
+    const entry = entries.length === 1 && (entries[0] === AGY_TAR_ENTRY || entries[0] === `./${AGY_TAR_ENTRY}`) ? entries[0] : null;
+    if (!list.ok || !entry) return fail(`tarball does not hold the single file ${AGY_TAR_ENTRY} (${list.ok ? JSON.stringify(entries.slice(0, 5)) : list.tail})`);
+    const x = await runStep("tar", ["-xzf", tarball, "-C", tmp, entry], STEP_TIMEOUT_MS);
+    if (!x.ok) return fail(`tar -x failed: ${x.tail}`);
+    const file = join(tmp, AGY_TAR_ENTRY);
+    if (!lstatSync(file).isFile()) return fail(`${AGY_TAR_ENTRY} in the tarball is not a regular file`);
+    chmodSync(file, 0o755);
+    // 换上之前先跑新的那份（runStep 的环境带 AGY_CLI_DISABLE_AUTO_UPDATE=true）：跑不起来、或报的不是清单版本 ⇒ 不换，装着的那份留着
+    const staged = await runStep(file, ["--version"], VERSION_TIMEOUT_MS);
+    const stagedVersion = staged.stdout.trim().split("\n")[0] ?? "";
+    if (!staged.ok) return fail(`the new agy ${release.version} does not run on this machine (${staged.tail.slice(-200)})`);
+    if (triple(stagedVersion)?.join(".") !== release.version) return fail(`the new agy reports '${stagedVersion}', the manifest says ${release.version}`);
+    const dest = join(channel.binDir, "agy");
+    renameSync(file, dest);
+    return { ok: true, stdout: "", tail: `installed ${release.version} as ${dest}` };
+  } catch (err) {
+    return fail(err instanceof Error ? err.message : String(err));
+  } finally {
+    if (!saved) download.discard();
+    if (tmp) rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+/**
+ * npm 全局还装着 `RETIRED_NPM_PACKAGE` ⇒ `npm rm -g`，记一行（卸掉 = info，卸不掉 = warn）。不影响状态行：Antigravity CLI 不依赖它。
+ * 查不清（npm 不在、输出读不出）⇒ 当作没装，什么都不记。
+ */
+async function removeRetiredNpmPackage(run: CliStepRunner): Promise<void> {
+  const ls = await run("npm", ["ls", "-g", "--depth=0", "--json", RETIRED_NPM_PACKAGE], VERSION_TIMEOUT_MS).catch(() => null);
+  let installed = false;
+  try {
+    installed = !!(JSON.parse(ls?.stdout || "{}") as { dependencies?: Record<string, unknown> }).dependencies?.[RETIRED_NPM_PACKAGE];
+  } catch {
+    installed = false;
+  }
+  if (!installed) return;
+  const rm = await run("npm", ["rm", "-g", RETIRED_NPM_PACKAGE], STEP_TIMEOUT_MS).catch((err: unknown) => ({ ok: false, stdout: "", tail: String(err) }));
+  if (rm.ok) log.info(`removed the global npm package ${RETIRED_NPM_PACKAGE} (the Antigravity CLI replaces it)`);
+  else log.warn(`could not remove the global npm package ${RETIRED_NPM_PACKAGE} (the engine CLI update goes on)`, { tail: rm.tail });
+}
+
 /**
  * 跑一次。**永不抛**：任何一步失败都折成 `status: "warn"`。每个 CLI 各自收尾：一个 CLI 的步骤抛错只记成它自己的事实，后面的 CLI 照跑。
  * `bins` 缺省 = 引擎 spawn 的那三个二进制（裸名，按 PATH 解析 —— 与接入端解析的是同一份）——
@@ -298,13 +468,15 @@ export const runStep: CliStepRunner = (command, args, timeoutMs) =>
  * 每段一条终局行：ok ⇒ `engine CLI self-update ok {line, changed}`（字段不变）；降级 ⇒ `engine CLI self-update degraded {line, clis}` 一条 WARN，
  * 按 CLI 的诊断（元数据取不到、选不出版本、安装失败、装了但引擎量到的不是它）都是 `clis.<cli>` 里的事实（CliFacts），不再各打一条。
  * 装过的 CLI 在降级时才补取证（resolved / installedTo / pathHits / verdict）：ok 路径不多跑任何命令。
- * `now` 只为冒烟能拿假时钟测冷静期；`probe` 只为冒烟能换假 PATH / 假安装落点。
+ * claude / codex 之后是 agy（`updateAgy` 一段，走发布通道 `agy`），最后卸掉还装着的 `RETIRED_NPM_PACKAGE`。
+ * `now` 只为冒烟能拿假时钟测冷静期；`probe` 只为冒烟能换假 PATH / 假安装落点；`agy` 只为冒烟能换本机假清单 / 临时 bin 目录 / 桩。
  */
 export async function updateEngineClis(
   run: CliStepRunner = runStep,
   bins: EngineCliBins = DEFAULT_BINS,
   now: () => number = Date.now,
   probe: CliProbe = cliProbe(run),
+  agy: AgyChannel = agyChannel(),
 ): Promise<EngineCliUpdateResult> {
   const version = async (bin: string): Promise<string> => {
     const r = await run(bin, ["--version"], VERSION_TIMEOUT_MS).catch(() => null);
@@ -316,7 +488,7 @@ export async function updateEngineClis(
     const pathHits: CliBinFact[] = [];
     for (const path of probe.pathHits(bins[cli])) pathHits.push({ path, realpath: probe.realpath(path), version: await version(path) });
     const resolved = pathHits[0] ?? null;
-    const to = await probe.installTarget(cli).catch(() => null);
+    const to = cli === "agy" ? join(agy.binDir, "agy") : await probe.installTarget(cli).catch(() => null);
     const installedTo = to ? { path: to, version: await version(to) } : null;
     const installedReal = installedTo ? (probe.realpath(installedTo.path) ?? installedTo.path) : null;
     const behindResolved = pathHits.slice(1).some((h) => (h.realpath ?? h.path) === installedReal);
@@ -333,15 +505,74 @@ export async function updateEngineClis(
   // 一段一个 span（client/ARCHITECTURE.md「级别由 log.ts 的 span 角色给」）：过程行 stage（debug），终局行 end() 恰一次
   const span = log.span("engine CLI self-update");
   try {
-    const before: Record<EngineCli, string> = { claude: await version(bins.claude), codex: await version(bins.codex), gemini: await version(bins.gemini) };
+    const before: Record<EngineCli, string> = { claude: await version(bins.claude), codex: await version(bins.codex), agy: await version(bins.agy) };
     const after = { ...before };
     const clis: Partial<Record<EngineCli, CliFacts>> = {};
+
+    /**
+     * agy 一段（文件头）：没有 ⇒ 装清单上那一版；有 ⇒ 清单版本与 `--version` 不同、且 tarball 的 Last-Modified 满冷静期才换
+     * （没满 = 已是最新，同 npm 那两个）；发布时间读不出 ⇒ 不换、报 warn。装着的读不出（PATH 上有、`--version` 不出）⇒ 不盲装。
+     */
+    const updateAgy = async (): Promise<{ facts: Omit<CliFacts, "stepMs">; target?: string }> => {
+      let release: AgyRelease;
+      try {
+        release = await agy.manifest();
+      } catch (err) {
+        return { facts: { outcome: "metadata_unavailable", tail: (err instanceof Error ? err.message : String(err)).slice(-TAIL_CAP) } };
+      }
+      const missing = !before.agy && probe.pathHits(bins.agy).length === 0;
+      const installed = exact(before.agy);
+      if (!missing && !installed) {
+        return { facts: { outcome: "not_updated", reason: "installed_unknown", why: `installed version unreadable ('${before.agy}') — not installing blind (manifest: ${release.version})` } };
+      }
+      if (installed === release.version) {
+        span.stage("agy up to date", { why: `installed ${installed} = manifest ${release.version}` });
+        return { facts: { outcome: "up_to_date" } };
+      }
+      let download: AgyDownload;
+      try {
+        download = await agy.open(release.url);
+      } catch (err) {
+        return { facts: { outcome: "install_failed", target: release.version, tail: (err instanceof Error ? err.message : String(err)).slice(-TAIL_CAP) }, target: release.version };
+      }
+      const hours = Math.round(CLI_MIN_RELEASE_AGE_MS / 3_600_000);
+      let why: string;
+      if (missing) why = `${bins.agy} not on PATH ⇒ installing ${release.version} from the release manifest`;
+      else {
+        const at = download.lastModified;
+        if (at === null) {
+          download.discard();
+          return { facts: { outcome: "not_updated", reason: "none_eligible", why: `manifest ${release.version} ≠ installed ${installed}, release age unknown (no Last-Modified) — not updating` } };
+        }
+        if (now() - at < CLI_MIN_RELEASE_AGE_MS) {
+          // 与 npm 那两个同一语义：最新一版还在冷静期里 ⇒ 装着的就是能装的最新版
+          download.discard();
+          span.stage("agy up to date", { why: `manifest ${release.version} released ${new Date(at).toISOString()}, younger than ${hours}h — keeping ${installed}` });
+          return { facts: { outcome: "up_to_date" } };
+        }
+        why = `${release.version} released ${new Date(at).toISOString()} (≥${hours}h ago) ≠ installed ${installed}`;
+      }
+      span.stage(`agy installing ${release.version}`, { why, url: release.url });
+      const step = await installAgy(agy, release, download);
+      after.agy = await version(bins.agy);
+      if (!step.ok) return { facts: { outcome: "install_failed", target: release.version, tail: step.tail }, target: release.version };
+      span.stage(`agy install ${release.version} ok`, { tail: step.tail });
+      return { facts: { outcome: "installed", target: release.version }, target: release.version };
+    };
 
     for (const cli of ENGINE_CLIS) {
       const t0 = Date.now();
       const stepMs = (): number => Date.now() - t0;
       let target: string | undefined;
       try {
+        if (cli === "agy") {
+          const r = await updateAgy();
+          target = r.target;
+          clis.agy = { ...r.facts, stepMs: stepMs() };
+          if (r.facts.outcome !== "up_to_date" && r.facts.outcome !== "installed") status = "warn";
+          if (r.facts.outcome === "installed" && exact(after.agy) !== r.target) status = "warn";
+          continue;
+        }
         // ① 发布时间表（只读查询，不执行包里任何东西）
         const metaStep = await run("npm", ["view", NPM_PACKAGE[cli], "time", "versions", "dist-tags", "--json"], META_TIMEOUT_MS);
         let meta: NpmReleaseMeta | null = null;
@@ -357,10 +588,8 @@ export async function updateEngineClis(
           clis[cli] = { outcome: "metadata_unavailable", stepMs: stepMs(), tail: metaStep.tail };
           continue;
         }
-        // ② 冷静期选版；③ 不比装着的新就不动。gemini 是可选的：PATH 上一份都没有 ⇒ 按「装着 0.0.0」选，即装冷静期里最新的那一版
-        const missing = cli === "gemini" && !before.gemini && probe.pathHits(bins.gemini).length === 0;
-        const pick = pickCooldownVersion(meta, missing ? "0.0.0" : before[cli], now());
-        if (missing && pick.version) pick.why = `${bins.gemini} not on PATH ⇒ installing ${pick.version} (${pick.why.replace(/ > installed 0\.0\.0$/, "")})`;
+        // ② 冷静期选版；③ 不比装着的新就不动
+        const pick = pickCooldownVersion(meta, before[cli], now());
         if (!pick.version) {
           // T260(3) · 「已是最新」不占默认通道；选不出 / 装着的读不出 ⇒ 降级（不动 ≠ 不可见），事实进终局行
           if (pick.reason === "up_to_date") {
@@ -395,7 +624,12 @@ export async function updateEngineClis(
       }
     }
 
-    if (!after.claude || !after.codex || !after.gemini) status = "warn";
+    await removeRetiredNpmPackage(run).catch(() => undefined);
+    // Studio 起的每个 agy 进程（席位、登录、评审，以及这里的 `--version`）都带 AGY_CLI_DISABLE_AUTO_UPDATE=true，后台自更新是关的：
+    // 换二进制的只有这里（母舰）与 root 助手（租户机）。有人在机器上手动跑 agy 仍会触发厂商的自更新，所以 'after' 总是跑完之后
+    // 重读一次盘上那份，状态行报的是盘上的事实。
+    after.agy = await version(bins.agy);
+    if (!after.claude || !after.codex || !after.agy) status = "warn";
     const codexBelowFloor = !!after.codex && semverBelow(after.codex, CODEX_MIN_VERSION);
     if (codexBelowFloor) status = "warn";
 

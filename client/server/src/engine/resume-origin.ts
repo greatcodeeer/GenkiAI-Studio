@@ -1,7 +1,7 @@
 /**
  * T295 · resume id 的来处：哪个家目录（模型账号）记下的、最近一次确认还活着是什么时候。
  *
- * CLI 的 transcript 落在席位的家目录里（claude `CLAUDE_CONFIG_DIR/projects/…`，codex `CODEX_HOME/sessions/…`，gemini `GEMINI_CLI_HOME/.gemini/tmp/…/chats/…`）。宿主身份的席位，
+ * CLI 的 transcript 落在席位的家目录里（claude `CLAUDE_CONFIG_DIR/projects/…`，codex `CODEX_HOME/sessions/…`，gemini `<账号家目录>/.gemini/antigravity-cli/conversations/…`）。宿主身份的席位，
  * 接入端按 spawn 帧里的账号引用（`tag.account`；没给 ⇒ 它此刻的活跃账号；给了但注册表里已没有 ⇒ 拒起）定家目录（client/agent/src/account.ts `claudeSeatEnv`）；单元身份的席位钉在 `units/<user>/…`，
  * 不随账号变（client/agent/src/seat.ts）。所以 id 要与记下它的账号一起存：切号后拿 A 账号目录里记下的 id 去 B 账号目录
  * `--resume` 必败（CLI 起来 1–2 s 就报 No conversation found），这一跳起流前就能认出来、不必撞上再自愈；

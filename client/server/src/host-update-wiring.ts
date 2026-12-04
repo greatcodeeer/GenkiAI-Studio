@@ -90,7 +90,8 @@ export async function buildReleaseFromArtifact(o: {
     if (tmp) await rm(tmp, { recursive: true, force: true }).catch(() => undefined);
   }
 }
-/** root 助手 genkiai-apply-release 的上限：cron 渲染 + migrate 几秒，引擎 CLI 自更新最坏 3 × 240s + 探测（见脚本 ④，约 13 分钟）。
+/** root 助手 genkiai-apply-release 的上限：cron 渲染 + migrate 几秒，引擎 CLI 自更新（genkiai-engine-cli-update）最坏约 1130 秒（18.8 分钟：
+ *  claude / npm 兜底 / codex / uv 各 240 秒 + agy 一段封顶 60 秒 + 探测，见助手里的 AGY_STEP_CAP）。
  *  AUDIT 0f0fbe17 #5：15 分钟对最坏情形只剩一分多钟，而 wrapper 超时 = 回滚整次更新 ⇒ 20 分钟。 */
 const APPLY_TIMEOUT_MS = 20 * 60_000;
 

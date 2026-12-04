@@ -19,9 +19,9 @@
  * Studio 只在它对得上、且本轮发起人就是归属到的那位时记 `authoredBy`（到点开他的云浏览器）。同一把 key 第二次领 ⇒ 两边都作废
  *（fail closed）：席位里遗留的后台进程拿着同一枚 GENKIAI_TURN_KEY 也领不到、用不上。领不到 ⇒ stderr 一行，工具照常、请求体不带 vouch。
  */
-import { closeSync, openSync } from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { readFileSync } from "node:fs";
 import http from "node:http";
-import { isAbsolute } from "node:path";
 import { internalRequestOptions, seatTokenHeaders } from "./internal-url.mjs";
 import { parseScheduleWriting } from "./cron-schedule.mjs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -86,31 +86,157 @@ const VOUCH_RETRY_DELAY_MS = 2_000;
 const VOUCH_CONNECT_WAIT_MS = 5_000;
 /** 领到的秘密：**只在这里**。null ⇒ 没领 / 领不到（请求体不带 vouch）。 */
 let vouchSecret = null;
-/**
- * 起在哪一段（只看 `GENKIAI_ASK_USER_PHASE_FILE`，Gemini 席的 settings 给）：Gemini CLI 一个进程把 settings 里的服务起两次、env 一模一样
- *（ACP `initialize` 里为进程配置一次，`session/new` / `session/load` 里为会话配置一次），只有后一只给会话供工具。两只的父进程都是那只 CLI：
- * 用 `wx`（独占、0600）建 `<路径>.<父 pid>` —— 建成了 ⇒ 先起的那只（进程配置），不领；已经有了（`EEXIST`）⇒ 后起的那只（会话配置），照常领；
- * 别的错 / 路径不是绝对路径 ⇒ 不领（fail closed）。一律在发出任何领取之前同步做完。没给这个变量（Claude / Codex 席、staff 工具）⇒ 照常领。
- * 标记跟着席位家走：一个席位家只住一只 CLI 进程，进程退出后 Studio 整个删掉（server engine/seat-files.ts `remove`）。
- */
-function claimsInThisPhase() {
-  const file = process.env["GENKIAI_ASK_USER_PHASE_FILE"];
-  if (!file) return true;
-  try {
-    if (!isAbsolute(file)) throw Object.assign(new Error("not absolute"), { code: "ERELATIVE" });
-    closeSync(openSync(`${file}.${process.ppid}`, "wx", 0o600));
-  } catch (err) {
-    if (err?.code === "EEXIST") return true;
-    process.stderr.write(`ask-user-server: phase marker unusable (${typeof err?.code === "string" ? err.code : "error"}) — no vouch claim from this process\n`);
-    return false;
-  }
-  process.stderr.write("ask-user-server: first start of this CLI process (process phase) — no vouch claim; the session-phase start claims\n");
-  return false;
-}
 /** 领取落定（成功或失败都 resolve、从不 reject；本身不携带秘密）。 */
-const vouchReady = CLAIMS_VOUCH && claimsInThisPhase() ? claimVouch() : Promise.resolve();
+const vouchReady = CLAIMS_VOUCH ? claimVouch() : Promise.resolve();
+
+// ─── 等人的工具：调用方放弃了，卡照挂 ─────────────────────────────────────────
+// 有的工具调用要等一个人点卡，可以等很久，而有的 CLI 给一次 MCP 工具调用定了时限（Antigravity CLI：3 分钟，到点发
+// `notifications/cancelled`，模型看到的是一条超时错误）。这次调用被放弃时，背后那条 Studio 长轮询不动、卡照挂在屏上；
+// 模型按提示用**同一个工具、同样的参数**再调一次，接到的是同一张卡，不开第二张。结果在没有调用挂着的空档里到了 ⇒ 留着，
+// 交给下一次同参调用，恰一次（卡后面跟着的写 —— 归档 / 删除、发言、建项 —— 也因此只做一次）。
+// - 哪些工具等人（本文件里凡是 Studio 那头会 `registerLocal` 一张卡再 await 的）：
+//     ask_user、phase_gate（Studio 的 `isHumanWaitTool` 点名的头两个）；
+//     queue_items 的 archive / delete（先过 `/internal/queue/confirm` 的确认卡；别的 action 不等人，不经这里）；
+//     genkiai-staff 的 `STAFF_WAIT_TOOLS`：staff_create_project / staff_link_projects / staff_unlink_project（`isHumanWaitTool` 点名的
+//     后三个）、staff_post_chat（房间里的人点卡才发）、staff_read_file（读敏感文件要主人的卡）。
+//   别的工具当场回答，不包这一层。
+// - 键 = 工具名 + 参数的规范 JSON（键排序）。一把键下可以有几张卡（见下一条）。
+// - 只接**没有调用挂着**的那张（被放弃的）。还有调用挂着时又来一次同参调用 ⇒ 照旧另开一张卡：不放弃调用的 CLI（Claude / Codex）
+//   走到的每一步都与没有这张表时相同。
+// - 放弃怎么看见：MCP sdk 在收到那次请求的 `notifications/cancelled` 时让 handler 的 `extra.signal` abort。不发取消的调用方
+//   在这里永远是「还挂着」，行为与从前相同。
+// - 留哪些结果：人的决定都留，拒绝也是（「主人这次不同意」留给再调的那次，不再弹一张卡去问刚被拒的事）。不留的三种：Studio 撤回的卡
+//   （文字以 `EXPIRED:` 开头：ask / gate 的 `answer`、staff 卡的 `message`；队列确认是 409 `confirmation_expired`）、网关错误、
+//   传输错误 —— handler 用 `noAnswer()` 标出后两种与队列的撤回。有调用挂着 ⇒ 什么结果都原样交给它；没有 ⇒ 不留的就丢，再调开新卡。
+//   ask_user / phase_gate 的错误结果从来不是人的回答（`errorIsAnswer` 缺省 false）。
+// - 只在开它的那一轮里有效：本进程活过很多轮，上一轮留下的卡 / 结果不能被后面的轮接走（同样的问题隔一轮再问，问的是此刻的人）。
+//   哪一轮由会话告诉：Gemini 席的会话每轮开头把 Studio 的轮号写进席位临时区的一份小文件（`GENKIAI_ASK_USER_TURN_FILE`，只在这台服务的
+//   条目 env 里），轮里有等人的调用被放弃过 ⇒ 轮结束时清空它（server engine/gemini-session.ts）。每张卡记下开它那一刻的轮；每次等人的调用
+//   进来、以及还有没人挂着的卡时每 2 秒，对一遍：轮变了 ⇒ 没人挂着的卡与留着的结果丢掉，还挂着的那条长轮询掐断（Studio 见连接断了就撤卡），
+//   再调开新卡。没给这个变量（Claude / Codex 席：它们从不放弃调用，表里不会有没人挂着的卡）⇒ 轮恒为空串，这一条不起作用。
+// - 有界：交出去就删；留着没人来取的结果最多 KEPT_ANSWERS_MAX 条，超了丢最早的。表只在本进程里（一只会话一只进程）。
+// - 担保凭据不经这里：再调用的仍是本进程已经领到的那一枚。
+const waitCards = new Map();
+const keptAnswers = [];
+/** handler 在哪张卡名下跑：`postAskNoTimeout` 凭它把在途请求记到卡上（轮变了要掐断的就是这些）。 */
+const waitScope = new AsyncLocalStorage();
+const TURN_FILE = process.env["GENKIAI_ASK_USER_TURN_FILE"] || null;
+/** 这只席位此刻在跑的 Studio 轮（见上面「只在开它的那一轮里有效」）。没给文件 / 读不到 ⇒ ""。 */
+function currentTurn() {
+  if (!TURN_FILE) return "";
+  try {
+    return readFileSync(TURN_FILE, "utf8").trim();
+  } catch {
+    return "";
+  }
+}
+let staleSweep = null;
+/** 丢掉不是 `turn` 这一轮开的、没人挂着的卡：留着的结果直接丢；还在等的掐断它的请求（handler 就停在那里，不再重试、不再往下做）。 */
+function sweepStaleCards(turn) {
+  for (const [key, cards] of [...waitCards]) {
+    for (const card of cards) {
+      if (card.attached > 0 || card.turn === turn) continue;
+      card.dropped = true;
+      for (const req of card.requests) req.destroy();
+      dropWaitCard(key, card);
+      process.stderr.write(`ask-user-server: dropped a ${card.settled ? "kept result" : "pending card"} of an earlier turn — a call in this turn opens a new card\n`);
+    }
+  }
+}
+/** 还有没人挂着的卡时每 2 秒对一遍轮（unref：不拖住进程）；没有了就停。 */
+function armStaleSweep() {
+  if (!TURN_FILE || staleSweep) return;
+  staleSweep = setInterval(() => {
+    sweepStaleCards(currentTurn());
+    if (![...waitCards.values()].some((cards) => cards.some((c) => c.attached === 0))) {
+      clearInterval(staleSweep);
+      staleSweep = null;
+    }
+  }, 2000);
+  staleSweep.unref();
+}
+const KEPT_ANSWERS_MAX = 16;
+const ABANDONED = Symbol("abandoned");
+const canonicalJson = (value) =>
+  JSON.stringify(value, (_key, v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]])) : v));
+/** handler 标出「这不是人的决定」的结果（网关 / 传输错误、被撤回的确认）：同一个对象原样返回，回应的字节不变。 */
+const notAnAnswer = new WeakSet();
+const noAnswer = (result) => {
+  notAnAnswer.add(result);
+  return result;
+};
+const isHumanAnswer = (result, errorIsAnswer) =>
+  !notAnAnswer.has(result) && (errorIsAnswer || result?.isError !== true) && !String(result?.content?.[0]?.text ?? "").startsWith("EXPIRED:");
+function dropWaitCard(key, card) {
+  const left = (waitCards.get(key) ?? []).filter((c) => c !== card);
+  if (left.length) waitCards.set(key, left);
+  else waitCards.delete(key);
+  const at = keptAnswers.findIndex((k) => k.card === card);
+  if (at >= 0) keptAnswers.splice(at, 1);
+}
+/**
+ * `run(args, extra)` = 这个工具原来的 handler（发请求、等回答、拼结果，从不抛）。返回的 handler 见上面那段。
+ * `errorIsAnswer`：`isError` 的结果也可能是人的决定（队列确认被全拒、主人拒了 staff 的卡）；`waits(args)`：这组参数会不会等人，
+ * 不会 ⇒ 直接跑原 handler，不进表。
+ */
+function humanWait(tool, run, { errorIsAnswer = false, waits = null } = {}) {
+  return async (args, extra) => {
+    if (waits && !waits(args)) return run(args, extra);
+    const key = `${tool}\n${canonicalJson(args ?? {})}`;
+    const turn = currentTurn();
+    sweepStaleCards(turn);
+    let card = (waitCards.get(key) ?? []).find((c) => c.attached === 0);
+    if (card?.settled) {
+      dropWaitCard(key, card);
+      return card.settled;
+    }
+    if (!card) {
+      card = { attached: 0, settled: null, done: null, turn, requests: new Set(), dropped: false };
+      const own = card;
+      own.done = Promise.resolve(waitScope.run(own, () => run(args, extra))).then((result) => {
+        if (own.dropped) return result;
+        if (own.attached > 0 || !isHumanAnswer(result, errorIsAnswer)) dropWaitCard(key, own);
+        else {
+          own.settled = result;
+          keptAnswers.push({ key, card: own });
+          while (keptAnswers.length > KEPT_ANSWERS_MAX) dropWaitCard(keptAnswers[0].key, keptAnswers[0].card);
+          armStaleSweep();
+        }
+        return result;
+      });
+      waitCards.set(key, [...(waitCards.get(key) ?? []), own]);
+    }
+    card.attached += 1;
+    const signal = extra?.signal;
+    if (!signal) return card.done;
+    let onAbort = null;
+    const abandoned = new Promise((resolve) => {
+      onAbort = () => resolve(ABANDONED);
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    });
+    const out = await Promise.race([card.done, abandoned]);
+    signal.removeEventListener("abort", onAbort);
+    if (out !== ABANDONED) return out;
+    card.attached -= 1;
+    armStaleSweep();
+    process.stderr.write(`ask-user-server: the caller gave up on a ${tool} call — the card stays open; an identical call attaches to it\n`);
+    return { isError: true, content: [{ type: "text", text: `${tool}: this call was cancelled by the caller; the card stays open` }] };
+  };
+}
 
 const server = new McpServer({ name: IS_MEMORY_TOOLS ? "genkiai-memory" : IS_STAFF_TOOLS ? "genkiai-staff" : "genkiai-ask-user", version: "1.0.0" });
+// 这只席位开哪几件工具由它的 CLI 管：Claude 用 `--disallowedTools`，Codex 用 `enabled_tools`。Antigravity CLI 没有这样的开关，Gemini 席的会话
+// 把席位的工具名单写在这台服务的条目 env 里（`GENKIAI_ASK_USER_TOOLS`，逗号分隔）：名单之外的工具这里不注册，模型根本看不到。
+// 没给这个变量（Claude / Codex 席）⇒ 照旧全部注册。
+const ENABLED_TOOLS = (() => {
+  const names = (process.env["GENKIAI_ASK_USER_TOOLS"] ?? "").split(",").map((n) => n.trim()).filter(Boolean);
+  return names.length ? new Set(names) : null;
+})();
+if (ENABLED_TOOLS) {
+  const registerTool = server.registerTool.bind(server);
+  server.registerTool = (name, ...rest) => (ENABLED_TOOLS.has(name) ? registerTool(name, ...rest) : undefined);
+}
 
 // T237 · recall / remember / forget（+ 2026-10-23 update_profile）—— 四件都经 Studio 的 `/internal/staff/memory`（seatKey 验身 → 席位令牌 →
 // 平台记忆服务）。这里**没有**任何身份实参：命名空间由服务端从席位绑定，模型填了也不看。
@@ -195,7 +321,10 @@ if (IS_MEMORY_TOOLS) {
 if (IS_STAFF_TOOLS) {
   // T321 · 这两件写定时任务：请求体带担保凭据（领到了才带），服务端凭它决定记不记 authoredBy
   const VOUCHED_STAFF_TOOLS = new Set(["staff_add_cron", "staff_update_cron"]);
-  const staffCall = (tool) => async (args) => {
+  /** 会等人点卡的那几件（见文件上方「等人的工具」）：包 `humanWait`；其余当场回答，原样。 */
+  const STAFF_WAIT_TOOLS = new Set(["staff_create_project", "staff_link_projects", "staff_unlink_project", "staff_post_chat", "staff_read_file"]);
+  const staffCall = (tool) => (STAFF_WAIT_TOOLS.has(tool) ? humanWait(tool, staffRequest(tool), { errorIsAnswer: true }) : staffRequest(tool));
+  const staffRequest = (tool) => async (args) => {
     const reqBody = {
       sessionKey: SESSION_KEY,
       seatKey: process.env["GENKIAI_STAFF_KEY"] ?? "",
@@ -211,7 +340,7 @@ if (IS_STAFF_TOOLS) {
       res = tool === "staff_add_cron" ? await postAskNoTimeout("/internal/staff/tool", JSON.stringify(reqBody)) : await postQueueWithRetry("/internal/staff/tool", reqBody);
     } catch (err) {
       const why = err instanceof Error ? err.message : String(err);
-      if (tool !== "staff_add_cron") return { isError: true, content: [{ type: "text", text: `${tool}: transport error (${why})` }] };
+      if (tool !== "staff_add_cron") return noAnswer({ isError: true, content: [{ type: "text", text: `${tool}: transport error (${why})` }] });
       const title = typeof args?.title === "string" ? args.title : "";
       return {
         isError: true,
@@ -234,7 +363,8 @@ if (IS_STAFF_TOOLS) {
     const text = message || (ok ? "ok" : `gateway error ${res.status}`);
     // 两件定时任务写工具成功时在服务端消息之后补一句担保状态（`vouched` 缺省按 false 说）
     if (ok && VOUCHED_STAFF_TOOLS.has(tool)) return { isError: false, content: [{ type: "text", text: `${text}\n${staffVouchNote(tool, parsed.vouched === true)}` }] };
-    return { isError: !ok, content: [{ type: "text", text }] };
+    // 200 之外是网关在说话，不是卡上的人（卡的结论 —— 同意、拒绝 —— 都是 200）
+    return res.status === 200 ? { isError: !ok, content: [{ type: "text", text }] } : noAnswer({ isError: !ok, content: [{ type: "text", text }] });
   };
   /** `vouched` 说的是「这一次写记上了担保」，不是任务的终态：没带上担保的一次改动，改了标题 / 指令 / 附注 / 时刻或把停用的任务重新启用 ⇒
    *  原有担保作废；纯停用 / 什么都没变 ⇒ 原有担保留着（ws-hub `cronUpdate`）。所以 update 没记上时不能说「不会开」，只能把两种情况说清。 */
@@ -451,11 +581,8 @@ if (IS_STAFF_TOOLS) {
   );
 }
 
-// Gemini CLI drops every tool whose own name is `ask_user` in ACP mode: a Gemini seat names the alias it registers under
-// (the seat maps it back to `mcp__genkiai-ask-user__ask_user`). Any other seat, or a malformed value ⇒ `ask_user`.
-const ASK_USER_TOOL = /^[a-z][a-z0-9_]{0,39}$/.test(process.env["GENKIAI_ASK_USER_TOOL_NAME"] ?? "") ? process.env["GENKIAI_ASK_USER_TOOL_NAME"] : "ask_user";
 if (!IS_SIDE_SEAT) server.registerTool(
-  ASK_USER_TOOL,
+  "ask_user",
   {
     title: "Ask the human user",
     description:
@@ -517,7 +644,7 @@ if (!IS_SIDE_SEAT) server.registerTool(
         ),
     },
   },
-  async ({ question, header, options, multiSelect, questions, browserTakeover, browserUserId, phoneTakeover }) => {
+  humanWait("ask_user", async ({ question, header, options, multiSelect, questions, browserTakeover, browserUserId, phoneTakeover }) => {
     if (!question && !(Array.isArray(questions) && questions.length > 0)) {
       return { isError: true, content: [{ type: "text", text: "ask_user needs `question` or `questions`" }] };
     }
@@ -553,7 +680,7 @@ if (!IS_SIDE_SEAT) server.registerTool(
       }
     }
     return { isError: true, content: [{ type: "text", text: `ask_user transport error after ${MAX_ATTEMPTS} attempts: ${lastErr}` }] };
-  },
+  }),
 );
 
 // 普通项目连 MCP tool inventory 都看不到这一项；服务端端点还会独立复核 isMain + turn nonce。
@@ -696,7 +823,7 @@ if (IS_CHAT_SEAT && !IS_SIDE_SEAT) {
         orderedIds: z.array(z.string().min(1)).min(1).optional().describe("Required for reorder; ids must all belong to this project."),
       },
     },
-    async ({ action, itemType, title, detail, itemId, itemIds, orderedIds, status, limit, offset, verbose, view }) => {
+    humanWait("queue_items", async ({ action, itemType, title, detail, itemId, itemIds, orderedIds, status, limit, offset, verbose, view }) => {
       const base = { sessionKey: SESSION_KEY, turnKey: process.env.GENKIAI_TURN_KEY ?? null };
       try {
         let rejectedItemIds = [];
@@ -706,7 +833,9 @@ if (IS_CHAT_SEAT && !IS_SIDE_SEAT) {
           if (!itemIds?.length) return { isError: true, content: [{ type: "text", text: `${action} requires itemIds` }] };
           const confirm = await postQueueWithRetry("/internal/queue/confirm", { ...base, action, itemIds });
           if (confirm.status !== 200) {
-            return { isError: true, content: [{ type: "text", text: `queue_items confirmation error: ${confirm.status} ${confirm.text}` }] };
+            const refusal = { isError: true, content: [{ type: "text", text: `queue_items confirmation error: ${confirm.status} ${confirm.text}` }] };
+            // 409 confirmation_rejected = 人把每一条都拒了（人的决定，留）；别的（确认卡被撤回、网关错误）不是
+            return /"code"\s*:\s*"confirmation_rejected"/.test(confirm.text) ? refusal : noAnswer(refusal);
           }
           const receipt = JSON.parse(confirm.text);
           confirmationId = receipt.confirmationId;
@@ -735,15 +864,15 @@ if (IS_CHAT_SEAT && !IS_SIDE_SEAT) {
           ...(action === "create" || action === "edit" ? await vouchField() : {}),
         });
         if (managed.status !== 200) {
-          return { isError: true, content: [{ type: "text", text: `queue_items gateway error: ${managed.status} ${managed.text}` }] };
+          return noAnswer({ isError: true, content: [{ type: "text", text: `queue_items gateway error: ${managed.status} ${managed.text}` }] });
         }
         const result = JSON.parse(managed.text);
         if (rejectedItemIds.length) result.rejectedItemIds = rejectedItemIds;
         return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
       } catch (err) {
-        return { isError: true, content: [{ type: "text", text: `queue_items transport error: ${err instanceof Error ? err.message : String(err)}` }] };
+        return noAnswer({ isError: true, content: [{ type: "text", text: `queue_items transport error: ${err instanceof Error ? err.message : String(err)}` }] });
       }
-    },
+    }, { errorIsAnswer: true, waits: (args) => args?.action === "archive" || args?.action === "delete" }),
   );
   // T321 · 定时任务的 AI 入口（与 queue_items 同一道闸：对话席 / cron 席）。请求体与 genkiai-cron CLI 逐格同形
   //（`/internal/cron/<action>`，projectId + turnKey），时刻写法同一份解析（cron-schedule.mjs）；多出来的只有 add / update 的 `vouch`。
@@ -852,7 +981,7 @@ if (!IS_SIDE_SEAT) server.registerTool(
         ),
     },
   },
-  async ({ gate, summary }) => {
+  humanWait("phase_gate", async ({ gate, summary }) => {
     const reqBody = JSON.stringify({ sessionKey: SESSION_KEY, turnKey: process.env.GENKIAI_TURN_KEY ?? null, gate, summary });
     const RETRY_DELAY_MS = 2000;
     const MAX_ATTEMPTS = 30;
@@ -880,14 +1009,21 @@ if (!IS_SIDE_SEAT) server.registerTool(
       }
     }
     return { isError: true, content: [{ type: "text", text: `phase_gate transport error after ${MAX_ATTEMPTS} attempts: ${lastErr}` }] };
-  },
+  }),
 );
 
 /** 全零超时 POST：响应在人回复时才到（分钟/小时/天级）。
  *  目标段（tcp 的 hostname/port 或 unix 的 socketPath）由 internal-url.mjs 统一解析（W3）；
  *  零超时三件套（agent timeout 0 + setTimeout(0)）对两种形态同样生效。 */
 function postAskNoTimeout(path, body) {
+  // 在一张等人的卡名下发的请求记到卡上；卡因为换了轮被丢掉之后，这个 handler 不再往下走（不重试、不做卡后面的写）：promise 不再落定
+  const card = waitScope.getStore() ?? null;
+  if (card?.dropped) return new Promise(() => {});
   return new Promise((resolve, reject) => {
+    const settle = (fn) => (value) => {
+      card?.requests.delete(req);
+      if (!card?.dropped) fn(value);
+    };
     const req = http.request(
       {
         ...internalRequestOptions(INTERNAL_ASK_URL, path),
@@ -899,12 +1035,13 @@ function postAskNoTimeout(path, body) {
       (res) => {
         const chunks = [];
         res.on("data", (c) => chunks.push(c));
-        res.on("end", () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf-8") }));
-        res.on("error", reject);
+        res.on("end", settle(() => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf-8") })));
+        res.on("error", settle(reject));
       },
     );
+    card?.requests.add(req);
     req.setTimeout(0);
-    req.on("error", reject);
+    req.on("error", settle(reject));
     req.end(body);
   });
 }

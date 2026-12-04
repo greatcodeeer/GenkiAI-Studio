@@ -17,9 +17,10 @@
  *（`mergedCatalogJson`），席位 spawn 前随 `--settings` 一起经接入端写进席位自己的临时区（engine/seat-files.ts）。
  *
  * ## Gemini 名单与 Assistant 设置
- * `gemini`（Gemini CLI 的 model 名单，没有 effort 档）与 `assistant`（管理员给所有 Assistant 选的 model + effort）是这份文件的
+ * `gemini`（Antigravity CLI 跑的 model 名单 + effort 名单，与 Codex 那张同形）与 `assistant`（管理员给所有 Assistant 选的 model + effort）是这份文件的
  * 两个**可缺席**的键，version 仍是 2：缺席 = 名单跟出厂目录 / Assistant 跟发布默认。不认识这两个键的旧版本照常读这份文件
  * （它只取自己认识的键）；它下一次写盘时这两个键不再写回，其余各段原样。
+ * 存着的 Gemini 名单 `efforts: []`（不认识 Gemini 档位的版本写的）读作「跟出厂档位」（shared `providerEfforts`），不是「没有档位」。
  * Assistant 设置经**活目录**交给每个读者：`catalog()` 把 `defaultFor` 里的 `staff` 挪到选中的那条 model 上、并在它上面记
  * `assistantEffort`（`assistantModelFor(currentCatalog())` / `assistantEffortFor(currentCatalog())` 读的就是这两格）。选中的 model
  * 必须是活目录里的 staff 档（Claude 名单里的一条），它与选中的 effort 档都不能被之后的保存删掉（`pinned_model` / `pinned_effort`）。
@@ -48,13 +49,13 @@
  * 自节点管理员在 `/admin` 自填的（`kind: "own"`，keyId `own`，grantedUsd 存 0，`setOwnKey` / `clearOwnKey`）。两种 key 走同一条传输
  *（transportEnv / codexTransport / seatSecrets）；`gatewayKey()` 不看 kind 也不看 mode，把 key 交给翻译（studio.ts 接线）。
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { isIP, type LookupFunction } from "node:net";
 import { resolve } from "node:path";
 import { Agent } from "undici";
-import { ASSISTANT_EFFORT, MODEL_CATALOG, RETIRED_MODEL_IDS, assistantEffortFor, assistantModelFor, effortForModel, followRetiredModelId, modelsFor, type ModelOption, type ModelProvider } from "@genkiai-studio/shared/models";
+import { ASSISTANT_EFFORT, MODEL_CATALOG, RETIRED_MODEL_IDS, assistantEffortFor, assistantModelFor, effortForModel, followRetiredModelIdFor, modelsFor, type ModelOption, type ModelProvider } from "@genkiai-studio/shared/models";
 import {
   CATALOG_PROVIDERS,
   CUSTOM_ENDPOINT_MAX,
@@ -69,6 +70,7 @@ import {
   normalizeModelEntry,
   orderEfforts,
   pinnedModelIds,
+  providerEfforts,
   sameProviderConfig,
   validModelWindow,
   type CatalogProvider,
@@ -195,11 +197,13 @@ function mintCustomId(used: ReadonlySet<string>): string {
   }
 }
 
-/** 盘上的 `gemini` 名单：缺席 / 不成形 ⇒ null（跟出厂目录）。Gemini 没有 effort 档，`efforts` 恒为空。 */
+/** 盘上的 `gemini` 名单：缺席 / 不成形 ⇒ null（跟出厂目录）。`efforts` 原样留（缺 / 不成形 ⇒ 空）：空的 effort 名单
+ *  读的人一律经 `providerEfforts` 解成出厂档位（活目录 `mergeModelCatalog`、页面 `view`）。 */
 function storedGeminiList(raw: unknown): ProviderModelConfig | null {
   if (!raw || typeof raw !== "object") return null;
-  const models = (raw as { models?: unknown }).models;
-  return Array.isArray(models) ? { models: models as ModelListEntry[], efforts: [] } : null;
+  const { models, efforts } = raw as { models?: unknown; efforts?: unknown };
+  if (!Array.isArray(models)) return null;
+  return { models: models as ModelListEntry[], efforts: Array.isArray(efforts) ? efforts.filter((e): e is string => typeof e === "string") : [] };
 }
 
 /** 盘上的 `assistant` 设置：缺席 / 不成形 ⇒ undefined（跟发布默认）。 */
@@ -232,7 +236,9 @@ function upgradeStored(parsed: StoredModelConfigV1 | (Partial<StoredModelConfig>
 }
 
 /** On read, follow retired ids and add newly pinned release defaults to edited lists.
- * Keep existing choices and effort settings. Only an explicit save writes the upgraded lists to disk. */
+ * Keep existing choices and effort settings. Only an explicit save writes the upgraded lists to disk.
+ * Only the provider lists follow: a custom endpoint's list is never rewritten (it may name a model after a retired shipped id,
+ * and a save refuses the same id under a provider list and an endpoint). */
 function upgradeProviderLists(stored: StoredModelConfig, base: readonly ModelOption[]) {
   const corrections: ModelProviderCorrection[] = [];
   const pinned = new Map(base.filter((m) => m.defaultFor?.length).map((m) => [m.id, m.provider]));
@@ -278,7 +284,7 @@ function withAssistantSetting(models: ModelOption[], setting: StoredAssistant | 
  *  A retired id follows its successor; the effort is kept runnable against the model's tiers. */
 function assistantIn(stored: StoredAssistant | undefined, merged: readonly ModelOption[]): StoredAssistant | null {
   if (!stored) return null;
-  const model = followRetiredModelId(stored.model);
+  const model = followRetiredModelIdFor("staff", stored.model, merged);
   return modelsFor("staff", merged).some((m) => m.id === model) ? { model, effort: effortForModel(model, stored.effort, merged) } : null;
 }
 
@@ -298,7 +304,7 @@ function assistantForSave(raw: unknown, stored: StoredAssistant | undefined, liv
     return live;
   }
   const obj = typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-  const model = followRetiredModelId(typeof obj["model"] === "string" ? obj["model"].trim() : "");
+  const model = followRetiredModelIdFor("staff", typeof obj["model"] === "string" ? obj["model"].trim() : "", candidate);
   const entry = staff.find((m) => m.id === model);
   if (!entry) throw new ModelConfigError("bad_assistant_model", model ? `Assistant model "${model}" is not in the claude model list.` : "The Assistant setting needs a model.");
   // 没有档位的 model ⇒ effort 归成空串（席位不传 --effort）
@@ -643,7 +649,8 @@ export class ModelConfigStore {
     return {
       claude: lists.claude ?? defaults.claude,
       codex: lists.codex ?? defaults.codex,
-      gemini: lists.gemini ?? defaults.gemini,
+      // 页面看到的是席位跑的那份档位：存着的空 effort 名单 = 出厂档位
+      gemini: lists.gemini ? { ...lists.gemini, efforts: providerEfforts("gemini", lists.gemini, this.base()) } : defaults.gemini,
       // 两格取自活目录（席位读的同一处）；custom = 管理员的设置此刻在生效
       assistant: { model: assistantModelFor(catalog), effort: assistantEffortFor(catalog), custom: !!assistant },
       ...(lists.corrections.length ? { providerCorrections: lists.corrections } : {}),
@@ -669,10 +676,11 @@ export class ModelConfigStore {
     const taken = new Set<string>();
     for (const provider of CATALOG_PROVIDERS) {
       const shipped = catalogProviderConfig(provider, base);
-      // Gemini 没有 effort 档（`parseList` 给它的 efforts 恒为空），名单也可以整个清空（= 这个 Space 不提供 Gemini 模型）。
-      // 正因为空名单合法，`gemini: null` 与缺席同义（不动），不当成一份空名单收下。
+      // Gemini 的 model 名单可以整个清空（= 这个 Space 不提供 Gemini 模型）。正因为空名单合法，`gemini: null` 与缺席同义（不动），
+      // 不当成一份空名单收下。它的 effort 名单为空 = 跟出厂档位（不认识 Gemini 档位的客户端就这么发），落盘前先解成出厂档位再与出厂比。
       const given = provider === "gemini" && body[provider] === null ? undefined : body[provider];
-      const parsed = given === undefined ? (lists[provider] ?? shipped) : parseList(provider, given, pinned.filter((id) => shipped.models.some((m) => m.id === id)));
+      const read = given === undefined ? (lists[provider] ?? shipped) : parseList(provider, given, pinned.filter((id) => shipped.models.some((m) => m.id === id)));
+      const parsed = provider === "gemini" ? { ...read, efforts: providerEfforts("gemini", read, base) } : read;
       if (provider !== "gemini") {
         if (!parsed.models.length) throw new ModelConfigError("empty_list", `The ${provider} model list needs at least one model.`);
         if (!parsed.efforts.length) throw new ModelConfigError("empty_efforts", `The ${provider} effort list needs at least one tier.`);
@@ -890,7 +898,8 @@ export class ModelConfigStore {
     return true;
   }
 
-  /** 平台额度下给宿主直起的跑手（Auto-Run 的 review 闸）的 secrets：key 的 env（不看 model —— review 只会是 claude / codex 两家）。没开 ⇒ null。 */
+  /** 平台额度下给宿主直起的跑手（Auto-Run 的 review 闸）的 secrets：key 的 env。不看 model：Review 是 claude / codex 时跑手据它走网关，
+   *  是 gemini / 自建 model 时跑手不用它。没开 ⇒ null。 */
   keySecrets(): Record<string, string> | null {
     const b = this.load().billing;
     return b?.mode === "platform" && b.platform ? { [PLATFORM_CODEX_KEY_ENV]: b.platform.key } : null;
@@ -903,13 +912,12 @@ export class ModelConfigStore {
     return { args: [...PLATFORM_CODEX_ARGS], secrets: { [PLATFORM_CODEX_KEY_ENV]: b.platform.key } };
   }
 
-  /** 平台额度下**每个**席位（claude / codex）的 secrets：带 key 的 env，席位里起的 review / bugfinder 跑手据此认出模式并自己走网关。
-   *  没开平台额度 / 自建端点 model ⇒ null。 */
-  seatSecrets(model: string): Record<string, string> | null {
-    const b = this.load().billing;
-    if (!(b?.mode === "platform" && b.platform)) return null;
-    const provider = this.providerOf(model);
-    return provider === "claude" || provider === "codex" ? { [PLATFORM_CODEX_KEY_ENV]: b.platform.key } : null;
+  /** 平台额度下**每个**席位（claude / codex / gemini / 自建端点）的 secrets：带 key 的 env。席位里起的 review / bugfinder 跑手据此认出模式，
+   *  Review 是 Claude / Codex model 时自己走网关（自建端点的 Review 有自己的传输，跑手的 `claudePassEnv(base, transport)` 不看这把 key）。
+   *  席位自己的 CLI 不读这个名字：Claude CLI 读 `ANTHROPIC_*`（自建端点席位的传输在 `transportEnv`），codex 只按 `codexTransport` 的
+   *  `env_key` 覆盖读它，`agy` 只走绑定的 Google 账号。没开平台额度 ⇒ null。`model` 不再参与判断，参数留给调用方。 */
+  seatSecrets(_model: string): Record<string, string> | null {
+    return this.keySecrets();
   }
 
   /** 活目录里 `model` 的 provider；认不出的 id 按前缀猜（与模块级 `providerOf` 同一条兜底）。 */
@@ -931,24 +939,43 @@ export class ModelConfigStore {
       }
       return {};
     }
+    const t = this.reviewTransport(model);
+    if (!t) return {};
+    return {
+      ANTHROPIC_BASE_URL: t.baseUrl,
+      ANTHROPIC_AUTH_TOKEN: t.authToken,
+      ANTHROPIC_API_KEY: "",
+      ...(t.maxContextTokens !== undefined ? { CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(t.maxContextTokens) } : {}),
+    };
+  }
+
+  /** 自建端点 model 的传输：端点的 base URL、key（没配 key ⇒ 占位 token，与席位同一套口径）与探得的上下文窗口。
+   *  `transportEnv` 把它译成席位的 `ANTHROPIC_*`，Review 用同一份译成 `GENKIAI_REVIEW_*`（project-settings.ts `reviewModelEnvironment`）。
+   *  不是自建 model（含被出厂同 id 遮住的）⇒ null。 */
+  reviewTransport(model: string): { baseUrl: string; authToken: string; maxContextTokens?: number } | null {
+    if (this.providerOf(model) !== "custom") return null;
     const entry = customEndpointFor(this.load().customs, model);
-    if (!entry) return {};
+    if (!entry) return null;
     // audit @ ee8d3214 R1 · 传输归属以**活目录**为准：保存时拒同 id，但升级后出厂目录新带了一个与已存自建 model 同 id 的档位时，
     // 合并目录让出厂那条胜出（自建那条隐掉），这里若仍按原始 customs 反查，出厂模型的请求会被打到自建端点（带它的 token）。
     if (this.catalog().find((m) => m.id === model)?.provider !== "custom") {
       log.warn("custom model id shadowed by the shipped catalog; not routing to the custom endpoint", { model, endpoint: entry.endpoint });
-      return {};
+      return null;
     }
     // 自建模型的真实上下文窗口（`refreshCustomWindows` 从 `/v1/models` 的 max_model_len 探得）并进 CLI 的
     // `CLAUDE_CODE_MAX_CONTEXT_TOKENS`：否则 CLI 认不出这个 model id，上下文窗口回落到 200K 默认，
     // 自动压缩（`CLAUDE_CODE_AUTO_COMPACT_WINDOW` 被 min(窗口, 1M) 钳回 200K）每轮压完立刻再满 → "Autocompact is thrashing"。
     const window = validModelWindow(entry.models.find((m) => m.id === model)?.window);
-    return {
-      ANTHROPIC_BASE_URL: entry.endpoint,
-      ANTHROPIC_AUTH_TOKEN: entry.apiKey ?? CUSTOM_PLACEHOLDER_TOKEN,
-      ANTHROPIC_API_KEY: "",
-      ...(window !== undefined ? { CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(window) } : {}),
-    };
+    return { baseUrl: entry.endpoint, authToken: entry.apiKey ?? CUSTOM_PLACEHOLDER_TOKEN, ...(window !== undefined ? { maxContextTokens: window } : {}) };
+  }
+
+  /** Review 传输的修订号（不含秘密）：base URL、窗口与 key 的摘要的哈希；不是自建 model ⇒ ""。席位复用判据比它：
+   *  管理员换了同一条自建 Review model 的端点 / key ⇒ 下一轮换新进程。 */
+  reviewTransportRevision(model: string): string {
+    const t = this.reviewTransport(model);
+    if (!t) return "";
+    const keyDigest = createHash("sha256").update(t.authToken).digest("hex");
+    return createHash("sha256").update(JSON.stringify([t.baseUrl, t.maxContextTokens ?? null, keyDigest])).digest("hex").slice(0, 16);
   }
 
   /** 页面「Test」（草稿态，不落盘）：鉴权材料按 typed key > 该 `id` 已存的 key > 占位 token（与 `transportEnv` 同一套口径），
@@ -1036,12 +1063,22 @@ export function customTransportEnv(model: string): Record<string, string> {
   return current.transportEnv(model);
 }
 
+/** Review 传输的修订号（`ModelConfigStore.reviewTransportRevision`，不含秘密）。 */
+export function customReviewTransportRevision(model: string): string {
+  return current.reviewTransportRevision(model);
+}
+
+/** Review model 的自建端点传输（`ModelConfigStore.reviewTransport`）；不是自建 model ⇒ null。 */
+export function customReviewTransport(model: string): { baseUrl: string; authToken: string; maxContextTokens?: number } | null {
+  return current.reviewTransport(model);
+}
+
 /** 2026-10-25 · 平台额度下 Codex 席位的 provider 覆盖（argv）与 key（seatSecrets）；codex-session spawn 时并入。其余 ⇒ 空。 */
 export function platformCodexTransport(model: string): { args: string[]; secrets: Record<string, string> | null } {
   return current.codexTransport(model);
 }
 
-/** 2026-10-25 · 平台额度下每个席位要指名放行的 secrets（key 的 env）；两种席位 spawn 时与租户绑定的 seatSecrets 合并。其余 ⇒ null。 */
+/** 2026-10-25 · 平台额度下每个席位要指名放行的 secrets（key 的 env）；Claude、Codex、Gemini 三种席位 spawn 时与租户绑定的 seatSecrets 合并。其余 ⇒ null。 */
 export function platformSeatSecrets(model: string): Record<string, string> | null {
   return current.seatSecrets(model);
 }

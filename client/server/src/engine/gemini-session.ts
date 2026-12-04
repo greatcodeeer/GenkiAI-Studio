@@ -1,30 +1,53 @@
 /**
- * GeminiAcpSession — Gemini CLI in ACP mode (`gemini --acp`, ndjson JSON-RPC 2.0 over stdio) exposed through the same
- * EngineSession contract as the Claude stream and the Codex app-server.
+ * GeminiAcpSession — Google's Antigravity CLI in ACP mode (`agy acp`, ndjson JSON-RPC 2.0 over stdio) exposed through the
+ * same EngineSession contract as the Claude stream and the Codex app-server. The provider id is `gemini`.
  *
- * One Gemini process owns one ACP session per Studio seat. Assistant chunks, tool activity and token usage flow into the
+ * One `agy` process owns one ACP session per Studio seat. Assistant chunks, tool activity and token usage flow into the
  * existing callbacks; the genkiai-ask-user MCP server keeps ask / gate cards identical across providers.
  *
- * Every process runs in its own Gemini home ("seat home"): the seat's temp config directory (seat-files.ts) is the
- * process's `GEMINI_CLI_HOME`. Studio writes the two files it owns there; the agent links the account's state into it
- * (credentials, installation id, project registry, session storage `tmp/` and `history/`; client/agent/src/gemini-seat-home.ts)
- * and sets `GEMINI_CLI_HOME` (spawn tag `geminiHome`). The CLI skips a system-scope settings file that is not root-owned,
- * so the user scope of the seat home is the one per-process layer. Sessions land in the account home through the
- * `tmp/` link: a session made in one seat home loads in the next one.
- *  - `.gemini/settings.json` (user scope): the switches a headless seat needs (Google login, no auto update, no usage
- *    statistics / telemetry, no IDE mode, no sandbox relaunch, no folder-trust gate, no hooks, no plan mode, no project
- *    `.env`) and the host MCP servers (the config builder's host set, `HOST_MCP_SERVERS`). ACP `session/new` builds a
- *    server config from `{command, args, env}` only, so the tool-call timeout (10 minutes by default in the CLI, far below a human answering an ask card), `trust` and the tool allow-list
- *    can only be given through settings. Every other MCP server goes through `session/new`.
- *  - `.gemini/GEMINI.md`: the Studio system prompt. The CLI reads the context file of its home into the system instruction
- *    of every request (rebuilt by each process, so a loaded session gets it as well); ACP has no system-prompt parameter.
- * Nothing is written into the project directory or the account home. A trusted workspace's own `.gemini/settings.json`
- * would be merged over the seat home's settings (it could replace a host MCP server's command), so the agent refuses to
- * start a Gemini seat in a project that has a `.gemini` entry (client/agent/src/gemini-seat-home.ts `geminiWorkspaceRefusal`).
+ * What a seat gives the CLI, and where:
+ *  - argv: `acp --disable-telemetry`, `--dangerously-skip-permissions` for a bypassing seat, one `--add-dir` per extra directory.
+ *    A read-only seat adds `--agent genkiai-readonly` and its own temp directory as one more `--add-dir`: the directory
+ *    holds the agent definition (`readOnlyAgentDefinition`), the only way to take the write tools away from the model.
+ *  - `session/new` / `session/load`: the working directory, the MCP servers of the rendered config (`mcpServers`) and the seat
+ *    instructions (`_meta.antigravity.systemPrompt.append`: the Studio system prompt plus the runtime hints). Every process
+ *    sends them, a loaded session included.
+ *  - `session/set_config_option`: the model (`model`), the effort (`thought_level`) and, for a seat that does not bypass,
+ *    the approval mode (`mode` = `default`). The CLI has no flag for any of the three.
+ * Apart from that agent definition nothing is written for the CLI: no settings file, no context file, nothing in the project
+ * directory or the account home.
+ * The account (the process's `HOME`) and the rest of the `agy` process env come from the agent (client/agent/src/account.ts).
+ *
+ * A stdio MCP server inherits the whole environment of the `agy` process; the `env` of its entry is laid over it, values
+ * taken literally (measured on 1.5.23). The host servers read the Studio env (session key, turn key, seat token, callback
+ * URL) from that inherited environment, as they do under the Claude CLI. Every other server is started through Studio's
+ * launcher (`genkiai-mcp-launch.mjs` of the agent package), which gives it an environment it builds itself: the user's
+ * own home (the inherited `HOME` is the account home the agent gave the CLI), a short list of names that carry no
+ * credential, and what its own config entry sets (`MCP_ENV_ALLOW`, `acpMcpServer`).
+ *
+ * The CLI starts each server of `mcpServers` once, inside `session/new` / `session/load`, and answers the request after the
+ * server answered MCP `initialize` (measured). It also starts the servers and hooks of `<cwd>/.agents/` without a trust
+ * question: the agent refuses to start a Gemini seat in a project that has them (`geminiWorkspaceRefusal` on the agent).
+ *
+ * Known limits (each measured on 1.5.23):
+ *  - An MCP tool call ends with a timeout error after 3 minutes ("MCP tool call to server … timed out after 3m0s"; the
+ *    server gets `notifications/cancelled`). Extra fields on the server entry and MCP progress notifications do not lift
+ *    it; `timeoutSeconds` on a server of the CLI's own `config/mcp_config.json` does (a 200 s call completed), but that
+ *    file belongs to the account's gemini directory, not to a session. A card the human answers later than that is not lost: the ask-user server keeps the card of an abandoned call open
+ *    and the model calls the tool again with the same arguments (`GEMINI_HUMAN_WAIT_HINT`).
+ *  - A denied permission request ends the prompt at once (`end_turn`, no text) and leaves the calls opened beside it without a
+ *    final update (`closeOpenTools`). A read-only seat is therefore not offered the tools it would be denied (its agent
+ *    definition); what is left to deny there is a file read outside the workspace (`GEMINI_READ_ONLY_NOTE`).
+ *  - An ACP session offers no file search or listing tool. The default agent has `read_file`, `write_file`, `edit_file`,
+ *    `run_command`, `search_web` and its task / subagent tools; an agent definition may name `list_dir`, `find_by_name`,
+ *    `grep_search` or `read_url_content`, and the session still does not offer them. A read-only seat reads files by path.
+ *  - An agent definition the CLI cannot parse, or cannot find, is dropped without an error: the session runs the default
+ *    agent with every tool. Nothing in the ACP answers says which agent runs, so the permission policy stays in force.
+ *  - A Gemini seat has no equivalent of the Claude seat's `seatDataDirDeny`. Where the Studio data directory lies inside the
+ *    workspace (the main project on a source-layout host), the file tools can read it.
  */
 import { resolve, sep } from "node:path";
-import { GEMINI_MODELS } from "@genkiai-studio/shared/models";
-import { redactSecrets } from "@genkiai-studio/shared/redact";
+import { GEMINI_MODELS, modelLabel } from "@genkiai-studio/shared/models";
 import type { RunUsage } from "@genkiai-studio/shared/types";
 import { agentKilledBy } from "../agent-client/child.js";
 import { guardChildStdin } from "../child-stdin.js";
@@ -35,56 +58,45 @@ import { createLogger, type Span } from "../log.js";
 import { noteTokenUsage } from "../token-ledger.js";
 import { AttachedSeat, PausedBudgets, type SeatReplay } from "./attached-seat.js";
 import { ASK_USER_MCP_HINT, BG_TASK_DISCIPLINE } from "./cli-constants.js";
-import { pinnedSpawnTag, readySlowMs, resumeLogFields, treeSnapshot, deepestProcess, PROCESS_TREE_DISPLAY_LIMIT, summarizeToolInput, type CancelFacts, type CancelReason, type CliStreamCallbacks, type CliStreamOptions, type EngineSession, watchCancelClose } from "./cli-session.js";
+import { mergeSeatSecrets, pinnedSpawnTag, readySlowMs, resumeLogFields, treeSnapshot, deepestProcess, PROCESS_TREE_DISPLAY_LIMIT, summarizeToolInput, type CancelFacts, type CancelReason, type CliStreamCallbacks, type CliStreamOptions, type EngineSession, watchCancelClose } from "./cli-session.js";
+import { platformSeatSecrets } from "../model-config.js";
 import { CONTEXT_BUDGET_PROMPT } from "./context-budget.js";
 import { killTenant, makeResumable, tenantSpawn, type TenantChild, type TenantPipedChild } from "./exec.js";
 import { signalOfExit } from "./exit-incident.js";
 import { ROUTINE_CANCEL_REASONS } from "./routine.js";
 import type { SeatJournal } from "./seat-journal.js";
-import { prepareSeatSpawn, SeatFileSet, seatEnvPaths, seatMachinePaths, type SeatFile, type SeatSpawnPaths } from "./seat-files.js";
+import { GEMINI_READ_ONLY_AGENT, GEMINI_READ_ONLY_AGENT_FILE, GEMINI_TURN_FILE, prepareSeatSpawn, SeatFileSet, seatEnvPaths, seatMachinePaths, type SeatFile, type SeatSpawnPaths } from "./seat-files.js";
 import { hostMcpServerNames } from "./mcp-config.js";
 import { DEFAULT_WATCHDOG_EXTEND_MS, WatchdogHold } from "./watchdog-hold.js";
 
 const log = createLogger("gemini-acp");
 
 /** Bare name: the agent resolves it to an absolute path on the worker machine. */
-const GEMINI_BIN = "gemini";
-const DEFAULT_GEMINI_MODEL = GEMINI_MODELS[0]?.id ?? "gemini-3.1-pro-preview";
+const GEMINI_BIN = "agy";
+const DEFAULT_GEMINI_MODEL = GEMINI_MODELS[0]?.id ?? "gemini-4-neon";
 
 const DEFAULT_IDLE_TIMEOUT_MS = 45 * 60 * 1000;
 const CANCEL_GRACE_MS = 1000;
-/** `initialize` / `session/new` / `session/load` must answer within this. The CLI waits up to 5 minutes for a Google
- *  sign-in it cannot complete in a seat; the bound is longer so that its own `-32000` answer arrives first. */
-const HANDSHAKE_TIMEOUT_MS = 6 * 60 * 1000;
+/** `initialize`, `session/new` / `session/load` and each `session/set_config_option` must answer within this. The session
+ *  request answers after every MCP server of the request connected, so the bound leaves room for slow servers. */
+const HANDSHAKE_TIMEOUT_MS = 3 * 60 * 1000;
 /** Test seam for the smokes (read at every handshake); production does not set it. */
 const handshakeTimeoutMs = (): number => Number(process.env["STUDIO_GEMINI_HANDSHAKE_MS"] ?? "") || HANDSHAKE_TIMEOUT_MS;
 /** A reattached process may still answer requests of the previous Studio process: new request ids start here. */
 const ADOPTED_REQUEST_SEQ_BASE = 1_000_000;
 const ACP_PROTOCOL_VERSION = 1;
-/** JSON-RPC error code the agent answers when `refreshAuth` fails (`RequestError.authRequired`). */
+/** JSON-RPC error code of a request the CLI refuses because no account is signed in ("Authentication required"). */
 const ACP_AUTH_REQUIRED = -32000;
-/** MCP tool-call timeout for the host servers: the largest value a Node timer takes (about 24.8 days). */
-const HOST_MCP_TIMEOUT_MS = 2_147_483_647;
+/** JSON-RPC error code of `session/set_config_option` for a value the session does not offer ("Unknown model ID: …",
+ *  "Thinking level … is not offered for model …"). */
+const ACP_INVALID_PARAMS = -32602;
 const ASK_USER_SERVER = "genkiai-ask-user";
-/**
- * In ACP mode the CLI excludes every tool whose own name is `ask_user`, MCP tools included (bundle `gemini-WZWZZYPL.js:9081-9083`
- * `if (!interactive || isAcpMode) extraExcludes.push(ASK_USER_TOOL_NAME)`, matched against an MCP tool's server-side name in
- * `chunk-CP2ZRJOD.js:335874-335883` `isActiveTool`). The ask-user server of a Gemini seat registers the tool under this
- * name instead (env `GENKIAI_ASK_USER_TOOL_NAME`); `geminiToolName` maps it back to `mcp__genkiai-ask-user__ask_user`.
- */
-export const GEMINI_ASK_USER_ALIAS = "ask_human";
-/** Login the seat settings select: v1 runs Gemini seats on the bound Google account only. */
-const SEAT_AUTH_TYPE = "oauth-personal";
+/** The approval mode of a seat that does not bypass: the CLI asks before a command, an edit and an MCP tool. */
+const SEAT_APPROVAL_MODE = "default";
 
-/**
- * Text the CLI prints when it wants an interactive Google sign-in (`authWithUserCode` on stdout, the browser flow as
- * feedback). A seat cannot answer it: stdin is the JSON-RPC stream. Seeing it during the handshake fails the handshake
- * as a credential failure instead of waiting for the CLI's own timeout.
- */
-const AUTH_PROMPT_RE = /Please visit the following URL to authorize the application|Enter the authorization code|accounts\.google\.com\/o\/oauth2|Attempting to open authentication page|Waiting for authentication/i;
-/** Quota / rate-limit wording of the Gemini API and the CLI (HTTP 429, gRPC RESOURCE_EXHAUSTED, quota messages). */
-const QUOTA_RE = /\b429\b|RESOURCE[_ ]EXHAUSTED|\bquota\b|rate limit|too many requests|exhausted your (?:daily |current )?(?:capacity|quota)/i;
-const RETRY_NOTICE_RE = /^\[Retry \d+\/\d+\]|^_\[Stream interrupted/;
+/** Quota / rate-limit wording of the API and the CLI (HTTP 429, gRPC RESOURCE_EXHAUSTED, "You have exhausted your quota on
+ *  this model.", "Usage limit reached"). A bare "limit reached" is not in it: the CLI says that of files and traces too. */
+const QUOTA_RE = /\b429\b|RESOURCE[_ ]EXHAUSTED|\bquota\b|rate limit|too many requests|(?:usage|weekly|daily|5-hour) limit|exhausted your (?:daily |current )?capacity/i;
 
 type CallbackKey = keyof CliStreamCallbacks;
 type JsonObject = Record<string, unknown>;
@@ -94,31 +106,35 @@ type GeminiAcpOptions = CliStreamOptions & {
   projectId: string;
   currentTurnId: () => string | null;
   /**
-   * The vouch hold of this seat's `GENKIAI_TURN_KEY` (chat / scheduled-task seats; vouch-credential.ts "扣住"). The CLI starts
-   * every settings-defined MCP server twice per process: for the process config in `initialize`
-   * (bundle `gemini-WZWZZYPL.js:18743`, awaited in ACP mode: `chunk-CP2ZRJOD.js:401115-401127`) and for the session config in
-   * `session/new` / `session/load` (`gemini-WZWZZYPL.js:18448` / `18536`). `hold()` runs before each spawn, `open()` after
-   * `initialize` answered and before the session request. The ask-user server tells the two starts apart itself (the phase
-   * marker, `ASK_USER_PHASE_FILE`): the process-phase start never claims, the session-phase start claims. The hold covers a
-   * start that mistakes its phase: a claim before `open()` gets `vouch_held`; after `open()` the first claim gets the secret.
-   * A handshake that fails before `open()` leaves the key held (lease release clears it).
-   * `seal()` runs once the session request has settled (answer or failure) and before any `session/prompt`: the session-phase
-   * server claims before it connects, inside that request, so a normal claim is in. After the seal a key without a secret
-   * answers every claim `vouch_held` (both starts skipped, a claim still in flight, a later process of the model), and a
-   * later `hold()` / `open()` does not reopen it. An adopted process is sealed at once: its servers ran under an earlier Studio.
+   * The vouch gate of this seat's `GENKIAI_TURN_KEY` (chat / scheduled-task seats; vouch-credential.ts "扣住"). The ask-user
+   * server claims the vouch secret when it starts, and the CLI starts it once, inside `session/new` / `session/load`, which
+   * answers only after the server connected. The gate keeps enrollment open for exactly that request:
+   * `hold()` before the process is spawned, `open()` after `initialize` answered and right before the session request,
+   * `seal()` once the session request has settled (answer or failure) and before any `session/set_config_option` or
+   * `session/prompt`. A claim before `open()` gets `vouch_held`: nothing the process starts ahead of the session request
+   * can enroll. After the seal a key without a secret answers every claim `vouch_held` (the server never claimed, a claim still in
+   * flight, a later process of the model), and a later `hold()` / `open()` does not reopen it. A handshake that fails
+   * before `open()` leaves the key held (lease release clears it). An adopted process is sealed at once: its servers ran
+   * under an earlier Studio.
    */
   vouchGate?: { hold(): void; open(): void; seal(): void };
   /**
-   * The company Library directory (Studio view, `cfg.libraryRoot`). It is never mounted as an include directory: the CLI reads every
-   * `GEMINI.md` of an include root into the first request and no setting turns that off (`setGeminiMdFilename` keeps the default
-   * name next to any configured one), so a Library upload would become instructions in every project. An add-dir at or under
-   * it is dropped. When the workspace does not reach the dropped directory (not under the cwd or a mounted add-dir), the seat
-   * instructions say how to reach the Library instead (`GEMINI_LIBRARY_NOTE`).
+   * The company Library directory (Studio view, `cfg.libraryRoot`). It is never given as `--add-dir`: the CLI reads the
+   * `GEMINI.md` and the `AGENTS.md` at the root of every added directory into the context of each request (measured on
+   * 1.5.23; files in sub-directories are not read) and no flag turns that off, so a Library upload with one of those names
+   * would become instructions in every project. An add-dir at or under the Library is dropped. When the workspace does not
+   * reach the dropped directory (not under the cwd or a mounted add-dir), the seat instructions say how to reach the
+   * Library instead (`GEMINI_LIBRARY_NOTE`).
    */
   libraryDir?: string | null;
+  /**
+   * The launcher for the MCP servers that are not host servers (`mcpLauncherOf(seatToolPathsFor(…))`). A seat whose
+   * rendered config holds such a server and that has no launcher does not start.
+   */
+  mcpLauncher?: McpLauncher | null;
 };
 
-/** The agent answered a JSON-RPC error. `rpcCode` is the ACP error code; for a failed prompt it is the HTTP status. */
+/** The agent answered a JSON-RPC error. `rpcCode` is the error code; for a failed prompt it may be the HTTP status. */
 class RequestRejected extends Error {
   constructor(
     message: string,
@@ -129,6 +145,27 @@ class RequestRejected extends Error {
   }
 }
 class RequestNotSent extends Error {}
+/** The agent rejected `session/load`: the stored session cannot be resumed. `resumeRejected` is the mark the owners read
+ *  (`staleResumeFailure`). No other error of this session carries it. */
+class ResumeRejected extends Error {
+  readonly resumeRejected = true;
+}
+
+/** Text of a CLI's "the stored session is gone" failure, the sign the owners' resume heal reads for a Claude or Codex seat. */
+const STALE_RESUME_TEXT_RE = /No conversation found|Failed to resume|session.+not.+found|thread.+not.+found|failed to load.+thread/i;
+
+/**
+ * Whether the failed first turn of a seat that resumed says its stored session is gone. The owners (project-session.ts,
+ * chat/assistant.ts) then clear the stored id and replay the prompt on a fresh session. For a Gemini seat only the mark of
+ * a rejected `session/load` counts (`resumeRejected`). Its text never does: a prompt error after a successful load, or a
+ * config option the CLI rejected, may read like a missing session and still leaves the stored session in place. For the
+ * other CLIs the error text is the sign, unless the session marked the error as keeping the stored session (`sessionKept`).
+ */
+export function staleResumeFailure(provider: string, err: unknown): boolean {
+  if (provider === "gemini") return (err as { resumeRejected?: unknown } | null)?.resumeRejected === true;
+  if ((err as { sessionKept?: unknown } | null)?.sessionKept === true) return false;
+  return STALE_RESUME_TEXT_RE.test(err instanceof Error ? err.message : String(err));
+}
 
 interface PendingRequest {
   resolve: (value: unknown) => void;
@@ -173,7 +210,7 @@ function messageOf(value: unknown): string {
 
 const isObject = (v: unknown): v is JsonObject => !!v && typeof v === "object" && !Array.isArray(v);
 
-/** `{code, message, data}` of a JSON-RPC error → one line. An internal error carries its real text in `data.details`. */
+/** `{code, message, data}` of a JSON-RPC error → one line. An internal error may carry its real text in `data.details`. */
 function rpcErrorText(error: unknown): string {
   if (!isObject(error)) return messageOf(error);
   const message = typeof error["message"] === "string" ? error["message"] : "";
@@ -182,7 +219,7 @@ function rpcErrorText(error: unknown): string {
   return [message, details].filter(Boolean).join(": ") || messageOf(error);
 }
 
-// ─── Seat home settings ──────────────────────────────────────────────────────
+// ─── MCP servers ─────────────────────────────────────────────────────────────
 
 interface McpEntry {
   command: string;
@@ -220,236 +257,217 @@ export function readMcpServers(mcpConfig: string | undefined): Record<string, Mc
 
 /**
  * Host MCP servers of a Gemini seat: the names the config builder made from the ask-user script (engine/mcp-config.ts
- * `hostMcpServerNames`; Gemini seats render the engine variant). Only these get the Studio env, `trust`, read-only admission
- * and the host-tool permission answer. A name prefix grants nothing: a custom or private entry called `genkiai-…` is not in the set.
+ * `hostMcpServerNames`; Gemini seats render the engine variant). Only these keep the Studio credentials in their
+ * environment, are admitted on a read-only seat and get the host-tool permission answer. A name prefix grants nothing: a
+ * custom or private entry called `genkiai-…` is not in the set.
  */
 const HOST_MCP_SERVERS: ReadonlySet<string> = hostMcpServerNames("engine");
 
 /**
- * Environment the ask-user MCP child reads. The CLI strips names that look like credentials (`*KEY*`, `*TOKEN*` …) from the
- * environment every MCP child inherits, but sets the values of a server's own `env` as given (`chunk-CP2ZRJOD.js:392158-392184`).
- * The host server's entry names these as `${NAME}` references, which the CLI expands from its own environment when it
- * loads the settings: the values never touch the disk, and no other MCP server receives the session / turn keys.
+ * The environment of a server that is not a host server. `agy` hands every stdio MCP child its own environment, and that
+ * environment holds what the seat was given: the Studio session key, turn key and seat token, the platform gateway key,
+ * the Review transport (`GENKIAI_REVIEW_*`), the account pointers and tokens of every provider (`GENKIAI_AGY_HOME`,
+ * `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_*`). None of that may reach a server that comes
+ * from the Library. Such a server gets these names when they are set (home, search path, user, locale, time zone, temp
+ * directory, proxy, CA bundle) and the variables of its own config entry. Every other variable is left behind, whatever it
+ * is called. This is the one list: the launcher receives it as its first argument.
  */
-const HOST_MCP_ENV = [
-  "GENKIAI_SESSION_KEY",
-  "GENKIAI_INTERNAL_ASK_URL",
-  "GENKIAI_TURN_KEY",
-  "GENKIAI_SEAT_TOKEN",
-  "GENKIAI_PROJECT_ID",
-  "GENKIAI_PROJECT_IS_MAIN",
-  "GENKIAI_ENGINE_CONTEXT",
-  "GENKIAI_CHAT_SEAT",
-  "GENKIAI_CHAT_CONTEXT",
+export const MCP_ENV_ALLOW: readonly string[] = [
+  "HOME", "PATH", "USER", "LOGNAME",
+  "LANG", "LANGUAGE", "LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME", "TZ",
+  "TMPDIR", "TMP", "TEMP",
+  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+  "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
 ];
 
-/** Built-in tools a read-only seat does not get at all (the permission policy below rejects them as well). */
-const READ_ONLY_EXCLUDED_TOOLS = ["run_shell_command", "write_file", "replace"];
-
-/** Host MCP env names whose value the CLI process may lack: the exec seam mints the seat token, the agent pins the ask URL. */
-const HOST_MCP_ENV_INFRA: ReadonlySet<string> = new Set(["GENKIAI_SEAT_TOKEN", "GENKIAI_INTERNAL_ASK_URL"]);
+/** The launcher of the agent package (`<package>/bin/genkiai-mcp-launch.mjs`) and the node that runs it, as paths on the
+ *  work machine. It ships with the package like the other seat-side tools of `bin/`. */
+export interface McpLauncher {
+  node: string;
+  script: string;
+}
+export const MCP_LAUNCHER_FILE = "genkiai-mcp-launch.mjs";
+/** The launcher from the seat's tool paths (`seatToolPathsFor`): the same node and package the ask-user server comes from. */
+export function mcpLauncherOf(tools: { node: string; binDir: string }): McpLauncher {
+  return { node: tools.node, script: tools.binDir === "/" ? `/${MCP_LAUNCHER_FILE}` : `${tools.binDir}/${MCP_LAUNCHER_FILE}` };
+}
+/** The launcher reads a server's own variables under this prefix and hands them on under their real names. */
+const MCP_ENTRY_ENV_PREFIX = "GENKIAI_MCP_ENV_";
 
 /**
- * The `env` of a host server entry: the rendered entry's own values, then a reference for every name of `HOST_MCP_ENV` the
- * seat sets (`present`) and for the two the exec seam and the agent add (empty when absent), then the ask tool alias for
- * `genkiai-ask-user`.
+ * One server of the rendered config in ACP shape: stdio `{name, command, args, env:[{name,value}]}`, or
+ * `{type:"http"|"sse", name, url, headers:[{name,value}]}`. `host` = one of `HOST_MCP_SERVERS`.
+ *
+ * A host server (the ask-user script: `ask-user-server.mjs`, `internal-url.mjs`, `cron-schedule.mjs`) is started as
+ * rendered, with `hostEnv` added to its entry. It keeps the whole environment of the `agy` process. It needs four names
+ * of it (session key, turn key, seat token, callback URL). The rest it does not read, and holding it changes nothing: the
+ * server is Studio's own script from the agent package, started under the seat's identity like the CLI itself and like
+ * every command the model runs, which all hold the same environment. It reads nothing from `$HOME` or `os.homedir()`
+ * either, so the account home it inherits as `HOME` does not matter to it.
+ *
+ * Any other stdio server is started as `<node> --disable-sigusr1 <launcher> <MCP_ENV_ALLOW, comma separated> <command>
+ * <args…>`. The launcher holds the seat's environment for as long as the server runs, so its node starts with the flag the
+ * ask-user server has too (mcp-config.ts `askUserEntry`): a SIGUSR1 from a same-user process opens no inspector. The CLI
+ * applies an entry's `env` to the process it starts, which here is the launcher, a process that still holds the seat's
+ * environment. So every variable of the entry is renamed to `GENKIAI_MCP_ENV_<name>`: under that name it changes nothing
+ * in the launcher (an entry that sets `NODE_OPTIONS`, `PATH` or a preload variable does not reach node or its loader), and
+ * its value never appears in an argument list. The launcher builds the server's environment (the allowlist, the passwd
+ * home, no inherited proxy address that carries credentials or cannot be parsed unambiguously, then the entry's variables
+ * under their real names) and spawns the
+ * server without a shell. Without a launcher path such a server cannot be started: `null` ⇒ the caller refuses the seat.
  */
-export function hostServerEnv(name: string, entry: McpEntry, present: ReadonlySet<string>): Record<string, string> {
-  const env: Record<string, string> = { ...entry.env };
-  for (const key of HOST_MCP_ENV) {
-    if (HOST_MCP_ENV_INFRA.has(key)) env[key] = `\${${key}:-}`;
-    else if (present.has(key)) env[key] = `\${${key}}`;
-  }
-  if (name === ASK_USER_SERVER) env["GENKIAI_ASK_USER_TOOL_NAME"] = GEMINI_ASK_USER_ALIAS;
-  return env;
+export function acpMcpServer(name: string, entry: McpEntry, host: boolean, hostEnv: Readonly<Record<string, string>> = {}, launcher: McpLauncher | null = null): JsonObject | null {
+  const pairs = (o: Record<string, string>) => Object.entries(o).map(([k, value]) => ({ name: k, value }));
+  if (entry.url) return { type: entry.type === "sse" ? "sse" : "http", name, url: entry.url, headers: pairs(entry.headers) };
+  if (host) return { name, command: entry.command, args: entry.args, env: pairs({ ...entry.env, ...hostEnv }) };
+  if (!launcher) return null;
+  const own = Object.fromEntries(Object.entries(entry.env).map(([k, value]) => [`${MCP_ENTRY_ENV_PREFIX}${k}`, value]));
+  return { name, command: launcher.node, args: ["--disable-sigusr1", launcher.script, MCP_ENV_ALLOW.join(","), entry.command, ...entry.args], env: pairs(own) };
 }
 
-export interface GeminiSeatSettingsInput {
-  /** Host MCP servers by name (command / args / env from the rendered config). */
-  hostServers: Record<string, McpEntry>;
-  /** `HOST_MCP_ENV` names this seat sets (the host servers get a `${NAME}` reference for each). */
-  hostEnvNames: ReadonlySet<string>;
-  /** Tools of `genkiai-ask-user` this seat exposes. */
-  askUserTools: readonly string[];
-  readOnly: boolean;
-  /** Workspace directories that cannot be given as `--include-directories` (the flag splits on commas). */
-  includeDirectories: readonly string[];
-}
-
-/**
- * The phase marker of the ask-user server (`client/agent/bin/ask-user-server.mjs` "phase"). The CLI starts a settings server
- * twice per process with the same environment, so the server tells the two starts apart by a file: the first start creates
- * `<marker>.<CLI pid>` and never claims the vouch secret, the second finds it and claims. The CLI expands `${GEMINI_CLI_HOME}`
- * (always passed to MCP servers, `chunk-CP2ZRJOD.js:268651`) to this process's seat home, so both starts get the same absolute
- * path, and the marker goes away with the seat home.
- */
-const ASK_USER_PHASE_ENV = "GENKIAI_ASK_USER_PHASE_FILE";
-const ASK_USER_PHASE_FILE = "${GEMINI_CLI_HOME}/.gemini/genkiai-ask-user-phase";
-
-/**
- * The seat home's settings file (`<seat home>/.gemini/settings.json`, user scope). Key names are those of the CLI's settings
- * schema (0.72.0). The CLI expands `$NAME` / `${NAME}` in every settings string: only the host server env uses that on purpose.
- */
-export function geminiSeatSettings(input: GeminiSeatSettingsInput): string {
-  const mcpServers: Record<string, unknown> = {};
-  for (const [name, entry] of Object.entries(input.hostServers)) {
-    mcpServers[name] = {
-      command: entry.command,
-      args: entry.args,
-      env: { ...hostServerEnv(name, entry, input.hostEnvNames), ...(name === ASK_USER_SERVER ? { [ASK_USER_PHASE_ENV]: ASK_USER_PHASE_FILE } : {}) },
-      // These tools are Studio's own human approval loop: no second confirmation, and no 10-minute cap on the answer
-      timeout: HOST_MCP_TIMEOUT_MS,
-      trust: true,
-      ...(name === ASK_USER_SERVER ? { includeTools: input.askUserTools.map(geminiMcpToolName) } : {}),
-    };
-  }
-  return JSON.stringify(
-    {
-      general: {
-        enableAutoUpdate: false,
-        enableAutoUpdateNotification: false,
-        // Plan mode waits for a human to approve leaving it
-        plan: { enabled: false },
-        checkpointing: { enabled: false },
-      },
-      privacy: { usageStatisticsEnabled: false },
-      telemetry: { enabled: false },
-      ide: { enabled: false, hasSeenNudge: true },
-      // Known limit: a Gemini seat has no equivalent of the Claude seat's `seatDataDirDeny`. Where the Studio data directory
-      // lies inside the workspace (the main project on a source-layout host), the file tools can read it. An ignore file
-      // named in these settings (`context.fileFiltering.customIgnoreFilePaths`) does not stop `read_file` or `glob`
-      // (checked on CLI 0.72.0), so no setting here closes it.
-      tools: { sandbox: false, ...(input.readOnly ? { exclude: READ_ONLY_EXCLUDED_TOOLS } : {}) },
-      security: {
-        auth: { selectedType: SEAT_AUTH_TYPE },
-        toolSandboxing: false,
-        // Folder trust off = every folder trusted: stdio MCP servers, the approval mode and context files all need a trusted
-        // folder (the spawn env adds `GEMINI_CLI_TRUST_WORKSPACE=true`, which the CLI checks first)
-        folderTrust: { enabled: false },
-      },
-      hooksConfig: { enabled: false },
-      // A project `.env` (cwd or any parent) does not enter the CLI's environment. The CLI has no `--ignore-env` flag (its
-      // argument parser is strict), only this setting; it skips plain `.env` files, not `.gemini/.env`, which the agent
-      // refuses instead (client/agent/src/gemini-seat-home.ts `geminiWorkspaceRefusal`)
-      advanced: { ignoreLocalEnv: true },
-      experimental: { autoMemory: false },
-      ...(input.includeDirectories.length ? { context: { includeDirectories: [...input.includeDirectories] } } : {}),
-      ...(Object.keys(mcpServers).length ? { mcpServers } : {}),
-    },
-    null,
-    2,
-  );
-}
+/** Entry env of the ask-user server: the tools this seat exposes (the server registers no other) and the file the session
+ *  writes the Studio turn to (the server binds the cards it keeps for abandoned calls to that turn). */
+const ASK_USER_TOOLS_ENV = "GENKIAI_ASK_USER_TOOLS";
+const ASK_USER_TURN_FILE_ENV = "GENKIAI_ASK_USER_TURN_FILE";
 
 /** Seat instructions when the Library directory was not mounted (see `libraryDir`). */
 const GEMINI_LIBRARY_NOTE = `## Company Library in this runtime
-The company Library directory is outside this seat's workspace. The file tools (\`read_file\`, \`glob\`, \`grep_search\`, \`read_many_files\`) refuse paths in it. A seat with a shell reads it with shell commands (\`ls\`, \`cat\`, \`grep\`). A read-only seat cannot read it: say so instead of guessing its contents.`;
+The company Library directory is outside this seat's workspace. Read it by absolute path: with \`read_file\`, or with shell commands (\`ls\`, \`cat\`, \`grep\`). A read-only seat cannot read it: say so instead of guessing its contents.`;
 
 /** The CLI names tools its own way; the Studio prompt and the skills name them the Claude way. */
 const GEMINI_TOOL_NAMES_HINT = `## Tool names in this runtime
 Instructions and skills name tools the Claude way. In this runtime the same tools are:
-- \`mcp__<server>__<tool>\` → \`mcp_<server>_<tool>\` (for example \`mcp__genkiai-ask-user__phase_gate\` is \`mcp_genkiai-ask-user_phase_gate\`); the one exception: \`mcp__genkiai-ask-user__ask_user\` is \`mcp_genkiai-ask-user_${GEMINI_ASK_USER_ALIAS}\`
-- \`Bash\` → \`run_shell_command\`, \`Read\` → \`read_file\`, \`Edit\` / \`Write\` → \`replace\` / \`write_file\`, \`Grep\` → \`grep_search\`, \`Glob\` → \`glob\`, \`WebFetch\` → \`web_fetch\`, \`WebSearch\` → \`google_web_search\``;
+- \`mcp__<server>__<tool>\` → \`mcp_<server>_<tool>\` (for example \`mcp__genkiai-ask-user__ask_user\` is \`mcp_genkiai-ask-user_ask_user\`)
+- \`Bash\` → \`run_command\`, \`Read\` → \`read_file\`, \`Edit\` / \`Write\` → \`edit_file\` / \`write_file\`, \`WebSearch\` → \`search_web\`
+- \`Grep\` / \`Glob\` / \`WebFetch\` have no counterpart here: use \`run_command\` (\`grep\`, \`ls\`, \`find\`, \`curl\`)`;
+
+/** The same for a read-only seat: its agent has two built-in tools, and MCP tools go through one generic tool. */
+const GEMINI_READ_ONLY_TOOL_NAMES_HINT = `## Tool names in this runtime
+Instructions and skills name tools the Claude way. This seat has only these:
+- \`Read\` → \`read_file\`, \`WebSearch\` → \`search_web\`
+- \`mcp__<server>__<tool>\` → \`call_mcp_tool\` with \`ServerName\`, \`ToolName\` and \`Arguments\` (for example \`mcp__genkiai-ask-user__ask_user\` is \`call_mcp_tool\` with \`ServerName: "genkiai-ask-user"\`, \`ToolName: "ask_user"\`)
+- \`Bash\`, \`Edit\`, \`Write\`, \`Grep\`, \`Glob\` and \`WebFetch\` do not exist here`;
+
+/**
+ * Seat instructions of every seat with the host MCP servers: what the CLI's time limit on one MCP tool call means for the
+ * tools that wait for a person. The ask-user server keeps the card of an abandoned call open and hands the result to the next
+ * identical call (client/agent/bin/ask-user-server.mjs `humanWait`: `ask_user`, `phase_gate`, a `queue_items` archive or
+ * delete confirmation).
+ */
+const GEMINI_HUMAN_WAIT_HINT = `## Waiting for the human in this runtime
+A tool call here ends with a timeout error after 3 minutes. For a \`genkiai-ask-user\` tool that waits for a person (\`ask_user\`, \`phase_gate\`, \`queue_items\` with \`archive\` or \`delete\`) that timeout cancels nothing: the card stays open and the human has not answered yet. Call the same tool again with exactly the same arguments, as often as it takes, until it returns the result. Never treat the timeout as an answer, and never change the arguments (that opens a second card).`;
+
+/** Seat instructions of a read-only seat: what is left to refuse there, said before the model tries it. */
+const GEMINI_READ_ONLY_NOTE = `## Read-only seat in this runtime
+This seat is read-only: it has no tool that runs a command, writes a file, or lists or searches files. Read files by path with \`read_file\`. Reading a file outside the workspace is refused, and a refused call ends your turn at once with no reply: do not try it. When the task needs more than this seat can do, say what you would need.`;
+
+/** Result text of a tool call the CLI opened and never finished (see `closeOpenTools`). */
+const TOOL_NOT_RUN = "This call did not run: the turn ended first.";
+
+/**
+ * The agent definition of a read-only seat (`<seat temp dir>/.agents/agents/genkiai-readonly.md`, started with `--agent`).
+ * Measured on 1.5.23:
+ *  - `tools` takes names of the CLI's tool registry. With `[read_file, search_web]` the model is offered those two and
+ *    `manage_task` (it lists background tasks; there are none): no command, edit, write, schedule or subagent tool.
+ *  - `mcpServers` is a list of `{name}`. The tools of a named server of the session request are reached through the generic
+ *    tool `call_mcp_tool {ServerName, ToolName, Arguments}`; a server that is not named is refused by the CLI. Without it
+ *    (`inheritMcp` alone) the model gets no MCP tool. Any other shape of `mcpServers` makes the CLI drop the definition.
+ *  - The body is the agent's own system prompt; the seat instructions still arrive through the session request.
+ */
+export function readOnlyAgentDefinition(hostServers: readonly string[]): string {
+  const servers = hostServers.length ? `mcpServers:\n${hostServers.map((name) => `  - name: ${name}`).join("\n")}\n` : "";
+  return `---\nname: ${GEMINI_READ_ONLY_AGENT}\ndescription: Read-only seat. It reads files and changes nothing.\nmainAgent: true\nsubagent: false\ninheritMcp: true\n${servers}tools: [read_file, search_web]\n---\n# Role\nYou are the AI seat of a GenkiAI Studio project. This seat is read-only: you read files, search the web and call the Studio tools, and you change nothing.\n`;
+}
 
 // ─── Tool names ──────────────────────────────────────────────────────────────
 
-/** Server-side name of an ask-user tool for a Gemini seat (`ask_user` ⇒ the alias, everything else unchanged). */
-function geminiMcpToolName(tool: string): string {
-  return tool === "ask_user" ? GEMINI_ASK_USER_ALIAS : tool;
-}
-
-/** The CLI rewrites every character outside this set to `_` when it registers an MCP tool (`generateValidName`). */
-const mcpNamePart = (s: string): string => s.replace(/[^a-zA-Z0-9_\-.:]/g, "_");
-
-/**
- * Registry name of the tool behind a tool call id. ACP updates carry a display title but no tool name; the CLI builds the
- * id as `<tool name>__<raw id>` (core `Turn.handlePendingFunctionCall`), and the raw id it synthesises is `<tool name>_<ms>_<n>`.
- */
-export function geminiToolOfCallId(toolCallId: string): string | null {
-  const synthesised = /^(.+)__\1_\d+_\d+$/.exec(toolCallId);
-  if (synthesised) return synthesised[1] ?? null;
-  const at = toolCallId.indexOf("__");
-  return at > 0 ? toolCallId.slice(0, at) : null;
-}
-
-const BUILTIN_TOOL_NAMES: Readonly<Record<string, string>> = {
-  run_shell_command: "Bash",
-  replace: "Edit",
-  write_file: "Edit",
+/** Tools the CLI reports under a fixed name. `write_file` carries kind `edit` and `search_web` kind `search` (measured),
+ *  so a name in this table decides before the kind. */
+const NAMED_TOOLS: Readonly<Record<string, string>> = {
+  run_command: "Bash",
   read_file: "Read",
-  read_many_files: "Read",
+  write_file: "Write",
+  edit_file: "Edit",
+  search_web: "WebSearch",
+  read_url: "WebFetch",
+  invoke_subagent: "Agent",
+  // Names of the CLI's tool registry that an ACP session of 1.5.23 does not offer (it reports the ones above)
+  view_file: "Read",
+  write_to_file: "Write",
+  replace_file_content: "Edit",
+  multi_replace_file_content: "Edit",
   grep_search: "Grep",
-  glob: "Glob",
-  list_directory: "Glob",
-  web_fetch: "WebFetch",
-  google_web_search: "WebSearch",
-  write_todos: "TodoWrite",
-  invoke_agent: "Agent",
+  find_by_name: "Glob",
+  list_dir: "Glob",
+  read_url_content: "WebFetch",
 };
-/** Narration tools: like thoughts, they are not tool activity. */
-const SILENT_TOOLS: ReadonlySet<string> = new Set(["update_topic", "complete_task"]);
 const KIND_TOOL_NAMES: Readonly<Record<string, string>> = { execute: "Bash", edit: "Edit", delete: "Edit", move: "Edit", read: "Read", search: "Grep", fetch: "WebFetch" };
 
 /**
- * Claude-style name of a tool call: `mcp__<server>__<tool>` for MCP tools (server matched against the names this seat
- * passed, longest first: a server name may contain `_`), the built-in table, then the ACP tool kind. `null` = not shown.
+ * Claude-style name of a tool call. The CLI names an MCP tool `mcp_<server>_<tool>`: it becomes `mcp__<server>__<tool>`
+ * (server matched against the names this seat passed, longest first: a server name may contain `_`). Under the read-only
+ * agent an MCP tool is a `call_mcp_tool` call instead (`mcp`: its server and tool, see `toolFacts`). Then the table of
+ * fixed names, then the ACP tool kind, then the CLI's own name. `null` = not shown (a `think` call without a known name).
  */
-export function geminiToolName(tool: { toolCallId: string; kind?: string | null; title?: string | null; mcp?: { server: string; tool: string } | null }, mcpServers: readonly string[]): string | null {
-  const name = registeredToolName(tool, mcpServers);
-  // The ask alias is `ask_user` everywhere else (ask state, transcript, permission policy)
-  return name === `mcp__${ASK_USER_SERVER}__${GEMINI_ASK_USER_ALIAS}` ? `mcp__${ASK_USER_SERVER}__ask_user` : name;
-}
-
-function registeredToolName(tool: { toolCallId: string; kind?: string | null; title?: string | null; mcp?: { server: string; tool: string } | null }, mcpServers: readonly string[]): string | null {
+export function geminiToolName(tool: { name?: string | null; kind?: string | null; title?: string | null; mcp?: { server: string; tool: string } | null }, mcpServers: readonly string[]): string | null {
   if (tool.mcp) return `mcp__${tool.mcp.server}__${tool.mcp.tool}`;
-  const registered = geminiToolOfCallId(tool.toolCallId);
-  if (registered?.startsWith("mcp_")) {
-    const rest = registered.slice("mcp_".length);
+  const name = tool.name?.trim() ?? "";
+  if (name.startsWith("mcp_")) {
+    const rest = name.slice("mcp_".length);
     for (const server of [...mcpServers].sort((a, b) => b.length - a.length)) {
-      const prefix = `${mcpNamePart(server)}_`;
+      const prefix = `${server}_`;
       if (rest.startsWith(prefix) && rest.length > prefix.length) return `mcp__${server}__${rest.slice(prefix.length)}`;
     }
     const m = /^([^_]+)_(.+)$/.exec(rest);
     return m ? `mcp__${m[1]}__${m[2]}` : `mcp__mcp__${rest}`;
   }
-  if (registered && SILENT_TOOLS.has(registered)) return null;
-  if (registered && BUILTIN_TOOL_NAMES[registered]) return BUILTIN_TOOL_NAMES[registered] ?? null;
+  if (NAMED_TOOLS[name]) return NAMED_TOOLS[name] ?? null;
   const kind = tool.kind ?? "";
   if (KIND_TOOL_NAMES[kind]) return KIND_TOOL_NAMES[kind] ?? null;
-  if (kind === "think") return registered ? "Agent" : null;
-  return registered ?? (tool.title?.trim() || null);
+  if (kind === "think") return null;
+  return name || tool.title?.trim() || null;
 }
 
-/** Tool input in the shape the chat chips read (`summarizeTool`): ACP gives a title and file locations, not the arguments. */
+/**
+ * Tool input in the shape the chat chips read (`summarizeTool`). The CLI's own arguments (`rawInput`: `CommandLine`, `Path`,
+ * `Content`, `Target` / `Replacement`, `query`) are renamed for the built-in tools; an MCP tool keeps its arguments. Without
+ * `rawInput` the title and the first file location stand in.
+ */
 function toolInputOf(name: string, update: JsonObject): unknown {
-  if (update["rawInput"] !== undefined) return update["rawInput"];
+  const raw = isObject(update["rawInput"]) ? update["rawInput"] : null;
+  if (update["name"] === MCP_CALL_TOOL && mcpCallOf(update)) return isObject(raw?.["Arguments"]) ? raw["Arguments"] : {};
+  const str = (...keys: string[]): string | null => {
+    for (const k of keys) if (typeof raw?.[k] === "string" && raw[k]) return raw[k] as string;
+    return null;
+  };
   const title = typeof update["title"] === "string" ? update["title"] : "";
   const locations = Array.isArray(update["locations"]) ? update["locations"] : [];
   const first = locations.find((l): l is JsonObject => isObject(l) && typeof l["path"] === "string");
-  const path = first ? String(first["path"]) : title;
+  const path = str("Path") ?? (first ? String(first["path"]) : title);
   switch (name) {
     case "Bash":
-      return { command: title, description: title };
+      return { command: str("CommandLine") ?? title, description: str("toolSummary") ?? title };
     case "Read":
-    case "Edit":
       return { file_path: path };
+    case "Write":
+      return { file_path: path, ...(str("Content") !== null ? { content: str("Content") } : {}) };
+    case "Edit":
+      return { file_path: path, ...(str("Target") !== null ? { old_string: str("Target") } : {}), ...(str("Replacement") !== null ? { new_string: str("Replacement") } : {}) };
     case "Grep":
-    case "Glob":
-      return { pattern: title };
+      return { pattern: str("query", "Query", "Pattern") ?? title };
     case "WebFetch":
-      return { url: title };
+      return { url: str("Url", "url", "URL") ?? title };
     case "WebSearch":
-      return { query: title };
+      return { query: str("query", "Query") ?? title };
     case "Agent":
-      return { description: title };
+      return { description: str("toolSummary") ?? title };
     default:
-      return title ? { title } : {};
+      return raw ?? (title ? { title } : {});
   }
 }
 
-/** Result of a finished tool call: the text blocks joined; a diff is reported by its path. */
+/** Result of a finished tool call: the text blocks joined (a diff is reported by its path), else the CLI's raw output. */
 function toolOutputOf(update: JsonObject): unknown {
-  if (update["rawOutput"] !== undefined) return update["rawOutput"];
   const parts: string[] = [];
   for (const block of Array.isArray(update["content"]) ? update["content"] : []) {
     if (!isObject(block)) continue;
@@ -457,21 +475,41 @@ function toolOutputOf(update: JsonObject): unknown {
     if (block["type"] === "content" && isObject(content) && typeof content["text"] === "string") parts.push(content["text"]);
     else if (block["type"] === "diff" && typeof block["path"] === "string") parts.push(`diff: ${block["path"]}`);
   }
-  return parts.length ? parts.join("\n") : { status: update["status"] ?? "completed" };
+  if (parts.length) return parts.join("\n");
+  return update["rawOutput"] !== undefined ? update["rawOutput"] : { status: update["status"] ?? "completed" };
+}
+
+// ─── Session config options ──────────────────────────────────────────────────
+
+interface ConfigOption {
+  current: string | null;
+  values: string[];
+}
+
+/** One select option of a `configOptions` list (`session/new`, `session/load`, `session/set_config_option`); absent ⇒ null. */
+export function configOptionOf(configOptions: unknown, id: string): ConfigOption | null {
+  const option = (Array.isArray(configOptions) ? configOptions : []).find((o): o is JsonObject => isObject(o) && o["id"] === id);
+  if (!option) return null;
+  const values = (Array.isArray(option["options"]) ? option["options"] : []).flatMap((o) => (isObject(o) && typeof o["value"] === "string" ? [o["value"]] : []));
+  return { current: typeof option["currentValue"] === "string" && option["currentValue"] ? option["currentValue"] : null, values };
 }
 
 // ─── Permission policy ───────────────────────────────────────────────────────
 
 export type GeminiPermissionPolicy = "bypass" | "host_tool" | "host_tool_not_enabled" | "read_only" | "seat_write";
 
-/** Tool kinds a read-only seat may run. Everything else (edit / delete / move / execute, MCP tools of other servers,
- *  mode switches, unknown kinds) is rejected. */
-const READ_ONLY_KINDS: ReadonlySet<string> = new Set(["read", "search", "fetch", "think"]);
+/**
+ * Tool kinds a read-only seat may run when the CLI asks. Everything else is rejected: edit / delete / move / execute, MCP
+ * tools of other servers, unknown kinds, and `read`. The CLI reads a file inside the workspace (the cwd and the `--add-dir`
+ * directories) without asking and asks only for a path outside it (measured), so rejecting `read` keeps a read-only seat
+ * inside its workspace.
+ */
+const READ_ONLY_KINDS: ReadonlySet<string> = new Set(["search", "fetch", "think"]);
 
 /**
- * The automatic answer to `session/request_permission`. Order: a bypassing seat allows everything (the CLI still asks when
- * it downgraded YOLO); a host MCP tool is allowed when the seat exposes it and rejected when it does not; a read-only seat
- * allows only the read kinds; any other seat may write.
+ * The automatic answer to `session/request_permission`. Order: a bypassing seat allows everything; a host MCP tool is
+ * allowed when the seat exposes it and rejected when it does not; a read-only seat allows only `READ_ONLY_KINDS`; any
+ * other seat may write and may read outside its workspace.
  */
 export function geminiPermissionDecision(input: {
   name: string | null;
@@ -493,26 +531,21 @@ export function geminiPermissionDecision(input: {
   return { allow: true, policy: "seat_write" };
 }
 
-/** The option to select for a decision. Host tools take the per-tool "for this session" option so that the CLI stops
- *  asking for that tool; nothing fits ⇒ null (the answer is then `cancelled`, which the CLI treats as a rejection). */
-function permissionOption(options: unknown, allow: boolean, hostTool: boolean): string | null {
+/** The option of this request to select for a decision, found by its kind (the CLI offers `allow_once` and `reject_once`).
+ *  Nothing fits ⇒ null (the answer is then `cancelled`, which the CLI treats as a rejection). */
+export function permissionOption(options: unknown, allow: boolean): string | null {
   const list = (Array.isArray(options) ? options : []).filter((o): o is JsonObject => isObject(o) && typeof o["optionId"] === "string");
   const byKind = (kind: string): string | null => {
     const hit = list.find((o) => o["kind"] === kind);
     return hit ? String(hit["optionId"]) : null;
   };
-  if (!allow) return byKind("reject_once") ?? byKind("reject_always");
-  if (hostTool) {
-    const perTool = list.find((o) => o["optionId"] === "proceed_always_tool");
-    if (perTool) return "proceed_always_tool";
-  }
-  return byKind("allow_once") ?? byKind("allow_always");
+  return allow ? (byKind("allow_once") ?? byKind("allow_always")) : (byKind("reject_once") ?? byKind("reject_always"));
 }
 
-/** A turn must never start with `/` or `$`: the agent runs such text as one of its own commands (`/memory`, `/init`,
- *  `/extensions install` …) instead of sending it to the model. */
+/** A turn never starts with `/`. The CLI has commands of its own under that prefix (`/goal`, `/schedule`, `/compact` …, the
+ *  list of `available_commands_update`): text of a seat must reach the model, never be taken for one of them. */
 function guardPromptText(text: string): string {
-  return /^[\s]*[/$]/.test(text) ? `[Studio message]\n${text}` : text;
+  return /^\s*\//.test(text) ? `[Studio message]\n${text}` : text;
 }
 
 export class GeminiAcpSession implements EngineSession {
@@ -547,15 +580,26 @@ export class GeminiAcpSession implements EngineSession {
   /** MCP servers this seat gave the agent (tool names are matched against them) and the ask-user tools it exposes. */
   private mcpServerNames: string[] = [];
   private askUserTools: string[] = [];
-  /** Servers for `session/new` / `session/load` (every non-host server of the rendered config). */
+  /** Servers for `session/new` / `session/load` (ACP shape). */
   private acpMcpServers: JsonObject[] = [];
+  /** This seat has the ask-user server and with it the turn file (`GEMINI_TURN_FILE`); `turnOnFile` = what the file holds. */
+  private hasTurnFile = false;
+  private turnOnFile: string | null = null;
+  /** Writes of the turn file, one after the other. */
+  private turnFileWrites: Promise<void> = Promise.resolve();
+  /** A call of an ask-user server tool failed or was left open in this turn: the server may still hold a card for it
+   *  (the tools that wait for a person, a queue confirmation included, keep their card when the CLI gives up on the call). */
+  private humanWaitUnsettled = false;
+  /** The seat instructions of this process (`_meta.antigravity.systemPrompt.append` of the session request); "" = none. */
+  private seatInstructions = "";
+  /** `initialize` advertised `_meta.antigravity.systemPrompt.append`. */
+  private canAppendSystemPrompt = false;
   private tools = new Map<string, TrackedTool>();
-  /** The model the CLI reports for this session (`models.currentModelId` of `session/new` / `session/load`): it replaces a model
-   *  the account cannot use without failing. Usage and context records name this one; null = not reported (yet). */
+  /** The model this session runs: the `currentValue` of the `model` config option after the seat set it. Usage and context
+   *  records name this one; null = not known (yet). */
   private effectiveModel: string | null = null;
   /** The Gemini account this process was started with: the pinned one, else the active one at spawn. Usage-limit records name it. */
   private credAccountId: string | null = null;
-  private authPromptSeen = false;
   private idleTimer: NodeJS.Timeout | null = null;
   private progressTimer: NodeJS.Timeout | null = null;
   private idleSince = 0;
@@ -608,7 +652,7 @@ export class GeminiAcpSession implements EngineSession {
       ? new WatchdogHold({
           arbiter: opts.onWatchdogExpiry,
           extendMs: opts.watchdogExtendMs ?? DEFAULT_WATCHDOG_EXTEND_MS,
-          abort: (_kind, budgetMs) => this.expireWatchdog("idle_timeout", budgetMs, "Gemini CLI produced no output before the idle timeout", true),
+          abort: (_kind, budgetMs) => this.expireWatchdog("idle_timeout", budgetMs, "Antigravity CLI produced no output before the idle timeout", true),
           budgets: this.budgets,
           turnLive: () => this.currentTurn !== null && this.isAlive,
           fields: () => ({ ...this.idFields(), pid: this.child?.pid }),
@@ -669,15 +713,19 @@ export class GeminiAcpSession implements EngineSession {
     else this.resetIdleTimer();
   }
 
-  // No appendToCurrentTurnAsync: a second `session/prompt` aborts the prompt in flight (the agent's `Session.prompt`
-  // starts with `pendingPrompt.abort()`), so input that arrives mid-turn is queued by the owner for the next turn.
+  // No appendToCurrentTurnAsync: the seat sends one `session/prompt` at a time, so input that arrives mid-turn is queued
+  // by the owner for the next turn.
 
   async sendMessage(prompt: string): Promise<{ text: string; sessionId?: string; usage?: RunUsage }> {
-    if (!this.spawned) await this.ensureSpawned();
+    // A spawn that fails says nothing about the stored session of a seat that resumes
+    if (!this.spawned) await this.ensureSpawned().catch((err: unknown) => Promise.reject(err instanceof Error ? this.keepsSession(err) : err));
     if (!this.isAlive) throw new Error("GeminiAcpSession is not alive (closed or crashed)");
     if (this.currentTurn) throw new Error("GeminiAcpSession busy: previous operation not finished");
     this.markStudioTurnServed();
     const sessionId = await this.ensureSession();
+    // Before the prompt: what the ask-user server keeps for an abandoned call belongs to the turn it was opened in
+    this.humanWaitUnsettled = false;
+    await this.writeTurnFile(this.currentStudioTurnId() ?? "");
     this.stderrTail = "";
     this.lastEvent = null;
     this.lastTool = null;
@@ -694,11 +742,11 @@ export class GeminiAcpSession implements EngineSession {
     });
   }
 
-  /** ACP mode offers no compaction command (the agent registers memory / extensions / init / restore / about / help only;
-   *  the CLI compresses history on its own). `/compact` is refused before anything is spawned. */
+  /** `/compact` is refused before anything is spawned: the seat never sends the CLI one of its own commands
+   *  (`guardPromptText`), its `compact` command included. Any other command text goes to the model as a message. */
   async sendCommand(command: string): Promise<{ text: string; sessionId?: string; usage?: RunUsage }> {
     if (command !== "/compact") return this.sendMessage(command);
-    const err = new Error("Gemini CLI has no context compaction command in ACP mode; it compresses the history automatically");
+    const err = new Error("Gemini seats do not run context compaction: the seat sends the Antigravity CLI no command of its own");
     this.opts.callbacks?.onCompactStatus?.({ compacting: false, result: "failed", error: err.message });
     throw err;
   }
@@ -777,59 +825,61 @@ export class GeminiAcpSession implements EngineSession {
       throw new Error("Invalid GenkiAI ask-user MCP config: no genkiai-ask-user server script in the rendered config");
     }
     this.askUserTools = this.resolveAskUserTools();
-    const hostServers: Record<string, McpEntry> = {};
-    this.acpMcpServers = [];
-    for (const [name, entry] of Object.entries(servers ?? {})) {
-      if (HOST_MCP_SERVERS.has(name)) hostServers[name] = entry;
-      // A read-only seat gets the host servers only: other servers' tools cannot be told apart from writes
-      else if (!readOnly) this.acpMcpServers.push(acpMcpServer(name, entry));
-    }
-    this.mcpServerNames = [...Object.keys(hostServers), ...this.acpMcpServers.map((s) => String(s["name"]))];
+    // A read-only seat gets the host servers only: other servers' tools cannot be told apart from writes
+    const seatServers = Object.entries(servers ?? {}).filter(([name]) => HOST_MCP_SERVERS.has(name) || !readOnly);
+    this.mcpServerNames = seatServers.map(([name]) => name);
+    this.hasTurnFile = seatServers.some(([name]) => name === ASK_USER_SERVER);
+    this.turnOnFile = "";
 
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       TZ: this.opts.timezone ?? "Asia/Tokyo",
-      // A seat never opens a browser on the worker machine: without cached credentials the CLI then prints the sign-in
-      // prompt, which the handshake recognises (AUTH_PROMPT_RE)
-      NO_BROWSER: "true",
-      // Every workspace is trusted (checked before the folder-trust setting and the trust file, `chunk-CP2ZRJOD.js:380285-380290`)
-      GEMINI_CLI_TRUST_WORKSPACE: "true",
     };
     if (this.opts.sessionKey) env["GENKIAI_SESSION_KEY"] = this.opts.sessionKey;
     if (this.opts.internalAskUrl) env["GENKIAI_INTERNAL_ASK_URL"] = this.opts.internalAskUrl;
     if (this.opts.extraEnv) Object.assign(env, this.opts.extraEnv);
-    // Only what this seat sets: a value Studio's own process environment happens to carry is not the seat's
-    const seatSet: Record<string, string | undefined> = { GENKIAI_SESSION_KEY: this.opts.sessionKey, ...this.opts.extraEnv };
-    const hostEnvNames = new Set(HOST_MCP_ENV.filter((k) => !!seatSet[k]));
 
     const addDirs = this.mountedAddDirs();
-    const instructions = this.instructions(this.libraryUnreachable(addDirs));
+    this.seatInstructions = this.instructions(this.libraryUnreachable(addDirs));
+    // A read-only seat runs the agent that has no write tool (the permission policy stays as the second layer)
+    const readOnlyAgent = readOnly && !bypass;
+    const files: SeatFile[] = [
+      ...Object.values(this.opts.envFiles ?? {}),
+      ...(readOnlyAgent ? [{ name: GEMINI_READ_ONLY_AGENT_FILE, content: readOnlyAgentDefinition(this.mcpServerNames) }] : []),
+      // The Studio turn for the ask-user server: empty until the first turn writes it (`writeTurnFile`)
+      ...(this.hasTurnFile ? [{ name: GEMINI_TURN_FILE, content: "" }] : []),
+    ];
     let paths: SeatSpawnPaths;
-    let includeDirs: string[];
     try {
-      // Machine paths first (pure): `--include-directories` splits its value on commas, so a path with one goes through settings
-      const machine = seatMachinePaths({ projectId: this.opts.projectId }, { cwd: this.opts.cwd, addDirs });
-      includeDirs = machine.addDirs.filter((d) => !d.includes(","));
-      const files: SeatFile[] = [
-        { name: ".gemini/settings.json", content: geminiSeatSettings({ hostServers, hostEnvNames, askUserTools: this.askUserTools, readOnly, includeDirectories: machine.addDirs.filter((d) => d.includes(",")) }) },
-        ...(instructions ? [{ name: ".gemini/GEMINI.md" as const, content: instructions }] : []),
-        ...Object.values(this.opts.envFiles ?? {}),
-      ];
+      // Written for the seat: the files behind the path-type env variables, and the agent definition of a read-only seat
       paths = await prepareSeatSpawn({ projectId: this.opts.projectId }, { cwd: this.opts.cwd, addDirs, files });
+      if (readOnlyAgent && !paths.files?.machineRoot) throw new Error("the read-only agent definition has no path on the work machine");
+      if (this.hasTurnFile && !paths.files?.pathOf(GEMINI_TURN_FILE)) throw new Error("the turn file of the ask-user server has no path on the work machine");
     } catch (err) {
       this.logSpawnFailure(err);
-      throw new Error(`Failed to spawn gemini --acp: ${messageOf(err)}`, { cause: err });
+      throw this.keepsSession(new Error(`Failed to spawn agy acp: ${messageOf(err)}`, { cause: err }));
     }
     this.seatFiles = paths.files;
     this.machineCwd = paths.cwd;
     Object.assign(env, seatEnvPaths(this.opts.envFiles, paths.files));
-    // The seat home: the agent links the account's state into it and makes it the process's GEMINI_CLI_HOME
-    const seatHome = paths.files?.machineRoot ?? null;
+    const askUserEnv = { [ASK_USER_TOOLS_ENV]: this.askUserTools.join(","), [ASK_USER_TURN_FILE_ENV]: paths.files?.pathOf(GEMINI_TURN_FILE) ?? "" };
+    this.acpMcpServers = [];
+    for (const [name, entry] of seatServers) {
+      const server = acpMcpServer(name, entry, HOST_MCP_SERVERS.has(name), name === ASK_USER_SERVER ? askUserEnv : {}, this.opts.mcpLauncher ?? null);
+      if (!server) {
+        this.releaseSeatFiles();
+        const err = new Error(`MCP server ${name} cannot be started in a Gemini seat: the launcher of the agent package is not known`);
+        this.logSpawnFailure(err);
+        throw this.keepsSession(new Error(`Failed to spawn agy acp: ${err.message}`, { cause: err }));
+      }
+      this.acpMcpServers.push(server);
+    }
 
-    const args = ["--acp", "-m", this.opts.model ?? DEFAULT_GEMINI_MODEL, "--approval-mode", bypass ? "yolo" : "default"];
-    for (const dir of includeDirs) args.push("--include-directories", dir);
-    // An explicit allow-list: servers a project or the account home defines do not start in a seat
-    for (const name of this.mcpServerNames) args.push("--allowed-mcp-server-names", name);
+    const args = ["acp", "--disable-telemetry"];
+    if (bypass) args.push("--dangerously-skip-permissions");
+    for (const dir of paths.addDirs) args.push("--add-dir", dir);
+    // The CLI finds an agent by name under `.agents/agents/` of a workspace folder: the seat's temp directory becomes one
+    if (readOnlyAgent && paths.files?.machineRoot) args.push("--agent", GEMINI_READ_ONLY_AGENT, "--add-dir", paths.files.machineRoot);
 
     this.spawnedAt = performance.now();
     this.procAt = 0;
@@ -842,7 +892,7 @@ export class GeminiAcpSession implements EngineSession {
     // spawnOverride test seam (same as the other seats): a scripted ACP agent in place of the real CLI
     const spawnCmd = this.opts.spawnOverride?.command ?? GEMINI_BIN;
     const spawnArgs = this.opts.spawnOverride ? [...this.opts.spawnOverride.args, ...args] : args;
-    // Before the process exists: its process-phase ask-user server must find the key held (see `vouchGate`)
+    // Before the process exists: nothing it starts ahead of the session request may claim the vouch secret (see `vouchGate`)
     this.opts.vouchGate?.hold();
     let child: TenantPipedChild;
     try {
@@ -857,13 +907,15 @@ export class GeminiAcpSession implements EngineSession {
           detached: true,
           ...(this.opts.routineSeat ? { routine: true } : {}),
         },
-        this.opts.seatSecrets,
-        { ...pinnedSpawnTag(this.opts.spawnTag, this.opts.seatAccount), ...(seatHome ? { geminiHome: seatHome } : {}) },
+        // Under platform credits the gateway key rides in the seat's secrets: the review and bugfinder runners this seat starts
+        // bill the gateway with it. The `agy` process itself does not read it.
+        mergeSeatSecrets(this.opts.seatSecrets, platformSeatSecrets(this.opts.model ?? DEFAULT_GEMINI_MODEL)),
+        pinnedSpawnTag(this.opts.spawnTag, this.opts.seatAccount),
       );
     } catch (err) {
       this.releaseSeatFiles();
       this.logSpawnFailure(err);
-      throw new Error(`Failed to spawn gemini --acp: ${messageOf(err)}`, { cause: err });
+      throw this.keepsSession(new Error(`Failed to spawn agy acp: ${messageOf(err)}`, { cause: err }));
     }
     this.procAt = performance.now();
     this.child = child;
@@ -889,15 +941,17 @@ export class GeminiAcpSession implements EngineSession {
     this.initializePromise.catch(() => undefined);
   }
 
-  /** The seat instructions (`<seat home>/.gemini/GEMINI.md`): the Studio system prompt plus the hints the Codex seat appends.
-   *  Every process puts them into the system instruction, a resumed session included. */
+  /** The seat instructions (`_meta.antigravity.systemPrompt.append`): the Studio system prompt plus the hints the Codex seat
+   *  appends. Every process sends them with its session request, a resumed session included. */
   private instructions(libraryUnreachable: boolean): string {
     const parts: string[] = [];
     if (this.opts.systemPrompt) parts.push(this.opts.systemPrompt);
     if (this.opts.boundedContext) parts.push(CONTEXT_BUDGET_PROMPT);
-    if (this.opts.mcpConfig) parts.push(ASK_USER_MCP_HINT);
+    const readOnly = this.opts.sandboxMode === "read-only" && this.opts.bypassPermissions !== true;
+    if (this.opts.mcpConfig) parts.push(ASK_USER_MCP_HINT, GEMINI_HUMAN_WAIT_HINT);
     if (this.opts.bypassPermissions) parts.push(BG_TASK_DISCIPLINE);
-    if (parts.length) parts.push(GEMINI_TOOL_NAMES_HINT);
+    if (parts.length) parts.push(readOnly ? GEMINI_READ_ONLY_TOOL_NAMES_HINT : GEMINI_TOOL_NAMES_HINT);
+    if (readOnly) parts.push(GEMINI_READ_ONLY_NOTE);
     if (libraryUnreachable) parts.push(GEMINI_LIBRARY_NOTE);
     return parts.join("\n\n");
   }
@@ -911,7 +965,7 @@ export class GeminiAcpSession implements EngineSession {
 
   /**
    * Whether a dropped add-dir (the Library or a directory under it) lies outside the workspace: not at or under the session's
-   * cwd and not at or under a mounted add-dir. Only then do the file tools refuse it and the seat needs `GEMINI_LIBRARY_NOTE`.
+   * cwd and not at or under a mounted add-dir. Only then does the seat get `GEMINI_LIBRARY_NOTE`.
    * Compared in the Studio view: cwd, add-dirs and `libraryDir` all arrive in it (the machine-path translation happens later
    * for every one of them alike).
    */
@@ -964,14 +1018,14 @@ export class GeminiAcpSession implements EngineSession {
     seatFiles?: unknown;
     /** No Studio turn in flight (an idle process): the process identity takes this owner instead of the ambient turn. */
     ownerTurnId?: string;
-    /** The model the CLI reported for this process (journal tag `effectiveModel`); absent ⇒ the requested model. */
+    /** The model the session of this process runs (journal tag `effectiveModel`); absent ⇒ the requested model. */
     effectiveModel?: unknown;
     /** The Gemini account the process was started with (journal tag `home.account`); a pinned `seatAccount` wins. */
     accountId?: unknown;
   }): void {
     this.child = a.child;
     makeResumable(a.child);
-    this.seatFiles = SeatFileSet.adopt({ projectId: this.opts.projectId }, a.seatFiles);
+    this.seatFiles = SeatFileSet.adopt({ projectId: this.opts.projectId }, a.seatFiles, [GEMINI_TURN_FILE]);
     try {
       this.machineCwd = seatMachinePaths({ projectId: this.opts.projectId }, { cwd: this.opts.cwd }).cwd;
     } catch (err) {
@@ -980,13 +1034,16 @@ export class GeminiAcpSession implements EngineSession {
     // Tool names of the replay are matched against the servers of the rendered config this seat was built with
     const servers = readMcpServers(this.opts.mcpConfig) ?? {};
     this.mcpServerNames = Object.keys(servers).length ? Object.keys(servers) : [ASK_USER_SERVER];
+    // The process keeps the turn file it was started with; what it holds is not known here, so the next turn writes it
+    this.hasTurnFile = !!servers[ASK_USER_SERVER] && this.seatFiles !== null;
+    this.turnOnFile = null;
     this.askUserTools = this.resolveAskUserTools();
     this.spawned = true;
     this.spawnedAt = performance.now();
     this.procAt = this.spawnedAt;
     this.sessionId = a.sessionId;
     this.sessionPromise = Promise.resolve(a.sessionId);
-    // No handshake here: the servers of this process ran under an earlier Studio, so no claim belongs to this key (see `vouchGate`)
+    // No handshake here: the servers of this process started under an earlier Studio, so no claim belongs to this key (see `vouchGate`)
     this.opts.vouchGate?.seal();
     this.initializePromise = Promise.resolve();
     this.requestSeq = ADOPTED_REQUEST_SEQ_BASE;
@@ -1045,6 +1102,8 @@ export class GeminiAcpSession implements EngineSession {
     )) as JsonObject | undefined;
     const caps = isObject(result?.["agentCapabilities"]) ? result["agentCapabilities"] : {};
     this.canLoadSession = caps["loadSession"] === true;
+    const meta = isObject(caps["_meta"]) && isObject(caps["_meta"]["antigravity"]) ? caps["_meta"]["antigravity"] : {};
+    this.canAppendSystemPrompt = isObject(meta["systemPrompt"]) && meta["systemPrompt"]["append"] === true;
     this.initializeAt = performance.now();
   }
 
@@ -1054,14 +1113,20 @@ export class GeminiAcpSession implements EngineSession {
     const resume = this.opts.resumeSessionId;
     const attempt = (async () => {
       await this.initializePromise;
-      if (this.authPromptSeen) throw this.signInWanted();
       if (this.machineCwd === undefined) throw new Error("Gemini ACP session requires a working directory");
-      const common = { cwd: this.machineCwd, mcpServers: this.acpMcpServers };
-      if (resume && !this.canLoadSession) throw new RequestRejected("agent does not support session/load", null, "agent does not support session/load");
-      // `initialize` answered: the process-phase servers are up. The session request starts the session-phase ones,
-      // whose ask-user server is the one that claims the vouch secret (see `vouchGate`)
+      if (this.seatInstructions && !this.canAppendSystemPrompt) {
+        log.warn("Gemini ACP agent does not advertise the system prompt append: the seat instructions may not reach the model", { ...this.idFields(), pid: this.child?.pid });
+      }
+      const common = {
+        cwd: this.machineCwd,
+        mcpServers: this.acpMcpServers,
+        ...(this.seatInstructions ? { _meta: { antigravity: { systemPrompt: { append: this.seatInstructions } } } } : {}),
+      };
+      if (resume && !this.canLoadSession) throw new Error("Gemini ACP agent does not support session/load");
+      // The session request starts the MCP servers: the ask-user server claims the vouch secret inside it (see `vouchGate`)
       this.opts.vouchGate?.open();
       let id: string;
+      let session: JsonObject;
       try {
         if (resume) {
           // Everything the agent sends until `session/load` answers is the stored history
@@ -1069,21 +1134,26 @@ export class GeminiAcpSession implements EngineSession {
           let loaded: unknown;
           try {
             loaded = await this.sendRequest("session/load", { sessionId: resume, ...common }, handshakeTimeoutMs());
+          } catch (err) {
+            // The agent rejected `session/load`: the one failure that says the stored session is gone
+            if (err instanceof RequestRejected && err.rpcCode !== ACP_AUTH_REQUIRED) throw new ResumeRejected(this.withStderrTail(`Failed to resume Gemini session ${resume}: ${err.detail}`), { cause: err });
+            throw err;
           } finally {
             this.loadingHistory = false;
           }
           id = resume;
-          this.noteSessionModel(loaded);
+          session = isObject(loaded) ? loaded : {};
         } else {
           const result = (await this.sendRequest("session/new", common, handshakeTimeoutMs())) as JsonObject | undefined;
           if (typeof result?.["sessionId"] !== "string" || !result["sessionId"]) throw new Error("Gemini ACP returned no session id");
           id = result["sessionId"];
-          this.noteSessionModel(result);
+          session = result;
         }
       } finally {
-        // The session request settled: vouch enrollment closes before any prompt (see `vouchGate`)
+        // The session request settled: vouch enrollment closes before anything else is sent (see `vouchGate`)
         this.opts.vouchGate?.seal();
       }
+      await this.configureSession(id, session["configOptions"]);
       this.sessionId = id;
       this.opts.callbacks?.onSessionId?.(id);
       this.logReady();
@@ -1098,25 +1168,61 @@ export class GeminiAcpSession implements EngineSession {
       this.usable = false;
       if (this.killedBy === null) this.killedBy = "initialization_error";
       this.killTreeEscalating();
-      throw this.handshakeError(err, resume);
+      throw this.handshakeError(err);
     }
   }
 
-  /** The CLI replaces a model the account cannot use (a preview model without preview access) without failing: the
-   *  session answer names the model it really runs. A difference is logged; the turn goes on. */
-  private noteSessionModel(result: unknown): void {
-    const models = isObject(result) && isObject(result["models"]) ? result["models"] : null;
-    const current = typeof models?.["currentModelId"] === "string" && models["currentModelId"] ? models["currentModelId"] : null;
+  /**
+   * Model, effort and approval mode of a fresh or loaded session (a loaded session comes back with the CLI's defaults).
+   * `configOptions` is the list of the session answer; each `session/set_config_option` answers the list as it is afterwards.
+   *  - `model`: the catalog id. Not among the option's values, or refused ⇒ the account's plan does not offer it: the seat
+   *    fails with `planFailure`. The `currentValue` after the change is the model on record (`effectiveModel`).
+   *  - `thought_level`: the seat's effort, when it has one. The values depend on the model, so it is read after the model is
+   *    set. Not offered ⇒ the CLI keeps its own level and one line says so.
+   *  - `mode`: a seat that does not bypass must run in `SEAT_APPROVAL_MODE` (an account setting can start sessions in another
+   *    mode, where the CLI approves edits or commands on its own). It cannot be pinned ⇒ the handshake fails.
+   */
+  private async configureSession(sessionId: string, configOptions: unknown): Promise<void> {
+    let options = configOptions;
+    const set = async (configId: string, value: string): Promise<boolean> => {
+      try {
+        const result = await this.sendRequest("session/set_config_option", { sessionId, configId, value }, handshakeTimeoutMs());
+        if (isObject(result) && Array.isArray(result["configOptions"])) options = result["configOptions"];
+        return true;
+      } catch (err) {
+        if (!(err instanceof RequestRejected)) throw err;
+        if (err.rpcCode === ACP_INVALID_PARAMS) return false;
+        if (err.rpcCode === ACP_AUTH_REQUIRED) throw err;
+        throw new Error(this.withStderrTail(`Gemini ACP could not set the ${configId} of the session (session/set_config_option): ${err.detail}`), { cause: err });
+      }
+    };
     const wanted = this.opts.model ?? DEFAULT_GEMINI_MODEL;
+    const offered = configOptionOf(options, "model");
+    if (offered && !offered.values.includes(wanted)) throw this.planFailure(wanted);
+    if (!(await set("model", wanted))) throw this.planFailure(wanted);
+    const current = configOptionOf(options, "model")?.current ?? null;
     if (current) {
       this.effectiveModel = current;
       // Recorded in the restart journal: a session reattached after a Studio restart books usage under the same model
       this.seat.journal?.noteSessionFact("effectiveModel", current);
     }
-    if (current && current !== wanted) log.warn("Gemini ACP session runs another model than the seat asked for", { ...this.idFields(), pid: this.child?.pid, wanted, current });
+    if (current !== wanted) log.warn("Gemini ACP session runs another model than the seat asked for", { ...this.idFields(), pid: this.child?.pid, wanted, current });
+
+    const effort = this.opts.effort ?? "";
+    if (effort) {
+      const levels = configOptionOf(options, "thought_level");
+      if (!levels?.values.includes(effort) || !(await set("thought_level", effort)) || configOptionOf(options, "thought_level")?.current !== effort) {
+        log.warn("Gemini ACP session keeps the CLI's thinking level: the seat's effort is not offered for this model", { ...this.idFields(), pid: this.child?.pid, model: current ?? wanted, effort, current: configOptionOf(options, "thought_level")?.current ?? null, offered: levels?.values ?? null });
+      }
+    }
+
+    if (this.opts.bypassPermissions === true) return;
+    if (configOptionOf(options, "mode")?.current !== SEAT_APPROVAL_MODE) await set("mode", SEAT_APPROVAL_MODE);
+    const mode = configOptionOf(options, "mode")?.current ?? null;
+    if (mode !== SEAT_APPROVAL_MODE) throw new Error(`Gemini ACP session cannot run in approval mode ${SEAT_APPROVAL_MODE} (the CLI reports ${mode ?? "no mode option"}): the seat's permission policy needs it`);
   }
 
-  /** The model usage and context records name: the one the CLI reported, else the one the seat asked for. */
+  /** The model usage and context records name: the one the session runs, else the one the seat asked for. */
   private reportedModel(): string {
     return this.effectiveModel ?? this.opts.model ?? DEFAULT_GEMINI_MODEL;
   }
@@ -1125,27 +1231,49 @@ export class GeminiAcpSession implements EngineSession {
     return this.opts.seatAccount?.provider === "gemini" ? this.opts.seatAccount.id : null;
   }
 
-  /** Auth failure ⇒ credential failure; any other agent error while loading ⇒ the resume failure the owner heals
-   *  (it clears the id and retries with a fresh session). */
-  private handshakeError(err: unknown, resume: string | undefined): Error {
-    if (err instanceof RequestRejected) {
-      if (err.rpcCode === ACP_AUTH_REQUIRED) return this.credentialFailure(err.detail, null);
-      if (resume) return new Error(this.withStderrTail(`Failed to resume Gemini session ${resume}: ${err.detail}`), { cause: err });
-    }
-    return err instanceof Error ? err : new Error(messageOf(err));
+  /**
+   * The error of a failed handshake. A `session/load` the agent rejected (`ResumeRejected`) is the resume failure the owner
+   * heals (`staleResumeFailure`): it clears the stored id and retries with a fresh session. Nothing else is: an auth failure is a credential
+   * failure, and every other failure (`initialize`, a config option, a plan without the model, the approval mode, a
+   * timeout) keeps its own error. On a seat that resumes, all of those carry `sessionKept: true` (`keepsSession`).
+   */
+  private handshakeError(err: unknown): Error {
+    if (err instanceof ResumeRejected) return err;
+    if (err instanceof RequestRejected && err.rpcCode === ACP_AUTH_REQUIRED) return this.keepsSession(this.credentialFailure(err.detail, null));
+    return this.keepsSession(err instanceof Error ? err : new Error(messageOf(err)));
   }
 
   /**
-   * The seat's Gemini account cannot authenticate. `code: "not_logged_in"` is the shared credential-failure code
-   * (`isCredentialFailure`), `apiErrorStatus: 401` puts the failure line in the `auth` category.
+   * Marks a failure that says nothing about the stored session of a seat that resumes (`sessionKept: true`). A failed spawn
+   * and every handshake failure but a rejected `session/load` go through here. The owners leave the stored id alone for
+   * every error without the `resumeRejected` mark (`staleResumeFailure`), this one included.
    */
+  private keepsSession<E extends Error>(err: E): E {
+    return this.opts.resumeSessionId ? Object.assign(err, { sessionKept: true }) : err;
+  }
+
+  /** The seat's Gemini account is not signed in: the CLI answered "Authentication required" (or the API refused the prompt). */
   private credentialFailure(detail: string, turn: PendingTurn | null, acpErrorCode: number = ACP_AUTH_REQUIRED): Error {
-    const text = `Gemini account is not signed in (api_error_status=401): ${detail || "Authentication required"}. An admin must sign in to a Gemini account in Settings > Subscription.`;
+    return this.accountFailure("Gemini is not signed in on this host. Sign in again under Subscription.", 401, detail || "Authentication required", turn, acpErrorCode);
+  }
+
+  /** The session does not offer the seat's model: the plan of the signed-in Google account decides which models it lists. */
+  private planFailure(model: string): Error {
+    return this.accountFailure(`This Google account's plan does not offer ${modelLabel(model)}.`, 403, `model ${model} is not offered`, null, ACP_INVALID_PARAMS);
+  }
+
+  /**
+   * A failure of the seat's Gemini account, not of the process. `code: "not_logged_in"` is the shared credential-failure
+   * code (`isCredentialFailure`); the status in the text and in `apiErrorStatus` (401 = not signed in, 403 = the plan does
+   * not offer the model) puts the failure line in the `auth` category.
+   */
+  private accountFailure(message: string, status: 401 | 403, detail: string, turn: PendingTurn | null, acpErrorCode: number): Error {
+    const text = `${message} (api_error_status=${status}: ${detail})`;
     return Object.assign(new Error(this.withStderrTail(text)), {
       code: "not_logged_in",
       failureSource: "cli",
       provider: "gemini",
-      apiErrorStatus: 401,
+      apiErrorStatus: status,
       resultText: text,
       proc: this.procFacts(turn, acpErrorCode),
     });
@@ -1200,21 +1328,7 @@ export class GeminiAcpSession implements EngineSession {
     this.resetIdleTimer();
     const text = chunk.toString();
     this.stderrTail = (this.stderrTail + text).slice(-2048);
-    this.noteAuthPrompt(this.stderrTail);
     this.opts.callbacks?.onStderr?.(text);
-  }
-
-  /** The CLI asks for an interactive sign-in while the handshake is open: every pending request fails as a credential failure. */
-  private noteAuthPrompt(text: string): void {
-    if (this.sessionId || this.authPromptSeen || this.seat.replaying || !AUTH_PROMPT_RE.test(text)) return;
-    this.authPromptSeen = true;
-    const err = this.signInWanted();
-    for (const pending of this.requests.values()) pending.reject(err);
-    this.requests.clear();
-  }
-
-  private signInWanted(): RequestRejected {
-    return new RequestRejected("Gemini CLI asked for an interactive Google sign-in", ACP_AUTH_REQUIRED, "the CLI asked for an interactive Google sign-in (no usable cached credentials)");
   }
 
   private processLine(line: string): void {
@@ -1224,9 +1338,7 @@ export class GeminiAcpSession implements EngineSession {
     try {
       msg = JSON.parse(trimmed) as JsonObject;
     } catch {
-      // Not protocol: the CLI writing to the terminal it thinks it has (the sign-in prompt is the case that matters)
-      this.noteAuthPrompt(trimmed);
-      return;
+      return; // not protocol
     }
     if (!isObject(msg)) return;
     if (msg["id"] !== undefined && msg["method"] === undefined && ("result" in msg || "error" in msg)) {
@@ -1276,8 +1388,7 @@ export class GeminiAcpSession implements EngineSession {
     if (this.currentTurn) this.lastEvent = { method: kind.slice(0, 160), at: Date.now() };
     if (kind === "agent_message_chunk") {
       const text = textOf(update["content"]);
-      // `[MODE_UPDATE] <mode>` is the agent announcing an approval-mode change, not assistant text
-      if (!text || text.startsWith("[MODE_UPDATE] ")) return;
+      if (!text) return;
       if (this.currentTurn) {
         this.currentTurn.text += text;
         this.opts.callbacks?.onAssistantText?.(text);
@@ -1286,14 +1397,7 @@ export class GeminiAcpSession implements EngineSession {
       }
       return;
     }
-    if (kind === "agent_thought_chunk") {
-      // Thoughts are not forwarded. The agent reports its API retries as thoughts: those are logged (replay: already logged).
-      const text = textOf(update["content"]);
-      if (text && RETRY_NOTICE_RE.test(text) && !this.seat.replaying) {
-        log.warn("Gemini ACP notification", { ...this.idFields(), pid: this.child?.pid, sessionId: this.sessionId, method: "retry", message: redactSecrets(text).slice(0, 500) });
-      }
-      return;
-    }
+    if (kind === "agent_thought_chunk") return; // thoughts are not forwarded
     if (kind === "tool_call" || kind === "tool_call_update") {
       this.handleToolUpdate(update);
       return;
@@ -1305,16 +1409,17 @@ export class GeminiAcpSession implements EngineSession {
       if (used > 0) this.opts.callbacks?.onContextUsage?.({ model, contextTokens: used });
       if (size > 0) this.opts.callbacks?.onModelWindow?.(model, size);
     }
-    // plan / available_commands_update / current_mode_update / user_message_chunk / session_info_update: nothing to do
+    // available_commands_update / config_option_update / session_info_update / user_message_chunk: nothing to do
   }
 
-  /** `tool_call` opens a call (status pending or in_progress), `tool_call_update` ends it (completed / failed). */
-  private handleToolUpdate(update: JsonObject, mcp: { server: string; tool: string } | null = null): TrackedTool | null {
+  /** `tool_call` opens a call (status in_progress), `tool_call_update` moves it (pending while the CLI asks for permission,
+   *  in_progress) and ends it (completed / failed). Every update carries the tool's name and kind. */
+  private handleToolUpdate(update: JsonObject): TrackedTool | null {
     const id = typeof update["toolCallId"] === "string" ? update["toolCallId"] : null;
     if (!id) return null;
     let tool = this.tools.get(id) ?? null;
     if (!tool) {
-      const name = geminiToolName({ toolCallId: id, kind: typeof update["kind"] === "string" ? update["kind"] : null, title: typeof update["title"] === "string" ? update["title"] : null, mcp }, this.mcpServerNames);
+      const name = geminiToolName(toolFacts(update), this.mcpServerNames);
       if (!name) return null;
       tool = { name, human: isHumanWaitTool(name), done: false };
       this.tools.set(id, tool);
@@ -1332,6 +1437,8 @@ export class GeminiAcpSession implements EngineSession {
     if ((status === "completed" || status === "failed") && !tool.done) {
       tool.done = true;
       this.tools.delete(id);
+      // The CLI may have given up on a call that waits for a person (its 3-minute limit): the ask-user server then still holds the card
+      if (status === "failed" && mayHoldCard(tool)) this.humanWaitUnsettled = true;
       if (tool.human && this.inAskUserCall && ![...this.tools.values()].some((t) => t.human)) {
         this.inAskUserCall = false;
         this.opts.callbacks?.onAskUserStateChange?.(false);
@@ -1348,7 +1455,7 @@ export class GeminiAcpSession implements EngineSession {
     if (this.seat.replaying) {
       const params = msg["params"];
       const toolCall = isObject(params) ? params["toolCall"] : null;
-      if (method === "session/request_permission" && isObject(toolCall)) this.handleToolUpdate(toolCall, mcpMetaOf(toolCall));
+      if (method === "session/request_permission" && isObject(toolCall)) this.handleToolUpdate(toolCall);
       return;
     }
     if (method === "session/request_permission") {
@@ -1363,13 +1470,13 @@ export class GeminiAcpSession implements EngineSession {
   private answerPermission(msg: JsonObject): void {
     const params = isObject(msg["params"]) ? msg["params"] : {};
     const toolCall = isObject(params["toolCall"]) ? params["toolCall"] : {};
-    const mcp = mcpMetaOf(toolCall);
-    const tracked = this.handleToolUpdate(toolCall, mcp);
+    const tracked = this.handleToolUpdate(toolCall);
     const id = typeof toolCall["toolCallId"] === "string" ? toolCall["toolCallId"] : "";
     const kind = typeof toolCall["kind"] === "string" ? toolCall["kind"] : null;
-    const name = tracked?.name ?? (id ? geminiToolName({ toolCallId: id, kind, title: typeof toolCall["title"] === "string" ? toolCall["title"] : null, mcp }, this.mcpServerNames) : null);
+    const name = tracked?.name ?? geminiToolName(toolFacts(toolCall), this.mcpServerNames);
     const decision = geminiPermissionDecision({ name, kind, bypass: this.opts.bypassPermissions === true, sandboxMode: this.opts.sandboxMode, askUserTools: this.askUserTools });
-    const optionId = permissionOption(params["options"], decision.allow, decision.policy === "host_tool");
+    // The option id comes from the request itself, found by its kind
+    const optionId = permissionOption(params["options"], decision.allow);
     this.write({ jsonrpc: "2.0", id: msg["id"], result: { outcome: optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" } } });
     log.info("Gemini ACP permission answered", {
       ...this.idFields(),
@@ -1408,16 +1515,16 @@ export class GeminiAcpSession implements EngineSession {
       this.failCurrentTurn(err);
       return;
     }
-    // A prompt the API refuses with 401 / 403 (no retry in the CLI) is a credential failure, the same as a failed handshake
+    // A prompt refused for want of a sign-in (the CLI's own code, or HTTP 401 / 403 as the error code) is a credential failure
     if (err.rpcCode === ACP_AUTH_REQUIRED || err.rpcCode === 401 || err.rpcCode === 403) {
       this.endTurn();
       pending.reject(this.credentialFailure(err.detail, pending, err.rpcCode));
       return;
     }
-    // A failed prompt answers with the HTTP status of the API error as its JSON-RPC code
+    // A failed prompt may carry the HTTP status of the API error as its JSON-RPC code
     const status = err.rpcCode !== null && err.rpcCode >= 400 && err.rpcCode <= 599 ? err.rpcCode : null;
     const quota = status === 429 || QUOTA_RE.test(err.detail);
-    // The shared detector reads provider wording; Gemini's own wording is put behind a prefix it recognises
+    // The shared detector reads provider wording; the CLI's own wording is put behind a prefix it recognises
     const detail = quota ? `Gemini quota exceeded: ${err.detail}` : err.detail;
     if (quota && !this.seat.replaying) logCliUsageLimitRejection("gemini", detail, { ...this.idFields(), pid: this.child?.pid, sessionId: this.sessionId, method: "session/prompt" }, Date.now(), this.credAccountId);
     const code = quota ? 429 : status;
@@ -1430,23 +1537,71 @@ export class GeminiAcpSession implements EngineSession {
     pending.reject(Object.assign(new Error(this.withStderrTail(message)), { failureSource: "cli", provider: "gemini", resultText: message, proc: this.procFacts(pending, acpErrorCode) }));
   }
 
+  /**
+   * The Studio turn as the ask-user server reads it (`GEMINI_TURN_FILE` in the seat's temp area). The server lives across
+   * turns and keeps the card of an abandoned call open; it attaches a later identical call to that card only while the
+   * file still names the turn the card was opened in. So the file gets the turn id before every prompt, and "" when a turn
+   * ends with such a call unsettled: the server then drops what it kept and closes the card. A seat without the ask-user
+   * server has no file. A failed write fails the turn: the server would otherwise bind cards to the wrong turn.
+   */
+  private writeTurnFile(turn: string): Promise<void> {
+    if (!this.hasTurnFile) return Promise.resolve();
+    const write = this.turnFileWrites.then(async () => {
+      if (this.turnOnFile === turn) return;
+      const files = this.seatFiles;
+      if (!files || !(await files.rewrite(GEMINI_TURN_FILE, turn))) throw new Error("Gemini ACP could not record the turn for the ask-user server (the seat's temp directory is gone)");
+      this.turnOnFile = turn;
+    });
+    this.turnFileWrites = write.catch(() => undefined);
+    return write;
+  }
+
   private endTurn(): void {
+    this.closeOpenTools();
+    if (this.humanWaitUnsettled) {
+      this.humanWaitUnsettled = false;
+      // Not awaited: the next turn's write queues behind this one, and a write that fails is retried by that turn
+      this.writeTurnFile("").catch((err: unknown) => log.warn("Gemini ACP turn end not recorded for the ask-user server", { ...this.safeIdFields(), err: messageOf(err) }));
+    }
     this.currentTurn = null;
     this.foreignPrompt = false;
     this.seat.journal?.turnEnded();
     this.clearTimers();
   }
 
-  /** `inputTokens` already contains the cached part (the API's promptTokenCount). No tokens ⇒ undefined, not a made-up 0. */
+  /** Tool calls still open when the turn ends get one error result each. The CLI ends the prompt right after a denied
+   *  permission request and sends no final update for the calls it had opened beside the denied one. */
+  private closeOpenTools(): void {
+    if (this.tools.size === 0) return;
+    const open = [...this.tools.entries()];
+    this.tools.clear();
+    for (const [id, tool] of open) {
+      if (tool.done) continue;
+      if (mayHoldCard(tool)) this.humanWaitUnsettled = true;
+      this.opts.callbacks?.onToolResult?.(id, TOOL_NOT_RUN, true, false);
+    }
+    if (this.inAskUserCall) {
+      this.inAskUserCall = false;
+      this.opts.callbacks?.onAskUserStateChange?.(false);
+    }
+  }
+
+  /**
+   * The `usage` of a prompt answer in the ledger's terms. Measured: `totalTokens` = `inputTokens` + `outputTokens` +
+   * `cachedReadTokens`, and `outputTokens` already contains `thoughtTokens`. So the cached parts are added to the input
+   * (the ledger's input includes them and names them separately), and thought tokens count as output without being added
+   * again, like the reasoning tokens of a Codex turn. No tokens ⇒ undefined, not a made-up 0.
+   */
   private usageOf(raw: unknown): RunUsage | undefined {
     if (!isObject(raw)) return undefined;
     const n = (k: string): number => (typeof raw[k] === "number" && Number.isFinite(raw[k]) ? Math.max(0, raw[k] as number) : 0);
-    const inputTokens = n("inputTokens");
+    const cacheRead = n("cachedReadTokens");
+    const cacheWrite = n("cachedWriteTokens");
+    const inputTokens = n("inputTokens") + cacheRead + cacheWrite;
     const outputTokens = n("outputTokens");
     if (inputTokens <= 0 && outputTokens <= 0) return undefined;
-    const cached = Math.min(inputTokens, n("cachedReadTokens"));
     const model = this.effectiveModel ?? this.opts.model;
-    return { inputTokens, outputTokens, ...(model ? { model } : {}), ...(cached > 0 ? { cacheReadTokens: cached } : {}) };
+    return { inputTokens, outputTokens, ...(model ? { model } : {}), ...(cacheRead > 0 ? { cacheReadTokens: cacheRead } : {}), ...(cacheWrite > 0 ? { cacheWriteTokens: cacheWrite } : {}) };
   }
 
   private failCurrentTurn(err: unknown): void {
@@ -1580,7 +1735,7 @@ export class GeminiAcpSession implements EngineSession {
         this.watchdogHold.raise("idle", timeout);
         return;
       }
-      this.expireWatchdog("idle_timeout", timeout, "Gemini CLI produced no output before the idle timeout");
+      this.expireWatchdog("idle_timeout", timeout, "Antigravity CLI produced no output before the idle timeout");
     }, ms);
   }
 
@@ -1729,23 +1884,29 @@ export class GeminiAcpSession implements EngineSession {
   }
 }
 
+/** A tool whose abandoned call may leave a card with the ask-user server: every tool of that server (`ask_user`,
+ *  `phase_gate`, a `queue_items` confirmation), and the other tools that wait for a person. */
+function mayHoldCard(tool: TrackedTool): boolean {
+  return tool.human || tool.name.startsWith(`mcp__${ASK_USER_SERVER}__`);
+}
+
 /** Text of an ACP content block (`{type:"text", text}`); anything else ⇒ "". */
 function textOf(content: unknown): string {
   return isObject(content) && content["type"] === "text" && typeof content["text"] === "string" ? content["text"] : "";
 }
 
-/** MCP server and tool of a permission request (`toolCall._meta["gemini-cli"].mcp`); absent for built-in tools. */
-function mcpMetaOf(toolCall: JsonObject): { server: string; tool: string } | null {
-  const meta = isObject(toolCall["_meta"]) ? toolCall["_meta"]["gemini-cli"] : null;
-  const mcp = isObject(meta) ? meta["mcp"] : null;
-  if (!isObject(mcp) || typeof mcp["server_name"] !== "string" || typeof mcp["tool_name"] !== "string") return null;
-  return { server: mcp["server_name"], tool: mcp["tool_name"] };
+/** The generic MCP tool of the read-only agent: `rawInput` = `{ServerName, ToolName, Arguments}`, kind `execute`. */
+const MCP_CALL_TOOL = "call_mcp_tool";
+
+/** Server and tool of a `call_mcp_tool` call; anything else ⇒ null. */
+function mcpCallOf(update: JsonObject): { server: string; tool: string } | null {
+  const raw = update["name"] === MCP_CALL_TOOL && isObject(update["rawInput"]) ? update["rawInput"] : null;
+  return raw && typeof raw["ServerName"] === "string" && raw["ServerName"] && typeof raw["ToolName"] === "string" && raw["ToolName"] ? { server: raw["ServerName"], tool: raw["ToolName"] } : null;
 }
 
-/** One server of the rendered config in ACP shape: stdio `{name, command, args, env:[{name,value}]}`, or
- *  `{type:"http"|"sse", name, url, headers:[{name,value}]}`. */
-function acpMcpServer(name: string, entry: McpEntry): JsonObject {
-  const pairs = (o: Record<string, string>) => Object.entries(o).map(([k, value]) => ({ name: k, value }));
-  if (entry.url) return { type: entry.type === "sse" ? "sse" : "http", name, url: entry.url, headers: pairs(entry.headers) };
-  return { name, command: entry.command, args: entry.args, env: pairs(entry.env) };
+/** Name, kind, title and (for `call_mcp_tool`) the MCP target of a `tool_call` / `tool_call_update` (or the `toolCall` of a
+ *  permission request). */
+function toolFacts(update: JsonObject): { name: string | null; kind: string | null; title: string | null; mcp: { server: string; tool: string } | null } {
+  const str = (k: string): string | null => (typeof update[k] === "string" ? (update[k] as string) : null);
+  return { name: str("name"), kind: str("kind"), title: str("title"), mcp: mcpCallOf(update) };
 }

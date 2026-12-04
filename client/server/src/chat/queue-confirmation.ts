@@ -12,6 +12,9 @@ export const QUEUE_REJECT_LABEL = "拒绝";
 interface ConfirmationReceipt {
   projectId: string;
   turnKey: string;
+  /** The active Studio turn the confirmation card was opened in (http.ts `activeQueueTurnIdOf`). Never empty: without an
+   *  active turn no card opens. The key lives as long as the seat process, across turns: the receipt is good for this turn only. */
+  turnId: string;
   action: DestructiveQueueAction;
   itemIds: string[];
   expiresAt: number;
@@ -19,23 +22,26 @@ interface ConfirmationReceipt {
 
 export type ConfirmationConsumeResult =
   | { ok: true }
-  | { ok: false; code: "confirmation_missing" | "confirmation_mismatch" | "confirmation_expired"; message: string };
+  | { ok: false; code: "confirmation_missing" | "confirmation_mismatch" | "confirmation_expired" | "confirmation_stale_turn"; message: string };
 
 /**
  * 宿主内存里的一次性确认凭据：模型只能拿到卡片作答后签发的随机 id，不能用 prompt 文本、
- * `confirmed:true` 或另一条 item/action 的答案代替。凭据还绑定活 turn nonce，旧进程无法复用。
+ * `confirmed:true` 或另一条 item/action 的答案代替。凭据还绑定活 turn nonce，旧进程无法复用；
+ * 并绑定开卡那一轮的 Studio 轮号（nonce 跟着席位进程跨轮不换）：后面的轮拿着同一枚 nonce 也用不了它。
  */
 export class QueueConfirmationStore {
   private receipts = new Map<string, ConfirmationReceipt>();
 
   issue(input: Omit<ConfirmationReceipt, "expiresAt">, ttlMs = 5 * 60_000): string {
+    if (typeof input.turnId !== "string" || !input.turnId) throw new Error("a queue confirmation receipt needs the active turn it was given in");
     this.pruneExpired();
     const id = newId("qconfirm");
     this.receipts.set(id, { ...input, itemIds: normalizedIds(input.itemIds), expiresAt: Date.now() + ttlMs });
     return id;
   }
 
-  consume(input: { id: unknown; projectId: string; turnKey: string; action: DestructiveQueueAction; itemIds: string[] }): ConfirmationConsumeResult {
+  /** `turnId` = the turn active for the key now (null = none): a receipt is used only inside the very turn it was given in. */
+  consume(input: { id: unknown; projectId: string; turnKey: string; turnId: string | null; action: DestructiveQueueAction; itemIds: string[] }): ConfirmationConsumeResult {
     if (typeof input.id !== "string" || !input.id) {
       return { ok: false, code: "confirmation_missing", message: "Archive/delete requires a host-issued confirmation receipt." };
     }
@@ -56,6 +62,12 @@ export class QueueConfirmationStore {
         code: "confirmation_mismatch",
         message: "The answered confirmation card does not match this project, turn, action and exact item set.",
       };
+    }
+    if (!input.turnId) {
+      return { ok: false, code: "confirmation_stale_turn", message: "No chat turn is active for this seat; a confirmation is used only inside the turn it was given in. Nothing changed." };
+    }
+    if (receipt.turnId !== input.turnId) {
+      return { ok: false, code: "confirmation_stale_turn", message: "That confirmation was given in an earlier turn; nothing changed. Ask again in this turn if the change is still wanted." };
     }
     return { ok: true };
   }

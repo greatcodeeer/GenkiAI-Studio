@@ -37,12 +37,16 @@ import type { TenantCtx } from "./tenant-env.js";
 const log = createLogger("seat-files");
 
 /** 席位读的文件名（一只进程一个目录，名字固定）：CLI 的 `--mcp-config` / `--settings`、review CLI 的 `GENKIAI_MODEL_CATALOG_PATH`；
- *  Gemini 席的两份在子目录 `.gemini/` 下：这个目录本身就是 Gemini 席的家目录（`GEMINI_CLI_HOME`，接入端补齐账号状态的链接），
- *  `.gemini/settings.json` 是它的用户设置、`.gemini/GEMINI.md` 是全局上下文文件（席位提示词，进模型的 system instruction）。 */
-export type SeatFileName = "mcp-config.json" | "settings.json" | "model-catalog.json" | ".gemini/settings.json" | ".gemini/GEMINI.md";
+ *  只读的 Gemini 席另有一份 agent 定义（`GEMINI_READ_ONLY_AGENT_FILE`：Antigravity CLI 从工作区文件夹的 `.agents/agents/` 下按名字找，
+ *  这个目录本身作为 `--add-dir` 交给它，engine/gemini-session.ts）。 */
+export const GEMINI_READ_ONLY_AGENT = "genkiai-readonly";
+export const GEMINI_READ_ONLY_AGENT_FILE = `.agents/agents/${GEMINI_READ_ONLY_AGENT}.md` as const;
+/** Gemini 席给 ask-user 服务的一份小文件：会话每轮把 Studio 的轮号写进去（engine/gemini-session.ts `writeTurnFile`）。 */
+export const GEMINI_TURN_FILE = "turn" as const;
+export type SeatFileName = "mcp-config.json" | "settings.json" | "model-catalog.json" | typeof GEMINI_READ_ONLY_AGENT_FILE | typeof GEMINI_TURN_FILE;
 export interface SeatFile {
   name: SeatFileName;
-  /** Studio 渲染好的全文（JSON；`GEMINI.md` 是 Markdown）。 */
+  /** Studio 渲染好的全文（JSON）。 */
   content: string;
 }
 
@@ -221,8 +225,9 @@ export class SeatFileSet {
    * Studio 重启后接回的引擎席：落账 tag 里记着上一个进程写的目录（Studio 视角）。只认本 ctx 的配置父目录下、`<key>` 形状对得上的
    * 那一级 —— 单元 ⇒ `<tmp 根>/<单元>/cfg/<key>`；非单元 ⇒ `<根>/genkiai-seat-cfg-<本实例>-XXXXXX/<key>`（上一个 Studio 进程的父目录，
    * 删之前再核一遍它是 Studio 建的普通目录）。账是自己写的，但删目录之前不信任何形状以外的东西。对不上 ⇒ null（不删）。
+   * `rewritable`：接回之后还要接着覆盖写的那几份（Gemini 席的轮号文件）；它们没有机器路径（`pathOf` 仍是 null），只能 `rewrite`。
    */
-  static adopt(ctx: TenantCtx, recorded: unknown): SeatFileSet | null {
+  static adopt(ctx: TenantCtx, recorded: unknown, rewritable: readonly SeatFileName[] = []): SeatFileSet | null {
     if (typeof recorded !== "string" || !isAbsolute(recorded)) return null;
     const key = basename(recorded);
     const parent = dirname(recorded);
@@ -230,14 +235,14 @@ export class SeatFileSet {
     if (spawnsAsUnit(ctx)) {
       const unit = seatUserFor(ctx)!;
       if (parent !== join(unitTmpBase(), unit, UNIT_CFG_DIR)) return null;
-      return new SeatFileSet(ctx, recorded, null, { dir: 0o700, file: 0o600, base: null }, new Set());
+      return new SeatFileSet(ctx, recorded, null, { dir: 0o700, file: 0o600, base: null }, new Set(rewritable));
     }
     const m = PLATFORM_BASE_RE.exec(basename(parent));
     if (!m || m[1] !== config.instance) return null;
     const root = dirname(parent);
     const envRoot = (process.env["STUDIO_SEAT_TMP_ROOT"] ?? "").trim();
     if (root !== tmpdir() && root !== envRoot) return null;
-    return new SeatFileSet(ctx, recorded, null, { dir: 0o700, file: 0o600, base: 0o700 }, new Set());
+    return new SeatFileSet(ctx, recorded, null, { dir: 0o700, file: 0o600, base: 0o700 }, new Set(rewritable));
   }
 
   /** 交给 CLI 的机器路径；这个集合里没有这份文件（或是接回来的集合）⇒ null。 */
@@ -246,7 +251,7 @@ export class SeatFileSet {
     return `${this.machineDir}/${name}`;
   }
 
-  /** 这个目录本身在工作机上的路径（Gemini 席把它当家目录）；接回来的集合 ⇒ null。 */
+  /** 这个目录本身在工作机上的路径（只读的 Gemini 席把它作为一个工作区文件夹交给 CLI）；接回来的集合 ⇒ null。 */
   get machineRoot(): string | null {
     return this.machineDir;
   }
@@ -287,10 +292,12 @@ export class SeatFileSet {
   private async put(name: SeatFileName, content: string): Promise<void> {
     const p = join(this.dir, name);
     const fs = unitFsFor(p);
-    // 子目录里的那几份（`.gemini/…`）：子目录与配置目录同一个模式
+    // 子目录里的那一份（`.agents/agents/…`）：子目录与配置目录同一个模式
     if (dirname(p) !== this.dir) {
       await fs.mkdir(dirname(p), { recursive: true, mode: this.modes.dir });
-      if (needsChmod(this.modes.dir)) await fs.chmod(dirname(p), this.modes.dir);
+      if (needsChmod(this.modes.dir)) {
+        for (let d = dirname(p); d !== this.dir && d.startsWith(this.dir); d = dirname(d)) await fs.chmod(d, this.modes.dir);
+      }
     }
     await fs.writeFile(p, content, { mode: this.modes.file });
     if (needsChmod(this.modes.file)) await fs.chmod(p, this.modes.file);

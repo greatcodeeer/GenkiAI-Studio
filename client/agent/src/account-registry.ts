@@ -14,27 +14,23 @@
  * 纪律（沿自 Studio 那几份，逐条保留）：缺省目录（`~/.claude` / `~/.codex`）= 「身份变量不设」语义；种子只在文件缺失 / 空名单时用（删掉的缺省账号
  * 不复活）；活跃账号不许删；缺省目录不许新增；写一律原子（同目录临时名 + rename）。
  *
- * gemini 的一行记的是**家目录**（席位的 `GEMINI_CLI_HOME`，CLI 的状态在它下面的 `.gemini/`）。缺省域（本机家目录：CLI 不设 `GEMINI_CLI_HOME`
- * 时用的 `~/.gemini`）与 `~/.claude` / `~/.codex` 同一条纪律：刻意留空、不是任何席位的身份 —— 漏注入落到一个没有凭据的域、当场失败。
- * 所以账号一的种子 = `GENKIAI_AGENT_GEMINI_HOME_DEFAULT` > 租户的 `GEMINI_CLI_HOME` > `~/.gemini-genki-1`，绝不是本机家目录；新账号
- * `~/.gemini-genki-<n>`（跳过已注册的与已存在的目录）。席位每次都显式设 `GEMINI_CLI_HOME`。
+ * gemini 的一行记的是**家目录**：Antigravity CLI（`agy`）的状态跟着 `$HOME` 走，每只 `agy` 进程的 `HOME` 就是这个目录，状态在它下面的 `.gemini/`
+ *（account-agy.ts）。接入端用户自己的家目录与 `~/.claude` / `~/.codex` 同一条纪律：不是任何席位的身份 —— 没带上账号环境的 `agy` 落到那里、没有令牌、当场失败。
+ * 所以账号一的种子 = `GENKIAI_AGENT_GEMINI_HOME_DEFAULT` > `~/.gemini-genki-1`，绝不是本机家目录；新账号 `~/.gemini-genki-<n>`（跳过已注册的与已存在的目录）。
  */
 import { createHash } from "node:crypto";
-import { chmodSync, chownSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { ACCOUNT_ID_RE, ACCOUNT_LABEL_MAX, type AccountProvider, type AccountProviderView, type AccountView, type AccountsView } from "@genkiai-studio/shared/agent-protocol";
+import { AGY_STATE_DIR, agyEmailOf, agyTokenLanded, recoverAgyTokenSetAside } from "./account-agy.js";
 import type { Logger } from "./log.js";
 
 export const CLAUDE_REGISTRY_FILE = "claude-account.json";
 export const CODEX_REGISTRY_FILE = "codex-account.json";
 export const GEMINI_REGISTRY_FILE = "gemini-account.json";
-/** Gemini CLI 的状态目录名（`<GEMINI_CLI_HOME>/.gemini`）与里面的三个文件：Google OAuth 凭据、登着的邮箱、用户设置。 */
-const GEMINI_DIR = ".gemini";
-const GEMINI_CREDS_FILE = "oauth_creds.json";
-const GEMINI_ACCOUNTS_FILE = "google_accounts.json";
-/** 重新签入期间上一份凭据搁在这个名字下（同目录、权限位不变）：签入没成就放回去，成了才删。 */
-const GEMINI_CREDS_SET_ASIDE = `${GEMINI_CREDS_FILE}.genkiai-prev`;
+/** 在用 Gemini 账号的指针（软链）的文件名：在接入端自己的 `accounts/` 目录里，路径固定。 */
+const GEMINI_ACTIVE_HOME_LINK = "gemini-active-home";
 /** 单元身份 codex auth.json 里 refresh_token 的占位串：实证占位 ⇒ codex 用有效 access token 正常跑且不改写；完全删除 ⇒ 跌回 API-key → 401。
  *  真 refresh_token 只留在 master（账号 home，0600 仅本进程）。单元里的副本自己刷不动，access token 一到期就死 ⇒ master 由接入端在到期前
  *  集中刷新（account.ts `tendCodexMasters`），换过之后 codex 凭据版本 +1，活着的席位在下一轮前重建、副本跟着重写。 */
@@ -54,10 +50,16 @@ export interface RegistryLocation {
   claudeOverride: boolean;
   codexOverride: boolean;
   importDirs: string[];
-  /** 账号一的缺省目录（旧形态租户实例的 BOOT_* 语义；null ⇒ `~/.claude` / `~/.codex` / 本机家目录）。 */
+  /** 账号一的缺省目录（旧形态租户实例的 BOOT_* 语义；null ⇒ `~/.claude` / `~/.codex`）。 */
   claudeHomeDefault: string | null;
   codexHomeDefault: string | null;
+  /** gemini 账号一的家目录（冒烟 / 运维显式给；null ⇒ `~/.gemini-genki-1`）。 */
   geminiHomeDefault: string | null;
+  /**
+   * `<GENKIAI_AGENT_DIR>/accounts/gemini-active-home`：一条软链，指向在用且登录着的 Gemini 账号的家目录（没有这样的账号 ⇒ 不在）。席位环境里的
+   * `AGY_HOME_ENV` 恒是这个路径，切号 / 签入只换链接的指向（account.ts `syncGeminiActiveHome`）。注册表用覆盖变量另给文件时它也在这里。
+   */
+  geminiActiveHomeLink: string;
   /** 决议 48 之前的 codex 活跃链接落点（只用来在启动时删残留，不再写）。 */
   legacyCodexActiveLink: string;
 }
@@ -92,7 +94,8 @@ export function registryLocationFromEnv(env: NodeJS.ProcessEnv, agentDir: string
     importDirs: imports,
     claudeHomeDefault: absOr(envStr(env, "GENKIAI_AGENT_CLAUDE_HOME_DEFAULT"), null) ?? (tenant ? absOr(envStr(env, "CLAUDE_CONFIG_DIR"), null) : null),
     codexHomeDefault: absOr(envStr(env, "GENKIAI_AGENT_CODEX_HOME_DEFAULT"), null) ?? (tenant ? absOr(envStr(env, "CODEX_HOME"), null) : null),
-    geminiHomeDefault: absOr(envStr(env, "GENKIAI_AGENT_GEMINI_HOME_DEFAULT"), null) ?? (tenant ? absOr(envStr(env, "GEMINI_CLI_HOME"), null) : null),
+    geminiHomeDefault: absOr(envStr(env, "GENKIAI_AGENT_GEMINI_HOME_DEFAULT"), null),
+    geminiActiveHomeLink: join(accounts, GEMINI_ACTIVE_HOME_LINK),
     legacyCodexActiveLink: join(studioData ?? LEGACY_DATA_DIR, LEGACY_CODEX_ACTIVE_LINK),
   };
 }
@@ -125,7 +128,7 @@ export interface CodexEntry {
   homeRaw: string;
   home: string;
 }
-/** gemini 的一行：`home` = 这个账号的 `GEMINI_CLI_HOME`（凭据在 `<home>/.gemini/oauth_creds.json`）。 */
+/** gemini 的一行：`home` = 这个账号的家目录（每只 `agy` 进程的 `HOME`；令牌文件见 account-agy.ts `agyTokenFile`）。 */
 export interface GeminiEntry {
   id: string;
   label: string;
@@ -201,65 +204,6 @@ export function codexEmailOf(home: string): string | null {
   return idTokenEmail(isRecord(tokens) ? tokens["id_token"] : null);
 }
 
-/** 这个 gemini 账号的 Google OAuth 凭据文件。 */
-export function geminiCredsFile(home: string): string {
-  return resolve(home, GEMINI_DIR, GEMINI_CREDS_FILE);
-}
-
-/**
- * 凭据文件在、解析得出、里面有非空的 refresh token 吗 —— 登录会话据它认「落盘了」，视图的 `loggedIn` 也是它（同一条判据）。只有 access token 的一份
- * 不算：它一小时内就过期、刷不动（活着的旧席位刷新时会写下这样一份），不能顶替、更不能让搁开的完整凭据被删掉。内容不出本函数。
- */
-export function geminiCredsLanded(home: string): boolean {
-  const parsed = readJson(geminiCredsFile(home));
-  const refresh = parsed?.["refresh_token"];
-  return typeof refresh === "string" && refresh.length > 0;
-}
-
-/** 凭据文件此刻的身份（inode + 修改时刻 + 大小；不在 ⇒ 空串）：登录会话拿它认「贴码之后这个文件被重写过」。CLI 写凭据是临时名 + rename，inode 必变。 */
-export function geminiCredsStamp(home: string): string {
-  const st = statSync(geminiCredsFile(home), { throwIfNoEntry: false });
-  return st ? `${st.ino}:${st.mtimeMs}:${st.size}` : "";
-}
-
-/**
- * 重新签入之前把上一份凭据搁到一边（CLI 见到可用的缓存凭据就不再问授权码；搁开之后「凭据落盘」说的才是这一次登录）。
- * 上一次没收尾留下的备份（接入端在登录中途没了）先按 `recoverGeminiSetAside` 处置再搁。没有凭据 ⇒ 什么都不做。
- */
-export function setAsideGeminiCreds(home: string): void {
-  recoverGeminiSetAside(home);
-  const file = geminiCredsFile(home);
-  if (existsSync(file)) renameSync(file, resolve(home, GEMINI_DIR, GEMINI_CREDS_SET_ASIDE));
-}
-
-/**
- * 登录收尾：`keepNew`（这一次登录的凭据落了）⇒ 删掉搁着的那份；否则把它放回去、盖掉此刻在那里的文件 —— 取消、超时、贴错码都不该把原来的登录弄没，
- * 而登录期间活着的旧席位刷新令牌时会在原处写下一份没有 refresh token 的凭据，那一份不能留下来顶替完整的旧凭据。没搁过 ⇒ 什么都不做。
- */
-export function restoreGeminiCreds(home: string, keepNew: boolean): void {
-  const aside = resolve(home, GEMINI_DIR, GEMINI_CREDS_SET_ASIDE);
-  if (!existsSync(aside)) return;
-  if (keepNew) rmSync(aside, { force: true });
-  else renameSync(aside, geminiCredsFile(home));
-}
-
-/** 没有登录会话可问的时候（接入端启动、下一次登录开头）处置残留的备份：原处的凭据是完整的一份（带 refresh token）才留它，否则放回备份。 */
-export function recoverGeminiSetAside(home: string): void {
-  restoreGeminiCreds(home, geminiCredsLanded(home));
-}
-
-/** `<home>/.gemini/google_accounts.json` 的 `active`（CLI 登录后记下的邮箱）；那里没有时退到凭据里 id_token 的 email（CLI 取邮箱那一步失败过）。 */
-export function geminiEmailOf(home: string): string | null {
-  const active = readJson(resolve(home, GEMINI_DIR, GEMINI_ACCOUNTS_FILE))?.["active"];
-  if (typeof active === "string" && active.trim()) return active.trim().slice(0, 320);
-  return idTokenEmail(readJson(geminiCredsFile(home))?.["id_token"]);
-}
-
-/** `google_accounts.json` 的修改时刻（登录会话据它认「邮箱是这一次登录写的」）；不在 ⇒ null。 */
-export function geminiAccountsFileMtime(home: string): number | null {
-  return statSync(resolve(home, GEMINI_DIR, GEMINI_ACCOUNTS_FILE), { throwIfNoEntry: false })?.mtimeMs ?? null;
-}
-
 /** master `auth.json` 里 access token 的元数据。没有令牌原文：`fingerprint` 只用来认「换没换过」。 */
 export interface CodexMasterFacts {
   /** access token 的 sha256 前 16 位 hex。 */
@@ -293,7 +237,7 @@ export class AccountRegistry {
   private readonly revisions: Record<AccountProvider, number> = { claude: 0, codex: 0, gemini: 0 };
   readonly claudeDefaultDir = expandHome("~/.claude");
   readonly codexDefaultDir = expandHome("~/.codex");
-  /** gemini 的缺省域 = 本机家目录（CLI 不设 `GEMINI_CLI_HOME` 时用的那个）：与 `~/.claude` / `~/.codex` 一样留空，种子不用它、`add` 拒它。 */
+  /** 接入端用户自己的家目录：不带账号环境的 `agy` 用的就是它，席位里的 shell 命令也回到它（account-agy.ts）。种子不用它、`add` 拒它。 */
   readonly geminiDefaultHome = expandHome("~");
   /** 这台机器管不管 Gemini 账号（UID 隔离的机器不管：视图里没有 gemini 这一段）。 */
   readonly geminiEnabled: boolean;
@@ -372,7 +316,7 @@ export class AccountRegistry {
     return { active: pickActive(raw?.["active"], accounts.map((a) => a.id)), accounts };
   }
 
-  /** 账号一的种子家目录：给了的缺省（显式变量 / 租户的 `GEMINI_CLI_HOME`）只要不是本机家目录就用它，否则 `~/.gemini-genki-1`。 */
+  /** 账号一的种子家目录：给了的缺省（`GENKIAI_AGENT_GEMINI_HOME_DEFAULT`）只要不是本机家目录就用它，否则 `~/.gemini-genki-1`。 */
   private geminiPrimaryHome(): string {
     const given = this.loc.geminiHomeDefault;
     return given && expandHome(given) !== this.geminiDefaultHome ? given : "~/.gemini-genki-1";
@@ -440,12 +384,12 @@ export class AccountRegistry {
     return { active: s.active, revision: this.revisions.codex, accounts };
   }
 
-  /** `dir` = CLI 的状态目录 `<home>/.gemini`；`loggedIn` = 凭据文件里有 refresh token（`geminiCredsLanded`，与登录会话认「落盘了」同一条判据）。 */
+  /** `dir` = CLI 的状态目录 `<home>/.gemini`；`loggedIn` = 令牌文件里有 refresh token（`agyTokenLanded`，与登录会话认「落盘了」同一条判据）；`email` = 令牌文件记的那个。 */
   private geminiView(): AccountProviderView {
     const s = this.gemini();
     const accounts = s.accounts.map((a): AccountView => ({
-      id: a.id, label: a.label.slice(0, ACCOUNT_LABEL_MAX), dir: join(a.home, GEMINI_DIR), isDefault: a.home === this.geminiDefaultHome, exists: existsSync(join(a.home, GEMINI_DIR)), email: geminiEmailOf(a.home),
-      loggedIn: geminiCredsLanded(a.home), hasToken: false, tokenExpiresAt: null, tokenRejectedAt: null, tokenIssuedAt: null,
+      id: a.id, label: a.label.slice(0, ACCOUNT_LABEL_MAX), dir: join(a.home, AGY_STATE_DIR), isDefault: a.home === this.geminiDefaultHome, exists: existsSync(join(a.home, AGY_STATE_DIR)), email: agyEmailOf(a.home),
+      loggedIn: agyTokenLanded(a.home), hasToken: false, tokenExpiresAt: null, tokenRejectedAt: null, tokenIssuedAt: null,
     }));
     return { active: s.active, revision: this.revisions.gemini, accounts };
   }
@@ -591,16 +535,16 @@ export class AccountRegistry {
   // ─── gemini ─────────────────────────────────────────────────────────────
 
   /**
-   * 启动时把上一个接入端在登录中途留下的凭据备份放回去（`recoverGeminiSetAside`）：不放回，那个账号在下一次签入之前一直显示没登录。
+   * 启动时把上一个接入端在登录中途留下的令牌备份放回去（`recoverAgyTokenSetAside`）：不放回，那个账号在下一次签入之前一直显示没登录。
    * 失败只记日志（账号面坏了不该拦接入端起来）。
    */
   restoreGeminiSetAsides(): void {
     if (!this.geminiEnabled) return;
     for (const a of this.gemini().accounts) {
       try {
-        recoverGeminiSetAside(a.home);
+        recoverAgyTokenSetAside(a.home);
       } catch (err) {
-        this.log.warn("gemini credentials set aside by an unfinished sign-in could not be restored", { accountId: a.id, err: err instanceof Error ? err.message : String(err) });
+        this.log.warn("gemini token set aside by an unfinished sign-in could not be restored", { accountId: a.id, err: err instanceof Error ? err.message : String(err) });
       }
     }
   }

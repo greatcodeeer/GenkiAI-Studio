@@ -28,7 +28,7 @@ const log = createLogger("config");
 
 /** env 指定的模型先按出厂换代表（`RETIRED_MODEL_IDS`）跟到后继，再过白名单。没有更新 env 的部署钉着旧 id 时留在原来的档位，不掉回角色默认。
  *  跟随之后仍不在白名单时归一回默认，并留一条可追查的警告：`reason` 说明是出厂目录里没有这个 id（没有后继的已下架档位 / 拼错），
- *  还是它在目录里、只是这个角色不收（`STUDIO_REVIEW_MODEL` 钉了 Gemini：review 跑手只会起 Claude / Codex）。 */
+ *  还是它在目录里、只是这个角色不收（今天的四个调用方 —— Dev / Design / Chat / Review —— 都收整份出厂目录，这一类只在传进更窄的白名单时出现）。 */
 export function normalizeModel(raw: string | undefined, allowed: ReadonlySet<string>, fallback: string, envName: string): string {
   if (raw === undefined || raw === "") return fallback;
   const id = followRetiredModelId(raw);
@@ -865,8 +865,8 @@ export function loadConfig(): StudioConfig {
       process.env["STUDIO_CLAUDE_MIN_VERSION"]?.trim() || mainConfig.claude_cli?.min_version?.trim() || DEFAULT_CLI_MIN_VERSION,
     // 与根仓 src/shared/models.ts 的 CLAUDE_CLI_MODEL 保持一致。
     // 旧部署的 env 可能还钉在已下架档位（sonnet/haiku）——不在白名单就归一回默认
-    // env 默认按角色收：STUDIO_MODEL / STUDIO_PLAN_MODEL / STUDIO_CHAT_MODEL 收出厂目录的任何一家（Claude / Codex / Gemini；
-    // Gemini 没有 effort 档，那个角色的生效 effort 是空串）；STUDIO_REVIEW_MODEL 只收 Claude / Codex。Assistant 没有 env 这一格。
+    // env 默认按角色收：STUDIO_MODEL / STUDIO_PLAN_MODEL / STUDIO_CHAT_MODEL / STUDIO_REVIEW_MODEL 都收出厂目录的任何一家
+    // （Claude / Codex / Gemini，各带自己的 effort 档）。Assistant 没有 env 这一格。
     model: normalizeModel(process.env["STUDIO_MODEL"], DEV_MODEL_WHITELIST, DEFAULT_DEV_MODEL, "STUDIO_MODEL"),
     // Dev 缺省 high（Ethan 2026-10-26：新建项目 Dev = Opus 5.5 high、Design = Opus 5.5 xhigh；2026-07-25 由 max 调到 xhigh，10-26 再调到 high；max 留给显式覆写）
     effort: resolveClaudeEffort(process.env["STUDIO_EFFORT"], "high"),
