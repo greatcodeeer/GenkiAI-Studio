@@ -77,6 +77,7 @@ import {
   sessionTargets,
   sessionTree,
   spawnBaseEnv,
+  seatRunsAsUnit,
   sudoersProbe,
   targetAlive,
   type PsRow,
@@ -935,8 +936,12 @@ export class ProcChannel implements Channel {
   private planFor(f: ProcSpawnFrame): SpawnPlan {
     const env = this.opts.env ?? process.env;
     const cmd = isEngineBin(f.cmd) ? resolveEngineBin(f.cmd) : f.cmd;
-    // Gemini 席位（`agy`）：工作目录或参数里 `--add-dir` 的目录（各自往上到仓库根）有 CLI 不问就执行的定制就不起（gemini-workspace-check.ts）
-    if (basename(f.cmd) === "agy") {
+    const host = seatHostFromEnv(env, this.opts.askUrl, this.opts.config.isolation);
+    // Gemini 席位（`agy`）：工作目录或参数里 `--add-dir` 的目录（各自往上到仓库根）有 CLI 不问就执行的定制就不起（gemini-workspace-check.ts）。
+    // 单元身份的席位不在这里查：单元的项目目录是 0700，接入端读不了（查不了就是拒）。那一道由 genkiai-seat-run 阶段二以单元身份做：定制那一半
+    // 查法相同，另多一条「上级目录是别的用户写得了的就拒」。凭据钩子只在装着的助手是带这一道的那一版时才放行单元的 agy 席位
+    //（account.ts `seatRunTakesAgyToken`）
+    if (basename(f.cmd) === "agy" && !seatRunsAsUnit({ projectId: f.ctx.projectId }, host, this.unitOf)) {
       const refusal = geminiSeatRefusal(f.cwd ?? process.cwd(), f.args);
       if (refusal) throw Object.assign(new Error(refusal), { code: "EPERM" });
     }
@@ -944,7 +949,7 @@ export class ProcChannel implements Channel {
     if (f.stdio === "pty" && !base["TERM"]) base["TERM"] = PTY_DEFAULT_TERM;
     const plan = planSpawn(
       { ctx: { projectId: f.ctx.projectId }, cmd, args: f.args, cwd: f.cwd, env: base, secrets: f.secrets, account: seatAccountOf(f.tag) },
-      seatHostFromEnv(env, this.opts.askUrl, this.opts.config.isolation),
+      host,
       { unitOf: this.unitOf, allowed: this.probe, ...(this.opts.credentials ? { credentials: this.opts.credentials } : {}) },
     );
     if (f.stdio !== "pty") return plan;

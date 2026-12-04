@@ -7,11 +7,15 @@
 - **Claude 模型**走 Claude CLI：仅开放 Read/Glob/Grep，禁写工具、MCP、hooks 和交互审批。
 - **Codex 模型**走 Codex CLI：read-only 沙箱。
 - **自建端点的模型**（provider `custom`）走 Claude CLI，工具限制同上。端点来自席位环境：`GENKIAI_REVIEW_BASE_URL`、`GENKIAI_REVIEW_AUTH_TOKEN`（端点不要 key 时为空）、`GENKIAI_REVIEW_MAX_CONTEXT_TOKENS`（可缺）。这一趟只带端点的 key，不带账号令牌，也不走平台额度。环境里的端点是 `GENKIAI_REVIEW_MODEL` 那个模型的：用 `--model=` 换成另一个自建模型时它在这里没有端点，不会拿第一个模型的端点与 key 去跑。缺端点地址（含这种情形）⇒ `{ok:false, error:"review_transport_missing"}`，什么都不起。会话认端点：session 表里随会话记端点地址的一个哈希（`reviewerEndpoint`，不含 key），管理员把模型挪到另一个端点后主审会话自动全新。
-- **Gemini 模型**走 Antigravity CLI（`agy`）的无头模式，以 `GENKIAI_AGY_HOME` 指向的账号家目录（工作机上在用的 Gemini 账号）为 HOME，prompt 走 stdin。reviewer 只读得到项目目录与本轮证据目录，没有 shell（`git log` / `git blame` 这类做不了）、不能联网。
+- **Gemini 模型**走 Antigravity CLI（`agy`）的无头模式，以 `GENKIAI_AGY_HOME` 指向的家目录为 HOME（工作机上在用的 Gemini 账号的家目录。UID 隔离的 Space 上是单元专用的 `agy` 家目录 `<租户根>/units/<单元>/gemini`，里面是那个账号令牌的副本），prompt 走 stdin。reviewer 只读得到项目目录与本轮证据目录，没有 shell（`git log` / `git blame` 这类做不了）、不能联网。
   - 读文件用 `agy` 自己的 `read_file`（按路径读一个文件）。`agy` 不给模型目录列表与搜索工具，这三样由跑手代答：reviewer 在回复末尾提一个 `<lookups>` 块（`list` 列目录、`find` 按文件名找、`grep` 按内容找，一块最多 8 条），跑手在自己进程里只读地查，再续接同一条会话把结果带回去。只查项目目录与证据目录，不跟符号链接，跳过 `.git` 与 `node_modules`，`grep` 是字面匹配；Gemini 账号自己的状态目录（令牌、会话）不列、不读，按目录在盘上的身份认，换一种大小写的写法也一样。一趟最多 12 轮，每轮多起一次 `agy`，所以 Gemini 的 pass 比别家慢。
   - 它自己报出做不了的检查，复核时照常补。
   - 环境里没有 `GENKIAI_AGY_HOME`、它指向的家目录里没有登录令牌（指针悬空也算）⇒ 不起 `agy`，`codexError` 是 `Gemini review needs a signed-in Gemini account on this host.`：请用户在 Subscription 里登录 Gemini，或给 Review 行换模型。
   - 项目（一直到仓库根）的 `.agents/`、`.agent/`、`_agents/`、`_agent/` 下有 `hooks.json`、`mcp_config.json`、`plugins` 或 `plugins.json` ⇒ Gemini reviewer 不起（`agy` 会不经询问执行它们），`codexError` 写明是哪个路径：请用户移走它，或给 Review 行换模型。这一趟挂上的每个目录都查（证据目录与跑手自己的临时目录的上级目录也算），每次起 `agy` 之前都查一遍；不在项目里的那种以 `The folder` 开头。
+  - 项目或这一趟挂上的目录，往上走到的任何一层是别的用户写得了的（谁都能写，或者同组能写而组不是本进程的）⇒ Gemini reviewer 不起：别人随时能往里放一份定制。`codexError` 以 `Other users of this host can write to`（项目）或 `The folder … lies in …, which other users of this host can write to`（挂上的目录）开头。请用户给 Review 行换模型，或把项目挪到别人写不了的目录。
+  - 跑手自己的临时目录与证据目录的父目录按这个次序取第一个别人写不了的：`GENKIAI_REVIEW_EVIDENCE_PARENT`、系统临时目录、缓存目录（`$XDG_CACHE_HOME/genkiai-review`，没有这个变量时 `~/.cache/genkiai-review`）。UID 隔离的 Space 上单元的临时目录在 `/var/tmp` 下面，所以那里用的是缓存目录。
+  - UID 隔离的 Space 上，Gemini 的家目录是单元自己写得了的。落令牌的一方给席位环境设 `GENKIAI_AGY_HOME_RESET=1`，跑手看到它就在每次起 `agy` 之前（审查的每一轮，以及清理旧会话的那条命令）把 `<家目录>/.gemini/config/`（`agy` 的全局定制目录）整个删掉。删不掉 ⇒ 不起，`codexError` 以 `The global configuration folder` 开头。母舰这类主机上的账号家目录没有这个变量，跑手不动它。
+  - 「别的用户写得了」还包括：那一层的属主是这台主机上的另一个单元（只读挂进来的兄弟项目目录），不论属主那一位写权限开没开。
   - `agy` 每次都把会话存进账号家目录。辅助 pass 跑完由跑手删掉自己那条；被宿主超时或 Stop 杀掉的 pass 来不及删，它的会话 ID 记在账号家目录的 `.genkiai-review-conversations/` 里，这台机器上下一趟 Gemini pass 开始时清掉。只删这本账里记着、且属主进程已经不在的会话。主审新开的会话在 session 表写成之前也一直记在账里：写成了账才放手；没写成（coverage 没认证、或写表失败）这条会话谁也续不上，CLI 当场删掉。
   - Gemini 账号的家目录落在项目或这一趟挂上的目录里面，或者项目或挂上的目录落在账号的状态目录（`.gemini`）里面 ⇒ Gemini reviewer 不起，`codexError` 以 `The Gemini account home` 或 `The folder` 开头（`agy` 自己那条「不许读状态目录」的规则按路径的写法比对，在不分大小写的卷上换个写法就读得到）：请用户换一个与账号家目录互不包含的项目目录，或给 Review 行换模型。
 

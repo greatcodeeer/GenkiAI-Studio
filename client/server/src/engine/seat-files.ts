@@ -31,7 +31,7 @@ import { agentLinkFor, agentPlaneStarted } from "../agent-client/boot.js";
 import type { AgentPackageSource, MachineRootsSource, SeatToolPaths } from "../agent-client/machine-path.js";
 import { localAgentPackage, MachinePathError, seatToolPaths } from "../agent-client/machine-path.js";
 import { seatUserFor, spawnsAsUnit } from "../units/identity.js";
-import { isUnitFsAbsent, machinePathFor, platformFs, unitFsFor, unitTmpBase } from "../units/fs.js";
+import { isUnitFsAbsent, machinePathFor, platformFs, unitFsFor, unitHomeBase, unitTmpBase } from "../units/fs.js";
 import type { TenantCtx } from "./tenant-env.js";
 
 const log = createLogger("seat-files");
@@ -52,6 +52,17 @@ export interface SeatFile {
 
 /** 单元临时区里放配置的子目录。 */
 const UNIT_CFG_DIR = "cfg";
+/**
+ * 要挂进工作区的那一种配置目录（`SeatFileSet.write` 的 `mounted`：只读 Gemini 席位把整个目录作为 `--add-dir` 交给 CLI）在单元家里的子目录：
+ * `<租户根>/units/<单元>/seat-cfg/<key>`。Antigravity CLI 从每个工作区文件夹一路往上找它不问就执行的定制，单元临时区往上是谁都能写的 `/var/tmp`，
+ * 这里往上每一层都只有 root 或单元自己写得了（units/fs.ts `unitHomeBase`）。
+ */
+const UNIT_MOUNTED_CFG_DIR = "seat-cfg";
+/** 一个单元放席位配置的两个父目录（Studio 视角）：临时区的那个恒有，家里的那个要有租户根。接回与清扫两个都认。 */
+function unitCfgParents(unit: string): string[] {
+  const home = unitHomeBase();
+  return [join(unitTmpBase(), unit, UNIT_CFG_DIR), ...(home ? [join(home, unit, UNIT_MOUNTED_CFG_DIR)] : [])];
+}
 /** 非单元席位的父目录名前缀：`genkiai-seat-cfg-<实例 8 位十六进制>-<mkdtemp 的 6 位>`。 */
 const PLATFORM_CFG_PREFIX = "genkiai-seat-cfg";
 const PLATFORM_BASE_RE = /^genkiai-seat-cfg-([0-9a-f]{8})-[A-Za-z0-9]{6}$/;
@@ -114,7 +125,7 @@ async function ownedPlainDir(p: string): Promise<boolean> {
 }
 
 /** 非单元父目录的根：`STUDIO_SEAT_TMP_ROOT`（Studio 自己的席位临时区根）核过属主 / 不是链接才用；否则 `os.tmpdir()`。 */
-async function platformCfgRoot(): Promise<string> {
+export async function platformCfgRoot(): Promise<string> {
   const r = (process.env["STUDIO_SEAT_TMP_ROOT"] ?? "").trim();
   if (r && isAbsolute(r)) {
     if (await ownedPlainDir(r)) return r;
@@ -146,10 +157,18 @@ function ensurePlatformBase(shared: boolean): Promise<{ root: string; base: stri
   return made;
 }
 
-/** 这只席位的配置目录落在哪（Studio 视角）+ 用什么模式。单元 ⇒ 单元临时区；否则平台临时区（本进程的父目录）。 */
-async function seatCfgBase(ctx: TenantCtx): Promise<{ base: string; modes: SeatFileModes; unit: string | null }> {
+/**
+ * 这只席位的配置目录落在哪（Studio 视角）+ 用什么模式。单元 ⇒ 单元临时区，`mounted`（目录要挂进 Gemini 的工作区）⇒ 单元在数据卷上的家
+ *（`UNIT_MOUNTED_CFG_DIR`）；否则平台临时区（本进程的父目录）。
+ */
+async function seatCfgBase(ctx: TenantCtx, mounted: boolean): Promise<{ base: string; modes: SeatFileModes; unit: string | null }> {
   if (spawnsAsUnit(ctx)) {
     const unit = seatUserFor(ctx)!;
+    if (mounted) {
+      const home = unitHomeBase();
+      if (!home) throw new Error("uid isolation: the units root is not configured — a seat config directory that the CLI mounts has no place");
+      return { base: join(home, unit, UNIT_MOUNTED_CFG_DIR), modes: { dir: 0o700, file: 0o600, base: null }, unit };
+    }
     return { base: join(unitTmpBase(), unit, UNIT_CFG_DIR), modes: { dir: 0o700, file: 0o600, base: null }, unit };
   }
   // 席位真正的身份：另一个用户（固定席位用户，且这个归属不是平台自己的）⇒ 它要读得到；否则私有
@@ -194,10 +213,13 @@ export class SeatFileSet {
     private readonly names: ReadonlySet<SeatFileName>,
   ) {}
 
-  /** 渲染好的文件写进这只席位的临时区（mkdir -p、写、按需 chmod）。没有文件 ⇒ null（不建目录）。失败照抛：CLI 读不到自己的配置就不该起。 */
-  static async write(ctx: TenantCtx, files: readonly SeatFile[]): Promise<SeatFileSet | null> {
+  /**
+   * 渲染好的文件写进这只席位的配置目录（mkdir -p、写、按需 chmod）。没有文件 ⇒ null（不建目录）。失败照抛：CLI 读不到自己的配置就不该起。
+   * `mounted`：这个目录会作为工作区文件夹交给 Antigravity CLI（只读 Gemini 席位）⇒ 单元席位的目录落在单元的家里（`seatCfgBase`）。
+   */
+  static async write(ctx: TenantCtx, files: readonly SeatFile[], opts: { mounted?: boolean } = {}): Promise<SeatFileSet | null> {
     if (files.length === 0) return null;
-    const { base, modes, unit } = await seatCfgBase(ctx);
+    const { base, modes, unit } = await seatCfgBase(ctx, opts.mounted === true);
     const dir = join(base, newKey());
     // 先算机器路径：接入端没报根 / 链路是远程而路径是控制面的（非单元席位）⇒ 在写任何东西之前就失败
     const machineDir = machinePathFor(dir, ctx);
@@ -223,7 +245,7 @@ export class SeatFileSet {
 
   /**
    * Studio 重启后接回的引擎席：落账 tag 里记着上一个进程写的目录（Studio 视角）。只认本 ctx 的配置父目录下、`<key>` 形状对得上的
-   * 那一级 —— 单元 ⇒ `<tmp 根>/<单元>/cfg/<key>`；非单元 ⇒ `<根>/genkiai-seat-cfg-<本实例>-XXXXXX/<key>`（上一个 Studio 进程的父目录，
+   * 那一级 —— 单元 ⇒ `<tmp 根>/<单元>/cfg/<key>` 或 `<units 根>/<单元>/seat-cfg/<key>`（`unitCfgParents`）；非单元 ⇒ `<根>/genkiai-seat-cfg-<本实例>-XXXXXX/<key>`（上一个 Studio 进程的父目录，
    * 删之前再核一遍它是 Studio 建的普通目录）。账是自己写的，但删目录之前不信任何形状以外的东西。对不上 ⇒ null（不删）。
    * `rewritable`：接回之后还要接着覆盖写的那几份（Gemini 席的轮号文件）；它们没有机器路径（`pathOf` 仍是 null），只能 `rewrite`。
    */
@@ -234,7 +256,7 @@ export class SeatFileSet {
     if (!KEY_RE.test(key) || join(parent, key) !== recorded) return null;
     if (spawnsAsUnit(ctx)) {
       const unit = seatUserFor(ctx)!;
-      if (parent !== join(unitTmpBase(), unit, UNIT_CFG_DIR)) return null;
+      if (!unitCfgParents(unit).includes(parent)) return null;
       return new SeatFileSet(ctx, recorded, null, { dir: 0o700, file: 0o600, base: null }, new Set(rewritable));
     }
     const m = PLATFORM_BASE_RE.exec(basename(parent));
@@ -337,9 +359,9 @@ export function seatMachinePaths(ctx: TenantCtx, opts: { cwd?: string | undefine
  * spawn 前：Studio 视角的 cwd / `--add-dir` 换成工作机上的机器路径（`seatMachinePaths`），席位要读的文件写进它自己的临时区。
  * 先换路径（纯计算，接入端没报根就在这里失败）、再写文件 —— 写了一半失败由 `SeatFileSet.write` 自己收拾。
  */
-export async function prepareSeatSpawn(ctx: TenantCtx, opts: { cwd?: string | undefined; addDirs?: readonly string[] | undefined; files: readonly SeatFile[] }): Promise<SeatSpawnPaths> {
+export async function prepareSeatSpawn(ctx: TenantCtx, opts: { cwd?: string | undefined; addDirs?: readonly string[] | undefined; files: readonly SeatFile[]; mounted?: boolean }): Promise<SeatSpawnPaths> {
   const { cwd, addDirs } = seatMachinePaths(ctx, opts);
-  const files = await SeatFileSet.write(ctx, opts.files);
+  const files = await SeatFileSet.write(ctx, opts.files, { mounted: opts.mounted === true });
   return { cwd, addDirs, files };
 }
 
@@ -469,7 +491,7 @@ export interface SeatFilesSweepResult {
 /**
  * Studio 不干净地退了（崩溃 / SIGKILL / 断电）之后留下的配置目录：没有落账、也不会有人接回的 key 目录收掉。开机对账**完成之后**跑一次
  *（那时 seat_sessions 里只剩真的会被接回的会话）：
- *   - 单元：每个活单元的 `<tmp 根>/<单元>/cfg/<key>` —— 不在 `keep` 里、且早于本进程起来（之后的是本进程自己刚写的）⇒ 删；
+ *   - 单元：每个活单元的 `<tmp 根>/<单元>/cfg/<key>` 与 `<units 根>/<单元>/seat-cfg/<key>` —— 不在 `keep` 里、且早于本进程起来（之后的是本进程自己刚写的）⇒ 删；
  *   - 非单元：平台临时区根下**本实例**的 `genkiai-seat-cfg-<实例>-XXXXXX`（不含本进程自己的父目录）—— 核过是 Studio 建的普通目录，
  *     不在 `keep` 里的 key 删掉，删空了父目录一并删。别的实例（同机另一个 Studio）的父目录一根手指都不碰。
  * 不抛：读不了 / 删不了只计数、记一条 WARN。
@@ -484,8 +506,7 @@ export async function sweepSeatConfigDirs(input: SeatFilesSweepInput): Promise<S
       out.errors += 1;
     }
   };
-  for (const unit of input.units) {
-    const cfgDir = join(unitTmpBase(), unit, UNIT_CFG_DIR);
+  for (const cfgDir of input.units.flatMap(unitCfgParents)) {
     let names: string[];
     try {
       names = (await unitFsFor(cfgDir).readdir(cfgDir)).filter((d) => d.isDirectory()).map((d) => d.name);

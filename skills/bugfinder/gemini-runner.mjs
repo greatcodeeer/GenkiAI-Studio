@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { constants, existsSync, lstatSync, mkdirSync, mkdtempSync, opendirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { open, readdir, rm } from "node:fs/promises";
-import { hostname, tmpdir } from "node:os";
+import { homedir, hostname, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 /** The reviewer's one caller-specific line; bugfinder passes its own `systemPrompt`. */
@@ -55,20 +55,62 @@ function physical(path) {
   }
 }
 
-/** The first process-starting customization that the CLI would load for the workspace folder `folder`, or null. Walks the
- *  lexical and the physical path. A folder without a repository root above it is checked up to the filesystem root. */
-function customizationFor(folder) {
+/** The directories whose customizations the CLI loads for the workspace folder `folder`: the folder and every directory
+ *  above it, for the lexical and the physical path. A folder without a repository root above it goes up to the filesystem
+ *  root. */
+function* workspaceChain(folder) {
   for (const start of new Set([resolve(folder), physical(folder)])) {
     for (let dir = start; ; dir = dirname(dir)) {
-      for (const root of CUSTOMIZATION_ROOTS) {
-        for (const entry of PROCESS_STARTING_ENTRIES) {
-          const path = join(dir, root, entry);
-          if (present(path)) return path;
-        }
-      }
+      yield dir;
       if (present(join(dir, ".git")) || dirname(dir) === dir) break;
     }
   }
+}
+
+/** The first process-starting customization that the CLI would load for the workspace folder `folder`, or null. */
+function customizationFor(folder) {
+  for (const dir of workspaceChain(folder)) {
+    for (const root of CUSTOMIZATION_ROOTS) {
+      for (const entry of PROCESS_STARTING_ENTRIES) {
+        const path = join(dir, root, entry);
+        if (present(path)) return path;
+      }
+    }
+  }
+  return null;
+}
+
+/** The uid range of the units of a UID-isolated GenkiAI host (the root helper genkiai-seat-run: `UID_BASE`, `NUM_MAX`). */
+const UNIT_UID_BASE = 30000;
+const UNIT_NUM_MAX = 9999;
+
+/** Whether the mode bits and the owner of a directory let a user other than this process's add an entry to it: everyone
+ *  can write it (the sticky bit does not stop a new entry); a group that is not this process's own can; or its owner is
+ *  another unit of the host (a sibling project that this unit may only read belongs to that unit; the owner's write bit
+ *  is not looked at, because the owner can set it again at any time).
+ *  Root and the platform's own user (the owner of the directories above the projects) do not count: the sign-in comes
+ *  from the platform. Exported for tests. */
+export function modeOpenToOthers({ mode, uid, gid }, { euid, egid }) {
+  if ((mode & 0o002) !== 0) return true;
+  if ((mode & 0o020) !== 0 && gid !== egid) return true;
+  return uid !== euid && uid > UNIT_UID_BASE && uid <= UNIT_UID_BASE + UNIT_NUM_MAX;
+}
+
+/** Whether a user other than this process's can add an entry to `dir` (modeOpenToOthers). A directory that does not
+ *  exist counts as no. One that cannot be examined counts as yes. */
+function othersCanWrite(dir) {
+  if (process.platform === "win32") return false;
+  try {
+    return modeOpenToOthers(statSync(dir), { euid: process.geteuid(), egid: process.getegid() });
+  } catch (error) {
+    return error?.code !== "ENOENT" && error?.code !== "ENOTDIR";
+  }
+}
+
+/** The first directory of the chain of `folder` that another user can write, or null. Such a user can add a
+ *  customization there at any time, also between the check and the start of the CLI. */
+function writableByOthersFor(folder) {
+  for (const dir of workspaceChain(folder)) if (othersCanWrite(dir)) return dir;
   return null;
 }
 
@@ -77,11 +119,61 @@ function customizationFor(folder) {
 export function geminiWorkspaceRefusal(projectPath, folders = []) {
   const inProject = customizationFor(projectPath);
   if (inProject) return `The project contains ${inProject}. The Antigravity CLI would run it in this read-only pass. Remove or rename it, or pick another Review model.`;
+  const projectOpen = writableByOthersFor(projectPath);
+  if (projectOpen) return `Other users of this host can write to ${projectOpen}, the project or a directory above it. Any of them could add a customization that the Antigravity CLI would run in this read-only pass. Pick another Review model.`;
   for (const folder of folders) {
     const found = customizationFor(folder);
     if (found) return `The folder ${folder} of this pass is covered by ${found}. The Antigravity CLI would run it in this read-only pass. Remove or rename it, or pick another Review model.`;
+    const open = writableByOthersFor(folder);
+    if (open) return `The folder ${folder} of this pass lies in ${open}, which other users of this host can write to. Any of them could add a customization that the Antigravity CLI would run in this read-only pass. Pick another Review model.`;
   }
   return null;
+}
+
+/** The CLI also runs the hooks, MCP servers and plugins of its global configuration folder, `<home>/.gemini/config/`,
+ *  in every run. In a unit of a UID-isolated host the home is a directory of the unit, which code of the unit can write
+ *  after the seat started. The side that installed the sign-in there sets `GENKIAI_AGY_HOME_RESET=1` (genkiai-seat-run,
+ *  the node preload of the agent), and a pass then removes that folder before every start of the CLI: what is left is
+ *  the state of a home that was just signed in. An account home of the host itself has no such variable and is left as
+ *  it is. Returns why the folder could not be removed, or null. Exported for tests. */
+export function resetManagedGlobalConfig(home, env = process.env) {
+  if (env.GENKIAI_AGY_HOME_RESET !== "1") return null;
+  const folder = join(home, ".gemini", "config");
+  // Renamed away first, then removed: passes that run side by side (and a CLI that writes its own file back) never meet
+  // in the middle of one removal.
+  const doomed = `${folder}.rm-${process.pid}-${randomBytes(4).toString("hex")}`;
+  try {
+    try {
+      renameSync(folder, doomed);
+    } catch (error) {
+      if (error?.code === "ENOENT") return null;
+      throw error;
+    }
+    rmSync(doomed, { recursive: true, force: true });
+    return null;
+  } catch (error) {
+    return `The global configuration folder ${folder} of the Gemini home could not be cleared (${error?.code ?? error}). The Antigravity CLI would run what it holds in this read-only pass. Remove it, or pick another Review model.`;
+  }
+}
+
+/** The parent of the folders that a pass attaches to the CLI (its own scratch folder, and the evidence folder of the
+ *  review CLI). The first of these that no other user can write, all the way up: the parent the caller supplies
+ *  (`GENKIAI_REVIEW_EVIDENCE_PARENT`), the temp directory, the cache directory of this user. Where the temp directory lies
+ *  under a world-writable one (`/tmp`, `/var/tmp`: the unit temp directories of a UID-isolated host) a pass cannot use it:
+ *  `geminiWorkspaceRefusal` refuses a folder there. When none qualifies the first one is returned, and the refusal says
+ *  why. Exported for the review CLI and for tests. */
+export function geminiScratchParent(env = process.env) {
+  const cache = env.XDG_CACHE_HOME?.trim() ? join(env.XDG_CACHE_HOME.trim(), "genkiai-review") : join(homedir(), ".cache", "genkiai-review");
+  const candidates = [env.GENKIAI_REVIEW_EVIDENCE_PARENT?.trim() || null, tmpdir(), cache].filter((dir) => typeof dir === "string" && isAbsolute(dir));
+  for (const dir of candidates) {
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+    } catch {
+      continue;
+    }
+    if (!writableByOthersFor(dir)) return dir;
+  }
+  return candidates[0] ?? tmpdir();
 }
 
 /** The per-run settings. Default mode never approves an edit by itself. Each deny rule is a hard refusal that the model sees
@@ -411,6 +503,8 @@ function forgetConversation(id, home, env, until = Date.now() + LEDGER_SWEEP_MS)
     // The command starts no agent run. It still gets a working directory that no project or temp folder can put a customization above.
     const cwd = resolve(sep);
     if (customizationFor(cwd)) return done(false);
+    // This command is a start of the CLI too: a managed home is cleared before it (resetManagedGlobalConfig).
+    if (resetManagedGlobalConfig(home) !== null) return done(false);
     const left = until - Date.now();
     if (left <= 0) return done(false);
     let child, err = "", expired = false, killer = null;
@@ -533,7 +627,7 @@ export async function runGeminiOnce({ prompt, projectPath, model, effort, existi
     try {
       // The agent definition lives in a folder of its own, attached as a workspace folder. Its name is random, so no
       // agent of the project can take its place.
-      scratch = mkdtempSync(join(process.env.GENKIAI_REVIEW_EVIDENCE_PARENT || tmpdir(), "genkiai-gemini-pass-"));
+      scratch = mkdtempSync(join(geminiScratchParent(), "genkiai-gemini-pass-"));
     } catch (error) {
       return { error: String(error) };
     }
@@ -561,7 +655,7 @@ export async function runGeminiOnce({ prompt, projectPath, model, effort, existi
         writeFileSync(join(scratch, ".agents", "agents", `${agent}.md`), agentDefinition(agent, system));
         // Checked right before every start, for the working directory and for every attached folder: a customization
         // above any of them would start processes in this run.
-        const refusal = geminiWorkspaceRefusal(projectPath, [...folders]);
+        const refusal = geminiWorkspaceRefusal(projectPath, [...folders]) ?? resetManagedGlobalConfig(home);
         if (refusal) return done({ spawnError: refusal });
         // The deny rule on the state directory is matched by spelling (measured on 1.5.23: on a case-insensitive volume
         // another spelling of the path is read). It only holds while the state directory and every folder of the run

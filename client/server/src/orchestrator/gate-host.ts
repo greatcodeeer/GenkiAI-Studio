@@ -25,20 +25,19 @@
  */
 import type { KillIntent } from "../kill-intent.js";
 import { createHash } from "node:crypto";
-import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { workMachineRemote } from "../agent-client/boot.js";
 import { linkOutcomeOf, type LinkOutcome } from "../agent-client/child.js";
 import { HeadTailBuffer } from "../cli-exit.js";
 import { signalOfExit } from "../engine/exit-incident.js";
 import { killTenant, tenantSpawn, type TenantChild, type TenantCtx } from "../engine/exec.js";
-import { seatMachinePath } from "../engine/seat-files.js";
+import { platformCfgRoot, seatMachinePath } from "../engine/seat-files.js";
 import { platformKeySecrets } from "../model-config.js";
 import { reviewModelEnvironment, reviewModelSecrets } from "../project-settings.js";
 import { GitCommandError, gitExec } from "../git-exec.js";
 import { seatUserFor } from "../units/identity.js";
 import { createLogger } from "../log.js";
-import { unitFsFor, unitTmpDirFor, type UnitFs } from "../units/fs.js";
+import { unitFsFor, unitHomeBase, unitTmpDirFor, type UnitFs } from "../units/fs.js";
 import { HOST_REPORT_CAP } from "./templates.js";
 import type { HostAuditShas } from "./verify-evidence.js";
 import { parseUnitName } from "@genkiai-studio/shared/agent-protocol";
@@ -690,13 +689,18 @@ export function createGateHost(opts: { repoRoot: string; skillsRoot?: string; ti
    * `GENKIAI_MODEL_CATALOG_PATH`（内容 = `opts.modelCatalogJson()`，与席位 seat-files 那份相同）。audit @ 84a0f226 #1：拆分工作机上播种的 skills 根旁边
    * 没有 client/shared，review 的 cli.mjs 按自身位置找不到目录。review 的证据目录也在里面。
    * 2026-09-24 · 以席位身份跑时 tmpdir 下平台建的 0700 目录席位写不进，席位建的 0700 子目录平台又删不掉 ⇒ 固定席位（切换前）落状态根的 data/；
-   * uid 隔离开着（席位 = 项目单元，决议 31 ⑥）落该单元的本地 TMPDIR `/var/tmp/genkiai-units/<单元>/review-evidence/`（0700 归单元，别的项目读不到），
-   * 由该单元的助手建 / 删（`unitFsFor`）。没传 modelCatalogJson（冒烟）⇒ 不写目录文件、不设变量，跑手按自身位置回落。
+   * uid 隔离开着（席位 = 项目单元，决议 31 ⑥）落该单元在数据卷上的家 `<租户根>/units/<单元>/review-evidence/`（0700 归单元，别的项目读不到），
+   * 由该单元的助手建 / 删（`unitFsFor`）。不落单元的本地 TMPDIR：它在 `/var/tmp` 下面，那一层谁都能写，Gemini reviewer 把证据目录挂进
+   * Antigravity CLI 的工作区，CLI 从工作区文件夹一路往上找它不问就执行的定制（units/fs.ts `unitHomeBase`）。没有 units 根（冒烟）⇒ 回落单元的 TMPDIR。
+   * 平台自己的身份跑（没有席位用户）时同一个道理：系统临时目录在 Linux 上是谁都能写的 `/tmp`，Gemini reviewer 不肯用它下面的目录、改用自己的缓存目录，
+   * 这里被 SIGKILL 之后的清理就够不到。所以与席位配置同一个根（engine/seat-files.ts `platformCfgRoot`：`STUDIO_SEAT_TMP_ROOT` 是 Studio 自己的真目录就用它，
+   * 自部署镜像里是 0700 的 `/app-seat-tmp`；否则系统临时目录）。没传 modelCatalogJson（冒烟）⇒ 不写目录文件、不设变量，跑手按自身位置回落。
    */
   async function openHostScratch(projectId: string, seatUser: string | null, prefix: string): Promise<{ dir: string; fs: UnitFs; env: Record<string, string>; close: () => Promise<void> }> {
+    const unitHome = seatUser && parseUnitName(seatUser) ? unitHomeBase() : null;
     const base = seatUser
-      ? parseUnitName(seatUser) ? join(unitTmpDirFor({ projectId }), "review-evidence") : join(stateRoot, "data", "review-evidence")
-      : tmpdir();
+      ? parseUnitName(seatUser) ? (unitHome ? join(unitHome, seatUser, "review-evidence") : join(unitTmpDirFor({ projectId }), "review-evidence")) : join(stateRoot, "data", "review-evidence")
+      : await platformCfgRoot();
     const fs = unitFsFor(base);
     if (seatUser) await fs.mkdir(base, { recursive: true });
     const dir = await fs.mkdtemp(join(base, prefix));

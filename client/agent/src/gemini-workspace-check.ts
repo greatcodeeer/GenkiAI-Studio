@@ -5,7 +5,9 @@
  * 四个目录名（`GEMINI_CUSTOMIZATION_DIRS`）下的 hook、MCP 服务与插件（`GEMINI_PROCESS_STARTING_ENTRIES`）都会被它起成进程。项目目录是席位
  *（与项目里的人）写得了的，所以这几样等于「以席位的身份、带着席位的环境执行项目里写的命令」，而且绕过 Studio 给席位定的工具与权限。
  * CLI 没有关掉它的开关，不读它的办法只剩不在：有就不起。与 review / bugfinder 里 Gemini 跑手的检查（skills/review/gemini-runner.mjs
- * `geminiWorkspaceRefusal`）查的是同一张表、同一种走法。
+ * `geminiWorkspaceRefusal`）、root 侧助手的检查（genkiai-seat-run `agy_workspace_refusal`，单元身份的席位由它查）查的是同一张表、同一种走法。
+ * 那两处另多一条：往上走到的任何一层目录是别的用户写得了的就拒（别人随时能往里放一份）。这里没有那一条：这里只查宿主身份的席位，
+ * 它们与接入端、与彼此都是同一个用户。
  */
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";

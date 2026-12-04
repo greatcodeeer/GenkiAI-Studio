@@ -54,6 +54,64 @@ if (b64 !== undefined) {
 }
 `;
 export const CODEX_AUTH_PRELOAD_URL = `data:text/javascript,${encodeURIComponent(CODEX_AUTH_PRELOAD_SRC)}`;
+/** 单元 Gemini 凭据的 env 键（= genkiai-seat-run AGY_TOKEN_ENV）：Antigravity 令牌文件的副本 base64（account-agy.ts `agyTokenBlob`）；空串 = 所选账号没有可用令牌 ⇒ 清掉残留副本。 */
+export const AGY_TOKEN_ENV = "GENKIAI_AGY_TOKEN_B64";
+/**
+ * 单元里 Gemini 这几件的契约版本名（= genkiai-seat-run `AGY_UNIT_CONTRACT`）：专用家目录、家目录与工作区的检查、落令牌的次序。
+ * 接入端在这台机器上装着的 genkiai-seat-run 里找到这个串，才给单元发令牌副本、才起单元的 `agy` 席位（account.ts `seatRunTakesAgyToken`）。
+ * root 助手这几件的做法一变就换一个名字：接入端包先到、root 助手后刷的那一段里，新接入端不配着旧助手发令牌。
+ */
+export const AGY_UNIT_CONTRACT = "agy-unit-contract-3";
+/** 单元专用的 `agy` 家目录在 `<租户根>/units/<单元>/` 下的名字（与 `claude` / `codex` 并排，`unitEnvFor`）。 */
+const UNIT_AGY_HOME_DIR = "gemini";
+/**
+ * 单元 node 跑手落 Gemini 令牌副本的预载（跑手里的 Gemini reviewer 读它）。语义与 genkiai-seat-run 阶段二 `install_agy_credentials`
+ * 不 strict 的那一种相同：`GENKIAI_AGY_HOME`（`unitEnvFor` 给的专用家目录，不是单元的通用家目录）与里面两层目录建成 0700（不是真目录 ⇒ 出错）；
+ * 它的全局定制目录 `.gemini/config/` 整个删掉（先改名拿走再删；单元里别的代码放进去的 hook / MCP 服务不留给 reviewer）；blob ⇒ `<专用家目录>/.gemini/antigravity-cli/antigravity-oauth-token` 0600
+ *（tmp + rename）；空串 ⇒ 只删掉残留副本，不建专用家目录。落了令牌才把 `GENKIAI_AGY_HOME` 留在跑手环境里，并设 `GENKIAI_AGY_HOME_RESET=1`
+ *（reviewer 跑手每次起 `agy` 之前自己再清空一次全局定制）；其余情形（含出错：stderr 记一行）两个键都没有，跑手照起：
+ * 跑手里起哪家的 reviewer 由 Review 行定，Gemini 的事出问题不该挡住别家。三个变量继承来的值都先从环境里拿掉。
+ */
+const AGY_TOKEN_PRELOAD_SRC = `import { chmodSync, lstatSync, mkdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+const b64 = process.env.GENKIAI_AGY_TOKEN_B64;
+const home = process.env.GENKIAI_AGY_HOME;
+delete process.env.GENKIAI_AGY_TOKEN_B64;
+delete process.env.GENKIAI_AGY_HOME;
+delete process.env.GENKIAI_AGY_HOME_RESET;
+if (b64 === "") {
+  try { if (home && home.startsWith("/")) unlinkSync(home + "/.gemini/antigravity-cli/antigravity-oauth-token"); } catch (e) {
+    if (e.code !== "ENOENT" && e.code !== "ENOTDIR") process.stderr.write("genkiai: the stale Gemini token copy was not removed (" + e.message + ")\\n");
+  }
+} else if (b64 !== undefined) {
+  try {
+    if (!home || !home.startsWith("/")) throw new Error("GENKIAI_AGY_HOME is unset");
+    const privateDir = (dir) => {
+      try { mkdirSync(dir, { mode: 0o700 }); } catch (e) { if (e.code !== "EEXIST") throw e; }
+      if (!lstatSync(dir).isDirectory()) throw new Error(dir + " is not a directory");
+      chmodSync(dir, 0o700);
+    };
+    const dir = home + "/.gemini/antigravity-cli";
+    for (const d of [home, home + "/.gemini", dir]) privateDir(d);
+    const doomed = home + "/.gemini/config.rm-" + process.pid + "-" + Math.random().toString(36).slice(2, 10);
+    let taken = true;
+    try { renameSync(home + "/.gemini/config", doomed); } catch (e) { if (e.code !== "ENOENT") throw e; taken = false; }
+    if (taken) rmSync(doomed, { recursive: true, force: true });
+    const path = dir + "/antigravity-oauth-token";
+    const data = Buffer.from(b64, "base64");
+    JSON.parse(data.toString("utf8"));
+    const tmp = path + ".tmp-" + process.pid;
+    try { unlinkSync(tmp); } catch {}
+    writeFileSync(tmp, data, { mode: 0o600, flag: "wx" });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, path);
+    process.env.GENKIAI_AGY_HOME = home;
+    process.env.GENKIAI_AGY_HOME_RESET = "1";
+  } catch (e) {
+    process.stderr.write("genkiai: the Gemini token copy was not installed (" + (e && e.message ? e.message : String(e)) + "); this runner starts without Gemini credentials\\n");
+  }
+}
+`;
+export const AGY_TOKEN_PRELOAD_URL = `data:text/javascript,${encodeURIComponent(AGY_TOKEN_PRELOAD_SRC)}`;
 
 /** 设备预览基础设施的负载归属（= Studio `instanceWorkloadCtx("xcode-host")`）。 */
 export const XCODE_HOST_CTX = "instance:xcode-host";
@@ -210,11 +268,13 @@ export interface SeatCredentialOpts {
   account: SeatAccountRef | null;
   scope: "host" | "unit";
   customEndpoint: boolean;
+  /** 这只负载的环境里 Review 行的 provider 是不是 gemini（`REVIEW_PROVIDER_ENV`）：单元里只有这样的 claude / codex 席位与 node 跑手才拿 Gemini 的令牌副本。 */
+  geminiReview: boolean;
 }
 /**
  * W6 凭据钩子（模型账号，E11 —— 账号通道 2-8 装，account.ts `seatCredentials`）：返回要并进席位环境的键，值 `null` = 删掉这个键（缺省账号目录的
  * 语义是「身份变量不设」，并集表达不了删除）。没装 ⇒ env 不动。`bin` = 席位二进制（claude / codex / agy / 包管理器），或 node 跑手（`node`：
- * 给它里面再起的 CLI 用）。钩子可以抛（带 code）：这一次不起，原因原样回给 Studio（指名的账号已不在、单元身份的 agy 席位）。
+ * 给它里面再起的 CLI 用）。钩子可以抛（带 code）：这一次不起，原因原样回给 Studio（指名的账号已不在、这台机器起不了 agy 席位）。
  */
 export type SeatCredentials = (ctx: SeatCtx, bin: string, opts: SeatCredentialOpts) => Record<string, string | null> | null;
 
@@ -293,13 +353,35 @@ function execUserFrom(env: NodeJS.ProcessEnv): string | null {
 }
 
 /**
- * 席位以接入端自己的身份跑吗：隔离关着、也没有（与接入端不同的）固定席位用户。Gemini 账号只在这样的机器上管（account.ts）：账号的家目录
- * 由接入端以 0700 建，另一个用户进不去。固定席位用户的名字不合规 ⇒ 假（起席位时同一处判成 EPERM）。
+ * 席位以接入端自己的身份跑吗：隔离关着、也没有（与接入端不同的）固定席位用户。这样的机器上 `agy` 席位直接用账号的家目录（account.ts）：
+ * 它由接入端以 0700 建，另一个用户进不去。固定席位用户的名字不合规 ⇒ 假（起席位时同一处判成 EPERM）。
  */
 export function seatsRunAsAgent(env: NodeJS.ProcessEnv, isolation: boolean): boolean {
   if (isolation) return false;
   try {
     return execUserFrom(env) === null;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 这台机器管不管 Gemini 账号（account.ts 文件头）：席位以接入端自己的身份跑，或者 UID 隔离开着（单元身份的席位拿令牌副本，`AGY_TOKEN_ENV`）。
+ * 剩下的一种不管：隔离关着、席位以另一个固定的 OS 用户跑（它进不了账号的家目录，也没有 fd-3 这条私有通道）。
+ */
+export function geminiSeatsSupported(env: NodeJS.ProcessEnv, isolation: boolean): boolean {
+  return isolation || seatsRunAsAgent(env, isolation);
+}
+
+/**
+ * 这个负载是不是以单元身份起（隔离开着、归属对得上一个单元）。查不到单元 ⇒ 假：`planSpawn` 随后在同一处抛。
+ * proc.ts 据它决定 `agy` 的工作区检查在哪里做：单元的项目目录是 0700，接入端自己读不了，那一道由 genkiai-seat-run 阶段二以单元身份做。
+ */
+export function seatRunsAsUnit(ctx: SeatCtx, host: SeatHost, unitOf: UnitLookup): boolean {
+  if (!host.isolation) return false;
+  try {
+    const user = seatUserFor(ctx, host, unitOf);
+    return user !== null && !!parseUnitName(user);
   } catch {
     return false;
   }
@@ -349,7 +431,9 @@ export function seatEnv(env: Readonly<Record<string, string>>, secrets?: Readonl
 
 /**
  * 单元用户的环境修正（决议 29 ④ / 40 ②）：平台的 HOME / XDG_CONFIG_HOME / CLI 家目录 / GENKIAI_ROOT / PM2_HOME 不带过去，
- * 缓存与临时区指到单元的本地目录，CLI 家目录钉在租户根 `units/<user>/{claude,codex}`（gemini 在单元里没有账号：平台的 `AGY_HOME_ENV` 只摘掉）。非单元用户（固定席位）原样。
+ * 缓存与临时区指到单元的本地目录，CLI 家目录钉在租户根 `units/<user>/{claude,codex,gemini}`。`agy` 没有改家目录的变量，它的家目录就是进程的 `HOME`：
+ * 平台的 `AGY_HOME_ENV`（指针）换成单元专用的那个目录，落盘的一方（genkiai-seat-run 阶段二 / node 跑手的预载）落了令牌副本才把它留在席位环境里，
+ * `agy` 席位的 `HOME` 由阶段二定成它。专用目录不是单元的通用家目录：那里谁都往里写，而 `agy` 不问就执行家目录里的全局定制。非单元用户（固定席位）原样。
  * GENKIAI_TENANT_ROOT 缺席 ⇒ 抛（fail closed：不知道家目录在哪就不起，绝不退回平台目录）。
  */
 export function unitEnvFor(user: string, env: Readonly<Record<string, string>>, tenantRoot: string | null): Record<string, string> {
@@ -366,6 +450,7 @@ export function unitEnvFor(user: string, env: Readonly<Record<string, string>>, 
     CLOAK_SESSION_DIR: `${tmp}/cloak-sessions`,
     CLAUDE_CONFIG_DIR: `${tenantRoot}/units/${user}/claude`,
     CODEX_HOME: `${tenantRoot}/units/${user}/codex`,
+    [AGY_HOME_ENV]: `${tenantRoot}/units/${user}/${UNIT_AGY_HOME_DIR}`,
     // skill 跑手（review / bugfinder）的状态根：单元自己的家，平台 0770 的 data/ 单元写不进
     GENKIAI_ROOT: `${tenantRoot}/units/${user}`,
   };
@@ -412,7 +497,7 @@ export function isCustomAnthropicEndpoint(baseUrl: string | undefined): boolean 
 function withSeatCredentials(env: Record<string, string>, command: string, ctx: SeatCtx, hook: SeatCredentials | undefined, account: SeatAccountRef | null | undefined, scope: "host" | "unit"): Record<string, string> {
   if (!hook) return env;
   const customEndpoint = isCustomAnthropicEndpoint(env["ANTHROPIC_BASE_URL"]);
-  const extra = hook(ctx, basename(command), { account: account ?? null, scope, customEndpoint });
+  const extra = hook(ctx, basename(command), { account: account ?? null, scope, customEndpoint, geminiReview: env[REVIEW_PROVIDER_ENV] === "gemini" });
   if (!extra) return env;
   const out = { ...env };
   for (const [k, v] of Object.entries(extra)) {
@@ -576,6 +661,7 @@ export function planSpawn(studioInput: SpawnInput, host: SeatHost, deps: SeatDep
  * 席位环境白名单剥 `*_KEY`，不经这条通道到不了）；跑手用不着别的租户凭据，Studio 不给就什么都不并。
  * 单元身份的跑手里再起的 codex 读单元自己的 CODEX_HOME（unitEnvFor 钉）：凭据与席位一样经钩子按账号现取（scope "unit" ⇒ 只给 blob），
  * 落盘由 `--import` 预载（CODEX_AUTH_PRELOAD_URL）在跑手进程里做（第4轮 review #0：从前靠已删的活跃链接软链）。固定席位用户（非单元）不经钩子。
+ * 钩子另给了 Gemini 令牌副本（`AGY_TOKEN_ENV`）⇒ 再加一份预载（AGY_TOKEN_PRELOAD_URL）：跑手里的 Gemini reviewer 读单元专用的 `agy` 家目录里的那一份。
  */
 function planNode(input: SpawnInput, host: SeatHost, deps: SeatDeps): SpawnPlan {
   const env = platformGitEnv(input.env, host.isolation || host.execUser !== null);
@@ -590,7 +676,7 @@ function planNode(input: SpawnInput, host: SeatHost, deps: SeatDeps): SpawnPlan 
   const { HOME: _home, XDG_CONFIG_HOME: _xdg, ...childEnv } = seatEnv(env, input.secrets);
   const unitEnv = unitEnvFor(seat, childEnv, host.tenantRoot);
   const seatEnvOut = parseUnitName(seat) ? withSeatCredentials(unitEnv, "node", input.ctx, deps.credentials, input.account, "unit") : unitEnv;
-  const args = CODEX_AUTH_ENV in seatEnvOut ? ["--import", CODEX_AUTH_PRELOAD_URL, ...input.args] : [...input.args];
+  const args = [...(CODEX_AUTH_ENV in seatEnvOut ? ["--import", CODEX_AUTH_PRELOAD_URL] : []), ...(AGY_TOKEN_ENV in seatEnvOut ? ["--import", AGY_TOKEN_PRELOAD_URL] : []), ...input.args];
   return sudoAsSeat(seat, host.nodeBin, args, input.cwd, withAsk(seatEnvOut, host), host, false);
 }
 

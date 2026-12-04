@@ -239,7 +239,7 @@ export class AccountRegistry {
   readonly codexDefaultDir = expandHome("~/.codex");
   /** 接入端用户自己的家目录：不带账号环境的 `agy` 用的就是它，席位里的 shell 命令也回到它（account-agy.ts）。种子不用它、`add` 拒它。 */
   readonly geminiDefaultHome = expandHome("~");
-  /** 这台机器管不管 Gemini 账号（UID 隔离的机器不管：视图里没有 gemini 这一段）。 */
+  /** 这台机器管不管 Gemini 账号（seat.ts `geminiSeatsSupported`。不管的那一种：隔离关着、席位以另一个固定 OS 用户跑，视图里没有 gemini 这一段）。 */
   readonly geminiEnabled: boolean;
 
   constructor(

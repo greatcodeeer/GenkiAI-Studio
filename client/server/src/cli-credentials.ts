@@ -8,7 +8,7 @@
  * 3. **活席位登记**：cli-session / codex-session 在 spawn / close 时登记自己与当时的版本，`staleSeats(provider)` 给 Status 面板算「还有 N 个席位在旧账号上」。
  *
  * Gemini 是第三家（`provider:"gemini"`，席位与登录跑在 Antigravity CLI `agy` 上）：镜像、版本、切号、活席位同一套。它在接入端那边要一个能力名
- *（`ACCOUNT_ANTIGRAVITY_CAPABILITY`）：上一版的接入端、UID 隔离的机器上的接入端都不声明，视图里也没有 `gemini` —— `providerUnavailable` 给出原因，
+ *（`ACCOUNT_ANTIGRAVITY_CAPABILITY`）：上一版的接入端、席位以另一个固定 OS 用户跑的机器上的接入端都不声明，视图里也没有 `gemini` —— `providerUnavailable` 给出原因，
  * 带 `provider:"gemini"` 的帧只发给声明了的接入端（`requireProvider`）。
  *
  * 纪律：这个文件（以及整个 Studio）不读 `.credentials.json` / `auth.json` / Antigravity 的令牌文件 / setup-token（A7 守卫 smoke:account-channel 静态扫描钉着）；
@@ -47,9 +47,9 @@ export function accountAgent(): AgentLinkHost {
 
 /**
  * 这一家在这台机器上用不了的原因；可用 ⇒ null。只有 gemini 设闸（claude / codex 每个接入端都管）：
- * 接入端连着 ⇒ 看它声明没声明 `ACCOUNT_ANTIGRAVITY_CAPABILITY`。没声明的三种：UID 隔离的机器、席位以另一个 OS 用户跑的机器（固定席位用户：
- * 接入端以 0700 建的账号家目录它进不去）、上一版的接入端（它以别的 CLI 跑 Gemini 账号，要更新）。隔离开关在 hello 里；固定席位用户只有同机时读得到
- * （`seatUser`，与接入端同一条读法），拆分形态下分不出后两种 ⇒ 先说更新，再补一句另一种。
+ * 接入端连着 ⇒ 看它声明没声明 `ACCOUNT_ANTIGRAVITY_CAPABILITY`。没声明的两种：席位以另一个固定 OS 用户跑的机器（隔离关着：接入端以 0700 建的
+ * 账号家目录它进不去）、上一版的接入端（它不管 Gemini 账号，或者不给单元身份的席位发令牌副本，要更新）。UID 隔离的机器上只可能是后一种（隔离开关在
+ * hello 里）。固定席位用户只有同机时读得到（`seatUser`，与接入端同一条读法），拆分形态下分不出这两种 ⇒ 先说更新，再补一句另一种。
  * 没连着 ⇒ 镜像里有 gemini 就照镜像给（与另外两家掉线时一样有名单），没有就说没连上。
  */
 export function providerUnavailable(provider: CliAccountProvider): string | null {
@@ -61,12 +61,12 @@ export function providerUnavailable(provider: CliAccountProvider): string | null
     return mirror?.gemini ? null : "The machine agent is not connected.";
   }
   if (info.capabilities.includes(ACCOUNT_ANTIGRAVITY_CAPABILITY)) return null;
-  if (info.host.isolation) return "Gemini is not supported on UID-isolated hosts yet.";
+  if (info.host.isolation) return AGENT_UPDATE_FOR_GEMINI;
   if (workMachineRemote()) return `${AGENT_UPDATE_FOR_GEMINI} An up-to-date agent that runs seats as another OS user does not manage Gemini accounts either.`;
   return localSeatUser() !== null ? "Gemini is not supported on hosts that run seats as another OS user yet." : AGENT_UPDATE_FOR_GEMINI;
 }
 
-/** 接入端以自己的用户跑席位、却没声明 `ACCOUNT_ANTIGRAVITY_CAPABILITY`：它是上一版的。 */
+/** 接入端管得了 Gemini（席位以它自己的用户跑，或者 UID 隔离开着）、却没声明 `ACCOUNT_ANTIGRAVITY_CAPABILITY`：它是上一版的。 */
 const AGENT_UPDATE_FOR_GEMINI = "Update the agent on this host to use Gemini (Antigravity CLI).";
 
 /** 同机时的固定席位用户（units/identity.ts `seatUser`）；名字不合规也算「另一个用户」（接入端同样不声明 Gemini）。 */
@@ -232,6 +232,8 @@ export function credentialRevision(provider: CliAccountProvider): number {
  * - `gemini` 席位三家都算：它自己的 `HOME` 就是 Gemini 账号的家目录，切 gemini 的号它得重建；
  * - 其余（claude / codex / custom / mock，以及按账号家取的 `claude` / `codex` 钉）⇒ claude + codex。它们带的 Gemini 那一格（`AGY_HOME_ENV`）是一个固定的
  *   路径、指向在用账号的软链由接入端换，值不随切号 / 签入变 ⇒ 切 gemini 的号不让它们重建、丢续接 id。
+ *   UID 隔离的机器上这一格是单元专用的 `agy` 家目录里的令牌副本，只在席位启动时重写：切 gemini 的号之后，单元里的 Gemini reviewer 用的还是旧账号的副本，
+ *   到那个单元下一次起席位为止（已知限制，没有为它让 claude / codex 席位重建）。
  */
 export function seatCredentialRevision(provider: string): number {
   const base = revisions.claude + revisions.codex;

@@ -67,6 +67,8 @@ import { ROUTINE_CANCEL_REASONS } from "./routine.js";
 import type { SeatJournal } from "./seat-journal.js";
 import { GEMINI_READ_ONLY_AGENT, GEMINI_READ_ONLY_AGENT_FILE, GEMINI_TURN_FILE, prepareSeatSpawn, SeatFileSet, seatEnvPaths, seatMachinePaths, type SeatFile, type SeatSpawnPaths } from "./seat-files.js";
 import { hostMcpServerNames } from "./mcp-config.js";
+import { spawnsAsUnit } from "../units/identity.js";
+import { unitForeignRoots } from "../units/fs.js";
 import { DEFAULT_WATCHDOG_EXTEND_MS, WatchdogHold } from "./watchdog-hold.js";
 
 const log = createLogger("gemini-acp");
@@ -333,6 +335,13 @@ const ASK_USER_TURN_FILE_ENV = "GENKIAI_ASK_USER_TURN_FILE";
 /** Seat instructions when the Library directory was not mounted (see `libraryDir`). */
 const GEMINI_LIBRARY_NOTE = `## Company Library in this runtime
 The company Library directory is outside this seat's workspace. Read it by absolute path: with \`read_file\`, or with shell commands (\`ls\`, \`cat\`, \`grep\`). A read-only seat cannot read it: say so instead of guessing its contents.`;
+
+/** Whether the absolute path `p` is `root` or lies under it. */
+const atOrUnder = (p: string, root: string): boolean => p === root || p.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
+
+/** Seat instructions when shared domain directories or other projects' directories were not mounted (see `mountedAddDirs`). */
+const GEMINI_SHARED_NOTE = `## Shared domain and sibling project directories in this runtime
+The shared domain directories and the directories of other projects are outside this seat's workspace on this host. Reach them by absolute path with shell commands (\`ls\`, \`cat\`, \`grep\`, and redirection to write where this seat may write). A read-only seat cannot reach them: say so instead of guessing their contents.`;
 
 /** The CLI names tools its own way; the Studio prompt and the skills name them the Claude way. */
 const GEMINI_TOOL_NAMES_HINT = `## Tool names in this runtime
@@ -840,7 +849,7 @@ export class GeminiAcpSession implements EngineSession {
     if (this.opts.extraEnv) Object.assign(env, this.opts.extraEnv);
 
     const addDirs = this.mountedAddDirs();
-    this.seatInstructions = this.instructions(this.libraryUnreachable(addDirs));
+    this.seatInstructions = this.instructions(this.libraryUnreachable(addDirs), this.sharedDropped());
     // A read-only seat runs the agent that has no write tool (the permission policy stays as the second layer)
     const readOnlyAgent = readOnly && !bypass;
     const files: SeatFile[] = [
@@ -852,7 +861,9 @@ export class GeminiAcpSession implements EngineSession {
     let paths: SeatSpawnPaths;
     try {
       // Written for the seat: the files behind the path-type env variables, and the agent definition of a read-only seat
-      paths = await prepareSeatSpawn({ projectId: this.opts.projectId }, { cwd: this.opts.cwd, addDirs, files });
+      // `mounted`: the directory of a read-only seat is a workspace folder of the CLI, so it must lie where no other user can
+      // write an ancestor (seat-files.ts `UNIT_MOUNTED_CFG_DIR`)
+      paths = await prepareSeatSpawn({ projectId: this.opts.projectId }, { cwd: this.opts.cwd, addDirs, files, mounted: readOnlyAgent });
       if (readOnlyAgent && !paths.files?.machineRoot) throw new Error("the read-only agent definition has no path on the work machine");
       if (this.hasTurnFile && !paths.files?.pathOf(GEMINI_TURN_FILE)) throw new Error("the turn file of the ask-user server has no path on the work machine");
     } catch (err) {
@@ -943,7 +954,7 @@ export class GeminiAcpSession implements EngineSession {
 
   /** The seat instructions (`_meta.antigravity.systemPrompt.append`): the Studio system prompt plus the hints the Codex seat
    *  appends. Every process sends them with its session request, a resumed session included. */
-  private instructions(libraryUnreachable: boolean): string {
+  private instructions(libraryUnreachable: boolean, sharedDropped: boolean): string {
     const parts: string[] = [];
     if (this.opts.systemPrompt) parts.push(this.opts.systemPrompt);
     if (this.opts.boundedContext) parts.push(CONTEXT_BUDGET_PROMPT);
@@ -953,14 +964,38 @@ export class GeminiAcpSession implements EngineSession {
     if (parts.length) parts.push(readOnly ? GEMINI_READ_ONLY_TOOL_NAMES_HINT : GEMINI_TOOL_NAMES_HINT);
     if (readOnly) parts.push(GEMINI_READ_ONLY_NOTE);
     if (libraryUnreachable) parts.push(GEMINI_LIBRARY_NOTE);
+    if (sharedDropped) parts.push(GEMINI_SHARED_NOTE);
     return parts.join("\n\n");
   }
 
-  /** The add-dirs this seat mounts: every one except the Library directory and anything under it (see `libraryDir`). */
+  /**
+   * The add-dirs this seat mounts: every one except the Library directory and anything under it (see `libraryDir`), and,
+   * for a seat that runs as a unit, except the directories that another unit can write (`foreignDirs`).
+   */
   private mountedAddDirs(): string[] {
-    const all = this.opts.addDirs ?? [];
     const lib = this.opts.libraryDir ? resolve(this.opts.libraryDir) : null;
-    return lib ? all.filter((d) => resolve(d) !== lib && !resolve(d).startsWith(`${lib}${sep}`)) : [...all];
+    return (this.opts.addDirs ?? []).filter((d) => !(lib && atOrUnder(resolve(d), lib)) && !this.foreign(d));
+  }
+
+  /**
+   * Whether `dir` is a directory that another unit can write, for a seat that runs as a unit (UID-isolated host): a shared
+   * domain directory (every unit of the domain writes it, mode 02770) or the directory of another project or staff member
+   * (it belongs to that unit, also when this unit may only read it). The CLI runs the hooks, MCP servers and plugins that
+   * it finds in a workspace folder without asking. Mounted, such a directory would let the other unit run commands as this
+   * seat's unit, so it is never given as `--add-dir`. The seat's shell commands still reach it (`GEMINI_SHARED_NOTE`).
+   * A directory at or under the seat's own cwd is the seat's own. On a host where every seat runs as the same user nothing
+   * is dropped here: no other identity is involved.
+   */
+  private foreign(dir: string): boolean {
+    if (!spawnsAsUnit({ projectId: this.opts.projectId })) return false;
+    const d = resolve(dir);
+    if (this.opts.cwd && atOrUnder(d, resolve(this.opts.cwd))) return false;
+    return unitForeignRoots().some((root) => atOrUnder(d, resolve(root)));
+  }
+
+  /** Whether an add-dir was dropped because another unit can write it (see `foreign`). */
+  private sharedDropped(): boolean {
+    return (this.opts.addDirs ?? []).some((d) => this.foreign(d));
   }
 
   /**
@@ -970,10 +1005,11 @@ export class GeminiAcpSession implements EngineSession {
    * for every one of them alike).
    */
   private libraryUnreachable(mounted: readonly string[]): boolean {
-    const kept = new Set(mounted);
+    const lib = this.opts.libraryDir ? resolve(this.opts.libraryDir) : null;
+    if (!lib) return false;
     const roots = [...(this.opts.cwd ? [this.opts.cwd] : []), ...mounted].map((d) => resolve(d));
-    const atOrUnder = (p: string, root: string) => p === root || p.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
-    return (this.opts.addDirs ?? []).some((d) => !kept.has(d) && !roots.some((root) => atOrUnder(resolve(d), root)));
+    // Only the add-dirs that the Library rule dropped count here: a dropped shared domain directory has its own note
+    return (this.opts.addDirs ?? []).some((d) => atOrUnder(resolve(d), lib) && !roots.some((root) => atOrUnder(resolve(d), root)));
   }
 
   /** A spawn that failed throws at the await: `process error` carries the detail, `closed` is the one terminal line

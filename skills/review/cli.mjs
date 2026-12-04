@@ -61,7 +61,7 @@
 //         inline.
 
 import { runClaudeOnce } from "./claude-runner.mjs";
-import { runGeminiOnce } from "./gemini-runner.mjs";
+import { geminiScratchParent, runGeminiOnce } from "./gemini-runner.mjs";
 import { prepareReviewContext, COMMON_BUGS_LABEL } from "./context.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -1283,7 +1283,10 @@ async function main() {
   // parent. The gate host owns that parent for cleanup even if this CLI is killed.
   // The physical path: snapshot paths go into the prompt, and a reviewer CLI that checks reads against its workspace
   // folders must see the same spelling there and in `--add-dir` (the macOS temp directory is behind a symlink).
-  evidenceDirectory = await realpath(await mkdtemp(join(process.env.GENKIAI_REVIEW_EVIDENCE_PARENT || tmpdir(), "genkiai-review-context-")));
+  // A Gemini pass attaches this folder to the Antigravity CLI, so its parent must be one that no other user can write
+  // (gemini-runner.mjs `geminiScratchParent`: the unit temp directories of a UID-isolated host lie under `/var/tmp`).
+  const evidenceParent = reviewOption?.provider === "gemini" ? geminiScratchParent() : process.env.GENKIAI_REVIEW_EVIDENCE_PARENT || tmpdir();
+  evidenceDirectory = await realpath(await mkdtemp(join(evidenceParent, "genkiai-review-context-")));
   const ctx = await prepareReviewContext(rawContext, evidenceDirectory);
   const store = await loadStore();
 

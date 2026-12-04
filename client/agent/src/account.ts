@@ -21,29 +21,38 @@
  *   Studio 从下一份视图看到（`account.usage` 的回执也带），活着的席位在下一轮前重建、副本跟着重写。
  *
  * Gemini 账号（`provider:"gemini"`，跑在 Antigravity CLI `agy` 上，account-agy.ts）：注册表、登录、切号、会话定位都在这里，没有额度读数（`account.usage` 的
- * `gemini` 恒为空表）。只有席位以接入端自己的身份跑的机器才管 Gemini（seat.ts `seatsRunAsAgent`：隔离关着、没有另设的固定席位用户）—— 账号的家目录由接入端
- * 以 0700 建，单元或固定席位用户进不去。别的机器：不声明 `ACCOUNT_ANTIGRAVITY_CAPABILITY`、视图里没有 `gemini`、点名 gemini 的请求一律 ENOTSUP、
- * `agy` 席位拒起（`geminiUnsupported` 说原因）、席位环境里没有 `AGY_HOME_ENV`。
- * `AGY_HOME_ENV` 的值是一个固定的路径（注册表 `loc.geminiActiveHomeLink`）：那里的软链指向在用且登录着的账号的家目录，由 `syncGeminiActiveHome` 照看。
- * 切号 / 签入只换链接的指向，席位环境里的值不变，所以 Gemini 账号的变动不用重建 claude / codex 席位。
+ * `gemini` 恒为空表）。账号的家目录由接入端以 0700 建，只有接入端自己的用户进得去。两种机器管 Gemini（seat.ts `geminiSeatsSupported`）：
+ * - 席位以接入端自己的身份跑（隔离关着、没有另设的固定席位用户）：`agy` 席位的 `HOME` 就是账号的家目录。`AGY_HOME_ENV` 的值是一个固定的路径
+ *   （注册表 `loc.geminiActiveHomeLink`）：那里的软链指向在用且登录着的账号的家目录，由 `syncGeminiActiveHome` 照看。切号 / 签入只换链接的指向，
+ *   席位环境里的值不变，所以 Gemini 账号的变动不用重建 claude / codex 席位。
+ * - UID 隔离的机器：登录与注册表照旧在接入端自己的用户下。项目单元身份的席位拿一份令牌文件的副本（`AGY_TOKEN_ENV`，经 fd-3 私有通道），由 root 侧助手的
+ *   阶段二 / node 跑手的预载以单元身份落进单元专用的 `agy` 家目录（`AGY_HOME_ENV` = `<租户根>/units/<单元>/gemini`，seat.ts `unitEnvFor`）：
+ *   `<专用家目录>/.gemini/antigravity-cli/antigravity-oauth-token` 0600。落了令牌 `AGY_HOME_ENV` 才留在席位环境里；`agy` 席位的 `HOME` 由阶段二定成它。
+ *   专用家目录不是单元的通用家目录：`agy` 不问就执行家目录里的全局定制（`.gemini/config/`），通用家目录是单元里任何代码都往里写的地方。
+ *   副本带真的 refresh token（原因与代价见 account-agy.ts `agyTokenBlob`）。副本只在席位启动时重写：切号、重新签入之后，活着的席位用的还是旧的那一份。
+ *   拿副本的只有两种负载：`agy` 席位自己，与 Review 行是 Gemini 的项目里的 claude / codex 席位和 node 跑手（它们里面起 Gemini reviewer）。
+ *   Assistant 的单元（`staff:*` 归属）不拿副本、不起 `agy` 席位：Assistant 不跑 Gemini 也不跑 review。
+ *   机器上装着的 genkiai-seat-run 不是 `AGY_UNIT_CONTRACT` 那一版时（接入端包先到、root 助手后刷）不发副本，`agy` 席位拒起（`GEMINI_HELPER_OUTDATED`）。
+ * 固定席位用户（隔离关着、席位以另一个 OS 用户跑）的机器不管 Gemini：不声明 `ACCOUNT_ANTIGRAVITY_CAPABILITY`、视图里没有 `gemini`、点名 gemini 的请求
+ * 一律 ENOTSUP、`agy` 席位拒起（`GEMINI_SEAT_USER_UNSUPPORTED`）、席位环境里没有 `AGY_HOME_ENV`。
  *
  * 登录会话绑在起它的那条链路上：链路一断就收掉（Studio 的会话视图在它自己的内存里，换了 Studio 进程没人接得回 —— 与从前 Studio 关停时
  * `stopAllCliLogins` 同一个结局，不留等 stdin 的 CLI）。
  */
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { FrameLink } from "@genkiai-studio/shared/agent-link";
 import { ACCOUNT_CAPABILITIES, ACCOUNT_ANTIGRAVITY_CAPABILITY, AGY_HOME_ENV, isSeatBinary, type AccountLoginEventFrame, type AccountProvider, type AccountQuota, type AccountSessionLocation, type AccountTokenRejectedResult, type AccountUsage } from "@genkiai-studio/shared/agent-protocol";
 import type { Channel } from "./agent.js";
-import { agyConversationMtime, agyEnvDelta, agyTokenLanded, pointAgyHomeLink, prepareAgyHome, readAgyHomeLink, removeAgyHomeLink } from "./account-agy.js";
+import { agyConversationMtime, agyEnvDelta, agyTokenBlob, agyTokenFile, agyTokenLanded, agyUnitEnvDelta, pointAgyHomeLink, prepareAgyHome, readAgyHomeLink, removeAgyHomeLink } from "./account-agy.js";
 import { LoginSession } from "./account-login.js";
 import { AccountRegistry, codexMasterFacts, registryLocationFromEnv, type CodexEntry, type CodexMasterFacts } from "./account-registry.js";
 import { ClaudeUsage, codexRefreshDue, fetchCodexAccountQuota, refreshCodexLogin, type CodexChildWatch, type UsageDeps } from "./account-usage.js";
 import type { InternalChild, InternalSpawnSpec } from "./internal-spawn.js";
 import type { Logger } from "./log.js";
-import { SEAT_RUNNER_CLAUDE_TOKEN_ENV, seatsRunAsAgent, type SeatCredentialOpts, type SeatCtx } from "./seat.js";
+import { AGY_TOKEN_ENV, AGY_UNIT_CONTRACT, SEAT_RUNNER_CLAUDE_TOKEN_ENV, SEAT_RUN_HELPER, geminiSeatsSupported, type SeatCredentialOpts, type SeatCtx } from "./seat.js";
 
 /** 链路断着时替登录事件攒的上限（S5）：只有链路眨眼的那一下用得上，攒满丢最老的。 */
 const PENDING_EVENTS_MAX = 256;
@@ -87,6 +96,8 @@ export interface AccountChannelOptions {
   handover?: unknown;
   /** 冒烟的测试缝：把三个上限压到毫秒级（生产不设）。 */
   codexTiming?: { exitHoldMs?: number; drainMs?: number; quotaBudgetMs?: number };
+  /** 冒烟的测试缝：这台机器上装着的 genkiai-seat-run 的路径（生产不设 = `SEAT_RUN_HELPER`）。 */
+  seatRunHelper?: string;
 }
 
 /** claude 登录走 setup-token 吗：显式 `GENKIAI_AGENT_CLI_LOGIN_MODE`（旧名 `STUDIO_CLI_LOGIN_MODE`，母舰由 Studio 的环境继承）> 隔离开关（单元只认令牌）。 */
@@ -99,9 +110,14 @@ export function loginUsesToken(env: NodeJS.ProcessEnv, isolation: boolean): bool
 
 const errWith = (code: string, message: string): Error => Object.assign(new Error(message), { code });
 
-/** Gemini 在这台机器上用不了的那一句（账号请求与 gemini 席位 spawn 同一句）：UID 隔离 / 席位以另一个 OS 用户跑。 */
-const GEMINI_UNIT_UNSUPPORTED = "Gemini seats are not supported on UID-isolated hosts yet";
+/** Gemini 在这台机器上用不了的那一句（账号请求与 gemini 席位 spawn 同一句）：席位以另一个 OS 用户跑（固定席位用户）。 */
 const GEMINI_SEAT_USER_UNSUPPORTED = "Gemini seats are not supported on hosts that run seats as another OS user yet";
+/** UID 隔离的机器上，装着的 genkiai-seat-run 不是做单元 Gemini 这几件的那一版（`seatRunTakesAgyToken`）：`agy` 席位这一次不起。 */
+const GEMINI_HELPER_OUTDATED = "Gemini seats need the updated seat helper on this host. The agent installs it after an agent package update.";
+/** UID 隔离的机器上 Assistant 的单元（`staff:*` 归属）不起 `agy` 席位、不拿 Gemini 的令牌副本。 */
+const GEMINI_ASSISTANT_UNSUPPORTED = "Gemini seats are not supported for Assistants on UID-isolated hosts";
+/** 归属是不是 Assistant 的（它的单元是 `gk-s-<n>`，agent-protocol.ts `unitRefOf`）。 */
+const isStaffCtx = (ctx: SeatCtx): boolean => ctx.projectId?.startsWith("staff:") === true;
 
 /**
  * 席位用哪一行账号：`tag.account` 指名了本提供方 ⇒ 就是它；注册表里已经没有（Studio 钉住之后被删）⇒ 抛 ESTALE、这一次不起 ——
@@ -139,12 +155,12 @@ function seatAccountRow<T extends { id: string }>(provider: AccountProvider, s: 
 export class AccountChannel implements Channel {
   readonly prefix = "account";
   readonly capabilities: readonly string[];
-  /** 这台机器不管 Gemini 时，gemini 请求与 `agy` 席位拒绝的原因（隔离 / 固定席位用户各一句）。 */
-  private readonly geminiUnsupported: string;
   /** 接入端用户自己的家目录（接入端进程环境里的 `HOME`，没有就问系统）：Gemini 账号家目录里的两份 shell 文件把席位命令的 `HOME` 设回它。 */
   private readonly realHome: string;
   /** 指针上一次没对上的原因（同一个原因只记一行 WARN：对指针在每次起席位时都做）。 */
   private pointerError: string | null = null;
+  /** 上一次看装着的 genkiai-seat-run 的结果（`seatRunTakesAgyToken`）：文件的 mtime 与大小没变就不重读。 */
+  private seatRunProbe: { key: string; ok: boolean } | null = null;
   readonly registry: AccountRegistry;
   private readonly usage: ClaudeUsage;
   private readonly logins = new Map<string, { session: LoginSession; link: FrameLink }>();
@@ -162,9 +178,8 @@ export class AccountChannel implements Channel {
   private readonly codexHomeTail = new Map<string, Promise<void>>();
 
   constructor(private readonly opts: AccountChannelOptions) {
-    // Gemini 只在席位以接入端自己的身份跑的机器上管（见文件头）：能力名、视图里的 gemini 段、请求的闸、`agy` 席位的凭据四处同一个开关
-    this.registry = new AccountRegistry(registryLocationFromEnv(opts.env, opts.agentDir), opts.log, { gemini: seatsRunAsAgent(opts.env, opts.isolation) });
-    this.geminiUnsupported = opts.isolation ? GEMINI_UNIT_UNSUPPORTED : GEMINI_SEAT_USER_UNSUPPORTED;
+    // 这台机器管不管 Gemini（见文件头）：能力名、视图里的 gemini 段、请求的闸、`agy` 席位的凭据四处同一个开关
+    this.registry = new AccountRegistry(registryLocationFromEnv(opts.env, opts.agentDir), opts.log, { gemini: geminiSeatsSupported(opts.env, opts.isolation) });
     this.realHome = resolve((opts.env["HOME"] ?? "").trim() || homedir());
     this.capabilities = this.registry.geminiEnabled ? [...ACCOUNT_CAPABILITIES, ACCOUNT_ANTIGRAVITY_CAPABILITY] : ACCOUNT_CAPABILITIES;
     this.usage = new ClaudeUsage(this.registry.claudeDefaultDir, opts.usage);
@@ -401,12 +416,15 @@ export class AccountChannel implements Channel {
    *   席位 stage2 / 单元 node 跑手的 `--import` 预载以单元身份落成 CODEX_HOME/auth.json 0600；
    * - 宿主身份的 claude 席位与 node 跑手（review）同样定 CODEX_HOME = 活跃 codex 账号：它们里面再起的 codex（review skill 的
    *   reviewer）不定就落到刻意留空的缺省目录 `~/.codex`、当场 401；
-   * - agy（Gemini 席位）：只有宿主身份 —— 在用账号的 `agy` 进程环境（account-agy.ts `agyEnvDelta`：`HOME` = 账号的家目录，等等），起之前把家目录与两份
+   * - agy（Gemini 席位）：宿主身份 —— 在用账号的 `agy` 进程环境（account-agy.ts `agyEnvDelta`：`HOME` = 账号的家目录，等等），起之前把家目录与两份
    *   shell 文件备好（`prepareAgyHome`）；席位自己在 shell 里跑 review / bugfinder 的 cli.mjs，所以和 codex 席位一样另外两家凭据都带。
-   *   单元身份 ⇒ 抛 ENOTSUP、这一次不起（单元的家目录里没有 Gemini 的令牌）；
+   *   单元身份 ⇒ 指名（或活跃）账号的令牌副本（`AGY_TOKEN_ENV`；没有可用令牌 ⇒ 空串 = 清掉单元里残留的副本）加 `agyUnitEnvDelta`；
+   *   装着的 genkiai-seat-run 不是 `AGY_UNIT_CONTRACT` 那一版 ⇒ 抛 ENOTSUP、这一次不起；Assistant 的单元（`staff:*`）⇒ 抛 ENOTSUP；
    * - `AGY_HOME_ENV`（Gemini reviewer 以它为 `HOME` 起 `agy -p`）：宿主身份、这台机器管 Gemini ⇒ 每只席位二进制与宿主 node 跑手都给，值恒是指针的路径
-   *   （`loc.geminiActiveHomeLink`；没有登录着的在用账号时那条软链不在，reviewer 据此报「没有登录着的 Gemini 账号」）；其余（单元身份、不管 Gemini 的机器）
-   *   ⇒ 删掉这个键，继承来的值也不进席位；
+   *   （`loc.geminiActiveHomeLink`；没有登录着的在用账号时那条软链不在，reviewer 据此报「没有登录着的 Gemini 账号」）。单元身份 ⇒ 这个键是
+   *   `unitEnvFor` 给的专用家目录：项目单元的 claude / codex 席位与 node 跑手另拿活跃 Gemini 账号的令牌副本（`AGY_TOKEN_ENV`），这个键留给
+   *   落盘的一方（阶段二 / 预载：落了令牌才把它留在席位环境里）；不发副本的（包管理器、Assistant 的单元、助手不是那一版）这里删掉这个键。
+   *   不管 Gemini 的机器 ⇒ 删掉这个键，继承来的值也不进席位；
    * - node 跑手里再起的是 claude 还是 codex 由项目的 Review 行定（review / bugfinder 都按 provider 分派）⇒ 两家凭据都给
    *   （audit @ 84a0f226 #2：以前只给 codex，Review 行选 Claude 时宿主起的跑手没有登录）；codex 席位同款：席位自己在 shell 里跑这三个 skill 的
    *   cli.mjs，跑手只继承席位的 env（audit @ 270f9ba6 #1：以前 codex 席位只给 codex 的，Dev 选 Codex、Review 选 Claude 时席位起的 Claude 跑手
@@ -415,34 +433,87 @@ export class AccountChannel implements Channel {
    */
   seatCredentials = (ctx: SeatCtx, bin: string, opts: SeatCredentialOpts): Record<string, string | null> | null => {
     if (ctx.projectId?.startsWith("cli-login:")) return null;
+    // Assistant 的单元不拿 Gemini 的令牌副本：它不跑 Gemini 也不跑 review，它的主人可以没有任何项目权限
+    const reviewerToken = !isStaffCtx(ctx);
     if (bin === "agy") {
-      // 先取 gemini 的：单元身份在这里就拒，不先去动另外两家的凭据
+      // 先取 gemini 的：起不了的在这里就拒，不先去动另外两家的凭据
+      if (opts.scope === "unit" && isStaffCtx(ctx)) throw errWith("ENOTSUP", GEMINI_ASSISTANT_UNSUPPORTED);
       const agy = this.agySeatEnv(opts);
       return { ...this.codexSeatEnv(opts), ...this.claudeSeatEnvIfAny(opts), ...agy };
     }
-    if (bin === "claude") return { ...this.codexSeatEnv(opts), ...this.claudeSeatEnv(opts), ...this.agyHomeEnv(opts) };
-    if (bin === "codex" || bin === "node") return { ...this.codexSeatEnv(opts), ...this.claudeSeatEnvIfAny(opts), ...this.agyHomeEnv(opts) };
-    // 其余席位二进制（包管理器）：没有模型账号的凭据，只有 Gemini 账号家目录那一格；不是席位二进制 ⇒ 什么都不给
-    return isSeatBinary(bin) ? this.agyHomeEnv(opts) : null;
+    if (bin === "claude") return { ...this.codexSeatEnv(opts), ...this.claudeSeatEnv(opts), ...this.agyHomeEnv(opts, reviewerToken) };
+    if (bin === "codex" || bin === "node") return { ...this.codexSeatEnv(opts), ...this.claudeSeatEnvIfAny(opts), ...this.agyHomeEnv(opts, reviewerToken) };
+    // 其余席位二进制（包管理器）：没有模型账号的凭据，只有 Gemini 账号家目录那一格（单元身份连这一格也没有）；不是席位二进制 ⇒ 什么都不给
+    return isSeatBinary(bin) ? this.agyHomeEnv(opts, false) : null;
   };
 
-  /** `agy` 席位：指名（或活跃）账号的进程环境（它的 `HOME` 是账号的家目录本身，不是指针），外加 `AGY_HOME_ENV`。起之前把账号家目录备好；备不了 ⇒ 抛、这一次不起。 */
+  /**
+   * `agy` 席位。宿主身份：指名（或活跃）账号的进程环境（它的 `HOME` 是账号的家目录本身，不是指针），外加 `AGY_HOME_ENV`。起之前把账号家目录备好；
+   * 备不了 ⇒ 抛、这一次不起。单元身份：那个账号的令牌副本加 `agyUnitEnvDelta`（`HOME` / `SHELL` / `BASH_ENV` 由 root 侧助手定，`AGY_HOME_ENV` 是
+   * `unitEnvFor` 给的专用家目录、这里不动）；助手不是 `AGY_UNIT_CONTRACT` 那一版 ⇒ 抛 ENOTSUP。
+   */
   private agySeatEnv(opts: SeatCredentialOpts): Record<string, string | null> {
-    if (opts.scope === "unit") throw errWith("ENOTSUP", GEMINI_UNIT_UNSUPPORTED);
-    if (!this.registry.geminiEnabled) throw errWith("ENOTSUP", this.geminiUnsupported);
+    if (!this.registry.geminiEnabled) throw errWith("ENOTSUP", GEMINI_SEAT_USER_UNSUPPORTED);
     const acc = seatAccountRow("gemini", this.registry.gemini(), opts);
+    if (opts.scope === "unit") {
+      if (!this.seatRunTakesAgyToken()) throw errWith("ENOTSUP", GEMINI_HELPER_OUTDATED);
+      return { ...agyUnitEnvDelta(), [AGY_TOKEN_ENV]: this.agyUnitBlob(acc, true) };
+    }
     prepareAgyHome(acc.home, this.realHome);
-    return { ...agyEnvDelta(acc.home), ...this.agyHomeEnv(opts) };
+    return { ...agyEnvDelta(acc.home), ...this.agyHomeEnv(opts, false) };
   }
 
   /**
-   * 每只席位二进制与宿主 node 跑手的 `AGY_HOME_ENV`：恒是指针的路径（先把指针对一遍）。它的值不随切号 / 签入变，所以带着它的席位不用为 Gemini 账号的变动重建。
-   * 单元身份 / 这台机器不管 Gemini ⇒ 删掉这个键。
+   * `agy` 以外的席位二进制与 node 跑手的 Gemini 那一格。
+   * - 宿主身份：`AGY_HOME_ENV` 恒是指针的路径（先把指针对一遍）。它的值不随切号 / 签入变，所以带着它的席位不用为 Gemini 账号的变动重建。
+   * - 单元身份：`withToken`（项目单元的 claude / codex 席位、node 跑手：它们里面会起 Gemini reviewer）且助手是 `AGY_UNIT_CONTRACT` 那一版
+   *   、项目的 Review 行是 Gemini（`opts.geminiReview`）、活跃账号有可用令牌 ⇒ 给那份令牌副本，`AGY_HOME_ENV`（`unitEnvFor` 给的专用家目录）
+   *   不动，落盘的一方用它。其余情形删掉 `AGY_HOME_ENV`，既不给令牌、也不让落盘的一方去删：单元里只有一份令牌文件，同一个单元里的 Gemini 席位
+   *   可能正用着它（Dev 行是 Gemini、Review 行不是的项目）。只有 `agy` 席位自己在没有可用令牌时给空串（`agySeatEnv`）。
+   * - 这台机器不管 Gemini ⇒ 只删掉 `AGY_HOME_ENV`。
    */
-  private agyHomeEnv(opts: SeatCredentialOpts): Record<string, string | null> {
-    if (opts.scope !== "host" || !this.registry.geminiEnabled) return { [AGY_HOME_ENV]: null };
+  private agyHomeEnv(opts: SeatCredentialOpts, withToken: boolean): Record<string, string | null> {
+    if (!this.registry.geminiEnabled) return { [AGY_HOME_ENV]: null };
+    if (opts.scope === "unit") {
+      if (!withToken || !opts.geminiReview || !this.seatRunTakesAgyToken()) return { [AGY_HOME_ENV]: null };
+      const s = this.registry.gemini();
+      const acc = s.accounts.find((a) => a.id === s.active);
+      const blob = acc ? this.agyUnitBlob(acc, false) : "";
+      return blob ? { [AGY_TOKEN_ENV]: blob } : { [AGY_HOME_ENV]: null };
+    }
     this.syncGeminiActiveHome();
     return { [AGY_HOME_ENV]: this.registry.loc.geminiActiveHomeLink };
+  }
+
+  /**
+   * 一个 Gemini 账号给单元的令牌副本；没有可用令牌 ⇒ 空串（落盘的一方据此删掉单元里残留的副本，不悄悄沿用上一个账号）。
+   * 记 WARN 的两种：`agy` 席位自己要这份令牌（`forAgySeat`），或者令牌文件在但读不出一份完整的。没登录过 Gemini 的机器上，
+   * claude / codex 席位每次起来都走到这里，那不是异常，不记。
+   */
+  private agyUnitBlob(acc: { id: string; home: string }, forAgySeat: boolean): string {
+    const blob = agyTokenBlob(acc.home);
+    if (blob === null && (forAgySeat || existsSync(agyTokenFile(acc.home)))) {
+      this.opts.log.warn("gemini account has no usable token file — unit seats get no Gemini credentials", { accountId: acc.id, home: acc.home });
+    }
+    return blob ?? "";
+  }
+
+  /**
+   * 这台机器上装着的 genkiai-seat-run 是不是做单元 Gemini 这几件的那一版（它的源码里有没有 `AGY_UNIT_CONTRACT` 这个串）。更早的版本要么不会把
+   * 令牌的键从席位环境里拿掉，要么把令牌落进单元的通用家目录、不查上级目录谁写得了，所以先看再发。接入端包先换上、root 助手随后才刷
+   *（update.ts `syncRootHelpers`），中间这一段、以及刷新失败之后，答案是假。按文件的 mtime 与大小缓存；读不了 ⇒ 假。
+   */
+  private seatRunTakesAgyToken(): boolean {
+    const helper = this.opts.seatRunHelper ?? SEAT_RUN_HELPER;
+    try {
+      const st = statSync(helper);
+      const key = `${st.mtimeMs}:${st.size}`;
+      if (this.seatRunProbe?.key !== key) this.seatRunProbe = { key, ok: readFileSync(helper, "utf8").includes(AGY_UNIT_CONTRACT) };
+      return this.seatRunProbe.ok;
+    } catch {
+      this.seatRunProbe = null;
+      return false;
+    }
   }
 
   /** codex 席位与 node 跑手用：指名的 claude 账号已不在 ⇒ 照样抛 ESTALE（不换账号）；根本没有 claude 账号 ⇒ 空（席位 / 跑手里起 codex 不受影响）。 */
@@ -535,7 +606,7 @@ export class AccountChannel implements Channel {
   // ─── 请求 ────────────────────────────────────────────────────────────────
 
   async request(t: string, id: string, f: Record<string, unknown>, link: FrameLink): Promise<void> {
-    if (f["provider"] === "gemini" && !this.registry.geminiEnabled) throw errWith("ENOTSUP", this.geminiUnsupported);
+    if (f["provider"] === "gemini" && !this.registry.geminiEnabled) throw errWith("ENOTSUP", GEMINI_SEAT_USER_UNSUPPORTED);
     switch (t) {
       case "account.list":
         this.syncGeminiActiveHome();

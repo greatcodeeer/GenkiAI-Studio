@@ -864,6 +864,24 @@ export function unitTmpBase(): string {
 }
 
 /**
+ * 单元在数据卷上的家的父目录（`<租户根>/units`，路由表 `units/<单元>` 那一行；没有租户根 ⇒ null）。`<它>/<单元>` 归单元 0700，
+ * 往上每一层都归 root、别的用户写不了（genkiai-unit-admin）。要挂进 Gemini 工作区的目录落在这里，不落单元临时区：
+ * 单元临时区在 `/var/tmp` 下面，那一层谁都能写，而 Antigravity CLI 从工作区文件夹一路往上找它不问就执行的定制。
+ */
+export function unitHomeBase(): string | null {
+  return roots?.unitsRoot ?? null;
+}
+
+/**
+ * 别的单元写得了的那几棵树的根（Studio 视角；没配的不列）：共享域的根（它下面的目录是同域的单元都能写的，02770），项目根与员工根
+ *（每个项目 / 员工目录归它自己的单元，只读挂给兄弟项目的那一种也一样）。UID 隔离的机器上，单元身份的 Gemini 席位不把这几棵树里
+ * 别人的目录挂进工作区（engine/gemini-session.ts `mountedAddDirs`）。
+ */
+export function unitForeignRoots(): string[] {
+  return [roots?.sharedRoot, roots?.projectsRoot, roots?.staffRoot].filter((r): r is string => typeof r === "string" && r.length > 0);
+}
+
+/**
  * 2-6 · 附件分区的父目录 = 路由表里 `uploads/<分区>` 那一行（`cfg.uploadsDir`）：附件 id 拼提示词时经它落回 Studio 视角的路径、再经
  * machinePathFor 换成机器路径（attachments.ts）。没装根（进程内工具 / 冒烟）⇒ null。
  */

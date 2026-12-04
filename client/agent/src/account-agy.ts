@@ -90,6 +90,37 @@ export function restoreAgyToken(home: string, keepNew: boolean): void {
   else renameSync(aside, agyTokenFile(home));
 }
 
+/**
+ * 单元身份的席位用的令牌副本：这个账号令牌文件的原字节，base64。文件不在、解析不出、没有 refresh token（`agyTokenLanded` 同一条判据）⇒ null。
+ * 副本带着真的 refresh token：`agy` 没有「只刷新」的命令，单元里的 CLI 要自己刷新到期的 access token。这个做法假定 Google 的 refresh token
+ * 刷新时不轮换（Google OAuth 的通行行为，没有在 Antigravity 的客户端上实测），主文件与各单元的副本才可以各刷各的。
+ * 代价：单元里的代码读得到这把 refresh token（与席位环境里的 Claude 账号令牌同一档）。
+ */
+export function agyTokenBlob(home: string): string | null {
+  if (!agyTokenLanded(home)) return null;
+  try {
+    return readFileSync(agyTokenFile(home)).toString("base64");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 单元身份的 `agy` 进程相对席位环境的改动（值 null = 删掉这个键）。`HOME`、`SHELL` 与 `BASH_ENV` 不在这里：这三项由 root 侧助手定
+ *（genkiai-seat-run 阶段二：`HOME` = 单元专用的 `agy` 家目录，`SHELL` 钉成 bash，`BASH_ENV` 指它每次重写的那份 shell 文件，把命令的 `HOME`
+ * 设回单元自己的家目录）。继承来的 `BASH_ENV` 在这里删掉。其余几项与 `agyEnvDelta` 同义。
+ */
+export function agyUnitEnvDelta(): Record<string, string | null> {
+  return {
+    SSH_CONNECTION: AGY_SSH_MARKER,
+    [AGY_NO_AUTO_UPDATE_ENV]: AGY_NO_AUTO_UPDATE_VALUE,
+    BASH_ENV: null,
+    DBUS_SESSION_BUS_ADDRESS: null,
+    XDG_RUNTIME_DIR: null,
+    ZDOTDIR: null,
+  };
+}
+
 /** 没有登录会话可问的时候（接入端启动、下一次登录开头）处置残留的备份：原处的令牌是完整的一份（带 refresh token）才留它，否则放回备份。 */
 export function recoverAgyTokenSetAside(home: string): void {
   restoreAgyToken(home, agyTokenLanded(home));
