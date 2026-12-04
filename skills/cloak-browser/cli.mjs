@@ -51,6 +51,23 @@ import {
   codeOf,
 } from "./cdp.mjs";
 import { clearKeep, writeKeepUntil } from "./keep-store.mjs";
+import { BROKER_RESTORE_TIMEOUT_MS, BROKER_SAVE_TIMEOUT_MS, LOCK_WAIT_MS, SAVE_TIMEOUT_MS, persistsState } from "./browser-state.mjs";
+
+// Saved login state (only `lv-…` ids, `persistsState`). A watchdog adds, on top of the command's own work, the longest each state
+// call the command awaits can take. That is the broker client's own limit for the request, so a watchdog never fires while a
+// state call can still answer (a bind / flush run in this process is one lock wait and one pass, which is less).
+//   restore   the connect to a browser generation the archive has not seen: one request (a lock wait and the restore pass).
+//   saves     each `cdp.saveState` checkpoint: one request (Studio binds, then flushes: two lock waits, the bounded check
+//             before the flush's lock, and a save pass).
+//   teardown  the connect of close / reap. Through the broker it makes no state request: the one request is the final save.
+//             With a state dir of its own (CLOAK_STATE_DIR: cdp.mjs binds in this process) it is one more lock wait and,
+//             when no archive exists yet, one seeding pass.
+const RESTORE_BUDGET_MS = BROKER_RESTORE_TIMEOUT_MS;
+const SAVE_BUDGET_MS = BROKER_SAVE_TIMEOUT_MS;
+const TEARDOWN_BIND_BUDGET_MS = process.env.CLOAK_STATE_DIR ? LOCK_WAIT_MS + SAVE_TIMEOUT_MS : 0;
+function stateBudgetMs(id, { restore = false, saves = 0, teardown = false }) {
+  return persistsState(id) ? (restore ? RESTORE_BUDGET_MS : 0) + saves * SAVE_BUDGET_MS + (teardown ? TEARDOWN_BIND_BUDGET_MS : 0) : 0;
+}
 
 // --- failure reporting (stable codes) ----------------------------------------------
 // Every failure ends here (main().catch, or the watchdog): one stderr line
@@ -237,7 +254,7 @@ async function runFetch(args) {
     args.screenshot || (format === "screenshot" ? `/tmp/cloak-${Date.now()}.png` : null);
 
   // a full-page shot is taken in strips (cdp.mjs captureScreenshot): give it its own budget on top
-  armWatchdog(navTimeout + waitMs + 15000 + (format === "screenshot" && fullPage ? FULL_PAGE_BUDGET_MS : 0), "fetch");
+  armWatchdog(navTimeout + waitMs + 15000 + (format === "screenshot" && fullPage ? FULL_PAGE_BUDGET_MS : 0) + stateBudgetMs(id, { restore: true, saves: 1 }), "fetch");
   console.error(
     `[cloak] id="${id}" format=${format} lan=${lan} egress=${proxy?.label ?? "direct"} mobile=${mobile}` +
       `${viewport ? ` viewport=${viewport.width}x${viewport.height}` : ""} -> ${navUrl}`
@@ -337,7 +354,7 @@ async function runFlow(args) {
     baseUrl ? JSON.parse(JSON.stringify(s).split("${baseUrl}").join(baseUrl)) : s
   );
 
-  armWatchdog(15000 + steps.reduce((sum, s) => sum + stepBudgetMs(s), 0), "flow");
+  armWatchdog(15000 + steps.reduce((sum, s) => sum + stepBudgetMs(s), 0) + stateBudgetMs(id, { restore: true, saves: 1 }), "flow");
   console.error(
     `[cloak] flow id="${id}" lan=${lan} egress=${proxy?.label ?? "direct"} baseUrl="${baseUrl}" steps=${steps.length}`
   );
@@ -399,7 +416,8 @@ async function runOpen(args) {
   const navTimeout = Number(args.timeout ?? 30000);
   const waitMs = Number(args.wait ?? 800);
 
-  armWatchdog(navTimeout + waitMs + 15000, "open");
+  // A reopen saves twice: before the tab of the previous open is closed (`tab-close`) and after the navigation (`open`).
+  armWatchdog(navTimeout + waitMs + 15000 + stateBudgetMs(id, { restore: true, saves: 2 }), "open");
   console.error(
     `[cloak] open id="${id}" lan=${lan} egress=${proxy?.label ?? "direct"} -> ${navUrl}`
   );
@@ -478,8 +496,9 @@ async function runStepCmd(args) {
   if (!isObject(step)) throw usage('step: the step must be one JSON object, for example {"goto":"https://example.com/"}');
 
   // Hard backstop for a wedged ws/backend, sized to this step's declared budget (≥120s)
-  // so a long user-set wait/ms isn't cut off; inner click/wait fail gracefully first.
-  armWatchdog(Math.max(120000, stepBudgetMs(step) + 20000), "step");
+  // so a long user-set wait/ms isn't cut off; inner click/wait fail gracefully first. The browser may be a generation this id's
+  // saved state has not seen yet (the attach restores it), and the step ends with a save.
+  armWatchdog(Math.max(120000, stepBudgetMs(step) + 20000 + stateBudgetMs(id, { restore: true, saves: 1 })), "step");
   const sessionState = state;
   // The session keeps the egress of its open. The session file holds no credentials and the
   // browser keeps them after the first success, so the step needs only the label to check.
@@ -525,11 +544,14 @@ async function runStepCmd(args) {
   }
 }
 
+// What `close` does besides its final save: the gateway keep, the backend lookup, connect and Browser.close.
+const CLOSE_BASE_MS = 20000;
+
 async function runClose(args) {
   jsonOut = true;
   const id = args.id ? sanitizeSeed(args.id) : null;
   if (!id) throw usage("close: --id <fp> is required");
-  armWatchdog(20000, "close");
+  armWatchdog(CLOSE_BASE_MS + stateBudgetMs(id, { saves: 1, teardown: true }), "close");
   // T97 · 显式 close = 完整拆除：--ttl 声明的保留意愿一并撤销（keep 表条目删除）。
   await clearKeep(leaseSeed(id)).catch(() => {});
   if (TOKEN) await gatewayKeep(id, 0).catch(() => {}); // W9 ④：网关那份保留声明一并撤（best-effort：浏览器本身正被关掉）
@@ -576,7 +598,7 @@ async function runClose(args) {
 async function runReap(args) {
   jsonOut = true;
   const dryRun = !!args["dry-run"];
-  armWatchdog(120000, "reap");
+  let watchdog = armWatchdog(120000, "reap");
   const status = await listBackend();
   const procs = status.processes || {};
   const orphans = [];
@@ -593,6 +615,9 @@ async function runReap(args) {
   const reaped = [];
   const failed = [];
   if (!dryRun) {
+    // Each orphan ends with one state request, the final save of its login state: the watchdog grows by one save budget per such orphan.
+    clearTimeout(watchdog);
+    watchdog = armWatchdog(120000 + orphans.reduce((sum, [seed]) => sum + stateBudgetMs(seed, { saves: 1, teardown: true }), 0), "reap");
     for (const [seed] of orphans) {
       try {
         await reapFingerprint(seed);

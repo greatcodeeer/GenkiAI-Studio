@@ -102,7 +102,7 @@ export const VERIFY_SCRIPT_WHITELIST: readonly string[] = [
   "smoke:auto-input",
   "smoke:ask-browser", // Isolated MCP/HTTP/Hub handoff and browser-state saves; no external browser/model.
   "smoke:browser-state-save", // 登录态存档：去抖窗、bind 分段慢行、关闭存档失败 / 驻留时的 WARN 与 closed 行（假 CDP + 真 LiveViewManager）；秒级、纯本机、用 dist
-  "smoke:browser-state-parallel", // 存 / 取登录态的隐藏页有界并发（真 browser-state.mjs + 真 cdp.mjs CDP，假浏览器）；秒级、纯本机、不用 dist
+  "smoke:browser-state-parallel", // 存 / 取登录态：一趟一张隐藏页、逐个 origin、灌回先核 origin 再写并按字节分片、分轮探测与 `partial`、存 30 s / 灌回 120 s 预算、调用方超时由常量推出（真 browser-state.mjs + 真 cdp.mjs CDP，假浏览器）；秒级、纯本机、不用 dist
   "smoke:clock-echo", // 回复尾部的 [Time] 报时行：报时行与两份系统提示写明只是输入 + 各出口剥行（tsx 直跑源码）；秒级、纯本机、不用 dist
   "smoke:liveview-hand", // 卡片浏览器小手：拖动先平移放大画面、到边滚远端、wheel 与 CDP 同号（纯计算 + 本机无头 Chromium 真跑 LiveViewCard）；秒级、纯本机、不用 dist
   "smoke:log-gap-t306", // 日志缺口四格的 ② ③ ④：口述慢行拆 upstreamMs / localMs、内部 CLI 补刀后的 kill settled、push-updates 失败行带 keys 与 jobId（真接线，零外呼）；秒级、纯本机、用 dist

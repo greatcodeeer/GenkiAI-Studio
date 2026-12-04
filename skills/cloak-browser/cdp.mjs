@@ -1254,8 +1254,9 @@ export async function gatewayKeep(id, untilMs, { host = HOST, port = PORT } = {}
   return typeof body?.until === "number" ? body.until : null;
 }
 
-// `saveState: false` = close without saving: the attachment then never binds the browser state at all — no broker round trip (the
-// broker is what keeps failing when the reaper gives up on saving; binding it would fail the "no save" attempt the same way).
+// `saveState: false` = close without saving: the attachment then never binds the browser state at all, so nothing about the saved
+// state can fail the "no save" attempt (with a state dir of its own a bind locks and reads the archive at connect; through the
+// broker the one request is the save itself, and this attempt makes none).
 export async function reapFingerprint(seed, { saveState = true } = {}) {
   const { ws, cdp } = await connect({ id: seed, teardownOnly: true, persist: saveState });
   try {

@@ -276,13 +276,15 @@ cloakserve 把 `/json/version` 上的 `timezone` / `locale` / `platform` / `stor
 
 Studio 映射中的 `lv-…` 指纹按**用户**固定；同一用户在 Assistant 和 Project 共用该指纹。请始终传映射原值，不要按房间、网址或日期改 ID。
 
-升级后的 Studio 自动保存与恢复 **Cookie（包括 HttpOnly 与会话 Cookie）和 localStorage**。`open` 恢复后再访问页面，`step`、`close`、fetch/flow 收尾及 reaper 回收前保存（存不存只有一条判据 `reapSavePlan`：只有 `lv-…` 浏览器有态可存；回收前存档连败 3 次，reaper 就不存档直接关 —— 孤儿不会因为存档一直失败而一直占着池）；Live View 接管时定期保存，结束接管再保存。每次保存都带触发原因（step / open / tab-close / close / reap）：`step`、`open`、换旧页前这些逐步检查点由 Studio 去抖（30 秒内刚存过、且开着的页面都在已记录的站点上就不重新快照，欠下的那次由 Studio 到点补存）；`close`、reaper 回收前那次永远完整保存；内容与存档相同时不重写文件。关闭 Chrome 进程释放资源，留存资料仍在。因此不必用无限 TTL 保持登录，也不要为了保存登录态把 `getCookies` 的结果发进聊天或报告。
+升级后的 Studio 自动保存与恢复 **Cookie（包括 HttpOnly 与会话 Cookie）和 localStorage**。`open` 恢复后再访问页面，`step`、`close`、fetch/flow 收尾及 reaper 回收前保存（存不存只有一条判据 `reapSavePlan`：只有 `lv-…` 浏览器有态可存；回收前存档连败 3 次，reaper 就不存档直接关 —— 孤儿不会因为存档一直失败而一直占着池）；Live View 接管时定期保存，结束接管再保存。每次保存都带触发原因（step / open / tab-close / close / reap）：`step`、`open`、换旧页前这些逐步检查点由 Studio 去抖（30 秒内刚存过、且开着的页面都在已记录的站点上就不重新快照，欠下的那次由 Studio 到点补存）；`close`、reaper 回收前那次不去抖，每次都真的再存一遍：存成时 Cookie 和开着的页面都是当时的，没有页面开着的站点读到约 25 秒为止（见下文），没读到的保持上一次存下的内容；内容与存档相同时存档内容不变。关闭 Chrome 进程释放资源，留存资料仍在。因此不必用无限 TTL 保持登录，也不要为了保存登录态把 `getCookies` 的结果发进聊天或报告。
 
 AI 席位通过既有 `GENKIAI_INTERNAL_ASK_URL` 的 `/internal/browser-state` 请求 Studio 处理，支持 TCP/Unix 回连；不同系统用户的席位不直接读写平台私有文件。资料在 `<Studio dataDir>/cloak-state`（目录 0700、文件 0600），按指纹分开；接口只回成功状态，不回 Cookie。部署时 **Studio 与本 skill 配套升级**；404 应先激活新版 Studio，不能谎称已保存。
 
-这不是整份 Chrome profile 的备份：IndexedDB、Service Worker、下载与其他浏览器资料未涵盖。网站自身让凭据过期或要求重新验证时，仍需用户登录。旧版已经清掉的登录资料不能凭指纹找回。保存时会重读所有已记录站点的 localStorage；退出后立即跨域跳转或关闭标签，删除也会保留。读取已离开页面的站点使用拦截的隐藏空页，不发外站请求、不执行站点脚本、不抢 Live View。勿擅自 `clearCookies` 或清理其他网站的数据。非 `lv-…` 的一次性指纹不自动留存。
+这不是整份 Chrome profile 的备份：IndexedDB、Service Worker、下载与其他浏览器资料未涵盖。网站自身让凭据过期或要求重新验证时，仍需用户登录。旧版已经清掉的登录资料不能凭指纹找回。保存时会重读已记录站点的 localStorage；退出后立即跨域跳转或关闭标签，删除也会保留。没有页面开着的站点一个个读，最久没读过的先读：逐步检查点（`step`、`open`、换旧页前、Live View 的定期保存）一次最多读 12 秒、128 个站点，关闭 / 回收前的最后一次保存读到约 25 秒为止、不限个数。没读到的站点保持上一次存下的内容，下一次保存先读它们（Studio 日志行的 `counts.probes` / `probed` 是这类站点的总数与这一次读了几个）。一个站点排在最前、把一次保存的读取时间用完还没读完时，下一次先读别的站点，别的都轮过了再回来读它。所以站点很多或链路很慢时，刚退出的站点可能要再过几次保存才从存档里消失；这时紧接着 `close`，最后一次保存没读到的站点会带着旧内容留在存档里。读取已离开页面的站点、恢复 localStorage 都在一张拦截的隐藏空页里做（那一页是我们自己在该站点下的空白文档），不发外站请求、不执行站点脚本、不抢 Live View；恢复时每个站点用一段我们自己的小脚本写入：先核对那一页确实在该站点下（不是就一个键都不写），再调用 `localStorage.setItem`，键和值只作为数据传入（特别大的一条分几次传，拼齐后写一次）。勿擅自 `clearCookies` 或清理其他网站的数据。非 `lv-…` 的一次性指纹不自动留存。
 
 `502 browser_state_failed` 表示本次保存/恢复未成功，重试后再确认；不能把失败当成成功关闭或宣称登录态已保存。Live View 若提示登录资料恢复失败，应保留资料并重试，不要自行删除私有状态文件或绕过恢复继续。
+
+到浏览器机的链路慢时，恢复一份大的登录资料最长可能要两分钟，`open` 会等它做完（看门狗已按这段时间放宽），不要中途打断或另开一只。同一份资料同一时刻只有一趟存 / 取：另一趟占着时请求会在约 20 秒后失败（日志码 `state_busy`，席位看到的是同一句 502「could not be saved or restored」），稍后重试即可 —— 前一趟恢复做完后，同一只浏览器再连会立刻接上，不会再恢复一遍。
 
 ### 手动 Cookie 导入导出（仅在任务确实需要时）
 

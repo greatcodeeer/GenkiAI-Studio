@@ -101,6 +101,10 @@ export interface CdpFailure {
   errClass: CdpErrClass;
   timeoutMs: number;
   elapsedMs: number;
+  /** 这一条根本没发出去：被 `LateStateCalls` 的上限挡下了（按超时类报）。`limit` = 上限，`outstanding` = 当时占着名额的条数。 */
+  refused?: "late_state_calls";
+  limit?: number;
+  outstanding?: number;
 }
 
 function cdpError(message: string, cdp: CdpFailure): Error {
@@ -108,9 +112,10 @@ function cdpError(message: string, cdp: CdpFailure): Error {
 }
 
 /** 从捕获到的 err 里取回那份结构化事实（不是 `send()` 抛的 ⇒ 如实归 `other`，不编数字）。 */
-export function cdpFactsOf(err: unknown): { errClass: string; timeoutMs?: number; elapsedMs?: number } {
+export function cdpFactsOf(err: unknown): { errClass: string; timeoutMs?: number; elapsedMs?: number; refused?: string; limit?: number; outstanding?: number } {
   const f = (err as { cdp?: CdpFailure } | null)?.cdp;
-  return f ? { errClass: f.errClass, timeoutMs: f.timeoutMs, elapsedMs: f.elapsedMs } : { errClass: "other" };
+  if (!f) return { errClass: "other" };
+  return { errClass: f.errClass, timeoutMs: f.timeoutMs, elapsedMs: f.elapsedMs, ...(f.refused ? { refused: f.refused, limit: f.limit, outstanding: f.outstanding } : {}) };
 }
 
 /** 每用户稳定指纹：小写化的 id 片段保可读（后端进程表能对上人），4 位 sha1 保去碰撞。
@@ -293,6 +298,51 @@ export const navFlags = (nav: NavHistory | null): { canGoBack: boolean; canGoFor
   const idx = nav?.currentIndex ?? 0;
   return { canGoBack: backTargetIndex(nav) >= 0, canGoForward: idx < entries.length - 1 };
 };
+/** 一条 viewer 连接上，`LateStateCalls` 最多记这么多条请求。 */
+export const LATE_STATE_CALLS_MAX = 8;
+/** 浏览器态模块的这两种请求在浏览器里留下东西（一张隐藏存储页 / 一个 session）：回话迟到时该发什么把它收拾掉。 */
+const LATE_STATE_CLEANUP: Record<string, (result: Record<string, unknown>) => { method: string; params: Record<string, unknown> } | null> = {
+  "Target.createTarget": (r) => (typeof r["targetId"] === "string" ? { method: "Target.closeTarget", params: { targetId: r["targetId"] } } : null),
+  "Target.attachToTarget": (r) => (typeof r["sessionId"] === "string" ? { method: "Target.detachFromTarget", params: { sessionId: r["sessionId"] } } : null),
+};
+/**
+ * 浏览器态模块（browser-state.mjs）经一条 viewer 连接发的建隐藏页 / attach 请求，从发出到回话到达都记在这里。
+ * 按这条连接的 CDP 超时拒掉之后回话才到的那几条：页或 session 可能已经在浏览器里了、那一趟存档早就收场 ⇒ 回话一到就收拾掉（`settle` 给出该发的命令）。
+ * 条数有上限，上限管的是放行：在途的与迟到未回的合计到了上限，就不再发新的这两种请求（`admits`，调用方按超时拒掉那一次）。
+ * 记下的一条都不丢，所以每一条迟到的回话都有人收拾；一直不回话的请求最多占住这么多条，连接断了随它一起没。
+ */
+export class LateStateCalls {
+  private readonly open = new Map<number, { method: string; late: boolean }>();
+  /** 这种方法的请求要不要管（建页 / attach）。 */
+  static tracks(method: string): boolean {
+    return Object.hasOwn(LATE_STATE_CLEANUP, method);
+  }
+  /** 此刻占着名额的条数（在途的加迟到未回的）。 */
+  get outstanding(): number {
+    return this.open.size;
+  }
+  /** 还能不能再发一条这样的请求。 */
+  admits(): boolean {
+    return this.open.size < LATE_STATE_CALLS_MAX;
+  }
+  /** 发出去了一条。 */
+  sent(id: number, method: string): void {
+    this.open.set(id, { method, late: false });
+  }
+  /** 这一条按超时拒掉了：它的回话从此归这里收拾。 */
+  timedOut(id: number): void {
+    const call = this.open.get(id);
+    if (call) call.late = true;
+  }
+  /** 一条回话到了。不是迟到的那种（没记过，或者按时回的）⇒ undefined，照常交给等它的人；迟到的 ⇒ 回该发的收拾命令（回的是错误、或者没有可收拾的 ⇒ null）。 */
+  settle(id: number, result: Record<string, unknown> | undefined): { method: string; params: Record<string, unknown> } | null | undefined {
+    const call = this.open.get(id);
+    if (!call) return undefined;
+    this.open.delete(id);
+    if (!call.late) return undefined;
+    return result ? (LATE_STATE_CLEANUP[call.method]?.(result) ?? null) : null;
+  }
+}
 /** viewer 值得看的 target：普通页面，跳过 Chrome 内部页。 */
 const isViewablePage = (t: TargetInfo): boolean => t.type === "page" && !t.url.startsWith("chrome://") && !t.url.startsWith("devtools://") && !t.url.endsWith("#genkiai-browser-state");
 /** 真实站点页（http/https/file）。attach 选择必须**优先真实页**：`Target.getTargets` 的
@@ -550,6 +600,8 @@ class LiveViewConn {
   private seq = 0;
   /** T190：连 `method` 与 `startedAt` 一起留档 —— 失败时的 `elapsedMs` 只能在这里算得出。 */
   private readonly pending = new Map<number, { res: (v: Record<string, unknown>) => void; rej: (e: Error) => void; method: string; startedAt: number }>();
+  /** 浏览器态模块的建页 / attach 请求，从发出到回话到达（见 `LateStateCalls`、`onUpstream`）。 */
+  private readonly lateState = new LateStateCalls();
   private cdpSessionId: string | null = null;
   private casting = false;
   /** 流控（2026-10-17）：在途窗口 + 有界排队（丢最老的、带标记）；每次 ack 的往返喂给控制器，它调窗口与画质档。 */
@@ -783,7 +835,7 @@ class LiveViewConn {
       try {
         const { bindBrowserState } = await import(pathToFileURL(this.stateConfig.modulePath).href);
         const state = await bindBrowserState({ id: this.fingerprint, browserId: browserPath, stateDir: this.stateConfig.stateDir, cdp: {
-          send: (method: string, params: Record<string, unknown>, sid?: string) => this.send(method, params, sid),
+          send: (method: string, params: Record<string, unknown>, sid?: string) => this.send(method, params, sid, true),
           on: (method: string, fn: (params: Record<string, unknown>, sid?: string) => void) => {
             if (!this.stateEvents.has(method)) this.stateEvents.set(method, new Set());
             this.stateEvents.get(method)!.add(fn);
@@ -1253,6 +1305,13 @@ class LiveViewConn {
     } catch {
       return;
     }
+    if (msg.id) {
+      const cleanup = this.lateState.settle(msg.id, msg.error ? undefined : (msg.result ?? {}));
+      if (cleanup !== undefined) {
+        if (cleanup) void this.send(cleanup.method, cleanup.params).catch(() => {});
+        return;
+      }
+    }
     if (msg.id && this.pending.has(msg.id)) {
       const p = this.pending.get(msg.id)!;
       this.pending.delete(msg.id);
@@ -1333,22 +1392,31 @@ class LiveViewConn {
     this.sendViewer(nav ? { t: "state", url, ...navFlags(nav) } : { t: "state", url });
   }
 
-  private send(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<Record<string, unknown>> {
+  /** `fromState`：浏览器态模块发的（存档读写用这条连接时经它的适配器进来）。它的建页 / attach 请求超时之后归 `lateState` 收尾。 */
+  private send(method: string, params: Record<string, unknown> = {}, sessionId?: string, fromState = false): Promise<Record<string, unknown>> {
     const up = this.up;
     const timeoutMs = cdpTimeoutMs();
+    const late = fromState && LateStateCalls.tracks(method);
     // 四条失败路**都**带结构化事实（T190）：上游没开这一路 elapsedMs 如实为 0（还没等过）,
     // 不编一个像模像样的数字。
     if (!up || up.readyState !== WebSocket.OPEN) {
       return Promise.reject(cdpError("upstream not open", { method, errClass: "not_open", timeoutMs, elapsedMs: 0 }));
+    }
+    // 在途的加上迟到未回的到了上限 ⇒ 这条连接上不再发新的建页 / attach：这一次按超时拒掉（没有发出去，elapsedMs 如实为 0），
+    // 事实里写明是被上限挡下的、上限几条、占着几条（失败行原样带出）
+    if (late && !this.lateState.admits()) {
+      return Promise.reject(cdpError(`cdp timeout: ${method}`, { method, errClass: "cdp_timeout", timeoutMs, elapsedMs: 0, refused: "late_state_calls", limit: LATE_STATE_CALLS_MAX, outstanding: this.lateState.outstanding }));
     }
     const id = ++this.seq;
     const startedAt = Date.now();
     return new Promise((res, rej) => {
       this.pending.set(id, { res, rej, method, startedAt });
       up.send(JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params }));
+      if (late) this.lateState.sent(id, method); // 真发出去了才记：没发成的那一条不占名额
       setTimeout(() => {
         if (this.pending.has(id)) {
           this.pending.delete(id);
+          if (late) this.lateState.timedOut(id);
           rej(cdpError(`cdp timeout: ${method}`, { method, errClass: "cdp_timeout", timeoutMs, elapsedMs: Date.now() - startedAt }));
         }
       }, timeoutMs).unref?.();

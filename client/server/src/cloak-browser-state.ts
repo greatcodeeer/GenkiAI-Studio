@@ -34,7 +34,8 @@ export const BROWSER_STATE_DEBOUNCE_MS = 30_000;
 /**
  * 一次 save 是什么触发的（cloak-browser skill 经请求体的 `reason` 报；封闭枚举）：
  *   step / open / tab-close —— 交互会话每一步收尾的例行存档：可去抖；
- *   attach —— close / reap 的收尾连接刚接上时那一次：只绑定这一代，不快照（真正的存档是紧跟其后的 close / reap）；
+ *   attach —— 只绑定这一代，不快照。发布树里的 skill 不发它（close / reap 的收尾连接只发最后那一次存档，绑定在那一次请求里做）；
+ *            数据盘上版本不同的 skill 副本仍可能发，所以照收；
  *   close / reap —— 浏览器被关 / 被回收之前的最后一次：永远真快照；
  *   trailing —— 本模块自己的补存（不是线上值）；unspecified —— 没带 reason 的调用方（旧版 skill）：按最后一次对待，永远真快照。
  * restore 只有一种触发（席位接上浏览器）：connect。
@@ -61,11 +62,14 @@ export interface BrowserStateStats {
 
 /**
  * 一次 `/internal/browser-state` 在 bind 段里的明细（给慢行与小时摘要）：
- *   `outcome` —— save：saved（写了档）| unchanged（快照与存档相同，没重写）| debounced（去抖跳过）| stale（存档是别的一代）| attached（attach：只绑定）；
+ *   `outcome` —— save：seeded（这只浏览器第一次存：绑定时建的档就是这一次的存档）| saved（内容变了，写了档）| unchanged（快照与存档内容相同）|
+ *               debounced（去抖跳过）| stale（存档是别的一代）| attached（attach：只绑定）；
  *               restore：restored | seeded | attached；浏览器不在 / 换代：browser_gone | browser_replaced；抛出：failed；
  *   `bind` —— bind 段的再分段（ms）：save 是 attach（bindBrowserState 整段）+ flush 的 lock / read / peek / snapshot / probe / write，
- *            restore 是 bindBrowserState 自己的 lock / read / restore / snapshot / probe / write；
- *   `counts` —— cookies / origins / pages / probes（probes = 这次快照为没开着的 origin 开的隐藏页数）；
+ *            restore 与 seeded 的 save 是 bindBrowserState 自己的 lock / read / restore / snapshot / probe / write；
+ *   `counts` —— cookies / origins / pages / probes / probed（probes = 存档里没有开着的页显示的 origin 数，probed = 这一趟在那一张隐藏页里读了其中几个：
+ *              一趟只读到 probe 预算为止，最久没读的先读，没读到的保持存档里的值，下一趟先读它们；排最前却把这一趟的 probe 时间用完的那个
+ *              排到别的后面，见 browser-state.mjs 的 `triedAt`）；
  *   `failedStage` / `failedMethod` —— 抛出时死在哪一段、哪个 CDP 方法上。
  */
 export interface BrowserStateNote {
@@ -279,8 +283,15 @@ async function runBrowserState(env: CloakStateEnv, req: BrowserStateRequest, lap
       attachedAt = Date.now();
       note.bind["attach"] = attachedAt - t0;
       const reason = req.reason ?? "unspecified";
-      if (reason === "attach") {
+      // 这一次绑定刚给这只浏览器建了档（seeded：锁内一次整份快照，已写档）⇒ 它就是这一次的存档，不紧跟着再快照一遍
+      // （一次 save 请求的上限按「两次等锁 + 一趟」算，见 browser-state.mjs `BROKER_SAVE_TIMEOUT_MS`）
+      if (reason === "attach" || state.bound?.outcome === "seeded") {
         note.outcome = state.bound?.outcome === "seeded" ? "seeded" : "attached";
+        // seeded：那一次快照的分段耗时与计数就在绑定的账里，原样带上（同 restore）
+        if (state.bound?.outcome === "seeded") {
+          note.bind = { ...(state.bound.ms ?? {}) };
+          note.counts = { ...(state.bound.counts ?? {}) };
+        }
         return "ok";
       }
       const windowMs = env.debounceMs ?? BROWSER_STATE_DEBOUNCE_MS;

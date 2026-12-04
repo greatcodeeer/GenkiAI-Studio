@@ -398,11 +398,13 @@ export function createHttpHandler(deps: HttpDeps, opts: { slowMs?: number } = {}
       responseFinished = true;
       reportTiming();
     });
-    // 没写完就断开没有 finish：路由给了 onAborted（只有附件下载）才过慢行；finish 之后的 close 不再报，一条请求至多一行
+    // 没写完就断开没有 finish：路由给了 onAborted（附件下载、browser-state）才过慢行；finish 之后的 close 不再报，一条请求至多一行。
+    // onAborted 回 Promise ⇒ 等路由那头真做完（browser-state 的那一趟）再出行
     res.once("close", () => {
       if (responseFinished || !timing.onAborted) return;
-      timing.onAborted();
-      reportTiming();
+      const pending = timing.onAborted();
+      if (pending) void pending.then(reportTiming, reportTiming);
+      else reportTiming();
     });
     // T194 review#1 · 项目身份的**单点挂载**：从前唯一的 `timing.projectId` 赋值点在
     // `/api/projects/:id` 主干上，internal / preview / staff 各分支都在它之前 return ——
@@ -431,6 +433,14 @@ export function createHttpHandler(deps: HttpDeps, opts: { slowMs?: number } = {}
         seat = gate.seat;
       }
       if (path === "/internal/browser-state" && req.method === "POST") {
+        // 客户端（席位 CLI 40 s、close 看门狗）先走了，那一趟照样跑完：行在它结束时出，带 aborted:"client_closed"（不取消那一趟）
+        let routeEnded = false;
+        let endRoute = (): void => {};
+        timing.onAborted = () => {
+          const fields = timing.slowFields;
+          timing.slowFields = () => ({ ...(fields?.() ?? {}), aborted: "client_closed" });
+          return routeEnded ? undefined : new Promise<void>((done) => { endRoute = done; });
+        };
         try {
           return await handleBrowserState(deps, req, res, timing, seat);
         } catch (err) {
@@ -441,6 +451,9 @@ export function createHttpHandler(deps: HttpDeps, opts: { slowMs?: number } = {}
           // 错误类别（类名 / 码，**不取 message** —— message 可能带 CDP 路径或存档内容）+ errCode（抛错点挂的固定词汇）+ 超时类的 timeoutMs
           rlog.warn("browser state request failed", { ...(timing.slowFields?.() ?? {}), ms: Date.now() - timing.t0, status: 502, ...errFieldsOf(err) });
           return json(res, 502, { code: "browser_state_failed", message: "Browser login data could not be saved or restored. Please retry." });
+        } finally {
+          routeEnded = true;
+          endRoute();
         }
       }
       if (path === "/internal/ask" && req.method === "POST") {

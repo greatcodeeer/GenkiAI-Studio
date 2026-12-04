@@ -212,8 +212,9 @@ export type HttpTiming = {
    *  快请求也会出它要的行（git view 的 debug 快行）；这里**快请求零行不变**，只给慢行补
    *  「多少数据、耗在哪一段」。值只许数字或封闭枚举 —— before 游标、消息/作者/席位 id 一个
    *  都不许进（高基数会让这一列失去聚合价值，也是 T194 抹 id 的同一条纪律）。 */
-  /** 路由给了它 ⇒ 响应没写完就断开（没有 finish）时也过一次慢行，先调它让 slowFields 记上结果。只有附件下载用：别的路由仍是「只报写完的请求」 */
-  onAborted?: () => void;
+  /** 路由给了它 ⇒ 响应没写完就断开（没有 finish）时也过一次慢行，先调它让 slowFields 记上结果。附件下载与 `/internal/browser-state` 用：别的路由仍是「只报写完的请求」。
+   *  回一个 Promise ⇒ 那一行等它落定再出（browser-state：客户端走了、那一趟还在跑，行在那一趟结束时出，ms 量到那一刻） */
+  onAborted?: () => void | Promise<void>;
   slowFields?: () => Record<string, number | string | Record<string, number>>; // T232 · 允许一层嵌套（push-updates 的 stages 分段表）
   /** 只对倍率表里的路由有意义：给小时摘要的标签与「这一次算不算基线样本」（见 `HttpPathNote`）。快慢都求值，不出行。 */
   pathNote?: () => HttpPathNote;
