@@ -441,9 +441,11 @@ function fitAuxSections(sections: readonly AuxSection[]): string[] {
  *  （`droppedFindings.angles[i]` / `.sweep` > 0）⇒ 那些发现只活在这个 pass 的 prose 里，宿主的结构化清单里没有它们；
  * - refuter 被请求了（有 finding 或待判的 prose，cli 才起它）却没跑成 / 没吐判决（`refutation.ok !== true` 或 `verdicts == null`），
  *   或有 finding 却根本没有投票（`refutation: null`、档位不是 quick）；sweep 那一轮的 `sweepRefutation` 同样。
+ * - 被请求的角度 pass 自己没跑成（`angleReports[i].ok !== true`，例如供应商拒答、进程失败）⇒ 这个角度这一轮没人审过（Bug qmx7p0qyp：
+ *   `--angle=security` 的 security pass 被拒答，review 照样能机械关闸）。没有可判的 prose，只交一行标题：复核轮自己按这个角度看 diff。
  * 任一成立 ⇒ `damaged`：调用方置 `dropped`（不许机械关闸），`prose` 放在 primary 原文**前面**交引擎复核轮逐条判（总长受 `AUX_PROSE_TOTAL_CAP` 约束，
  * 复核 prompt 的报告帽掐尾时掐不到它）。
- * pass 自己没跑成（`ok:false`、sweep 失败）没有可判的 prose，不在这里 —— 它们照旧只留在 cli 的结果里。导出供冒烟直测。
+ * sweep 自己没跑成（cli 只在 `sweepReport` 里写一句 `(sweep pass failed: …)`、`sweepMachineOk` 为 null，与「没跑 sweep」同值）不在这里。导出供冒烟直测。
  */
 export function auxiliaryReviewGaps(parsed: Record<string, unknown>): { damaged: boolean; prose: string[] } {
   const sections: AuxSection[] = [];
@@ -465,7 +467,12 @@ export function auxiliaryReviewGaps(parsed: Record<string, unknown>): { damaged:
   const angles = Array.isArray(parsed["angleReports"]) ? (parsed["angleReports"] as unknown[]) : [];
   angles.forEach((raw, i) => {
     const a = obj(raw);
-    if (!a || a["ok"] !== true) return;
+    if (!a) return;
+    if (a["ok"] !== true) {
+      damaged = true;
+      sections.push({ head: `### ${str(a["angle"]) || `angle #${i + 1}`} angle pass — did not run (${carryText(str(a["report"]) || "no reason given", 200)}); nothing was reviewed from this angle, check the diff for it yourself`, body: null, cap: 0 });
+      return;
+    }
     const lost = typeof droppedAngles[i] === "number" ? (droppedAngles[i] as number) : 0;
     if (a["machineOk"] === true && lost === 0) return;
     damaged = true;

@@ -570,7 +570,7 @@ export class AutoRunOrchestrator {
       : lastSwitch.ok
         ? `Auto-Run switched this Space's ${lastSwitch.provider} account for this project moments ago, so it did not switch again`
         : `Auto-Run tried to switch this Space's ${lastSwitch.provider} account for this project moments ago and that failed, so it did not try again`;
-    // gemini 没有候选不是因为别的账号也满了：它的账号没有额度读数，quota-heal 从不给它换人
+    // gemini 没有候选不是因为别的账号也满了：quota-heal 从不给它换人（Ethan 2026-12-05：不按 Gemini 额度自动换号）
     const noCandidate = event.provider === "gemini" ? "Gemini accounts are not switched automatically" : "no other account has headroom";
     const note = switchThrottled
       ? (when

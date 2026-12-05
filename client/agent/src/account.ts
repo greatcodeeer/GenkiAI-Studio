@@ -7,7 +7,7 @@
  *   studio → account.login { id, ch, provider, accountId }              → { pid, mode, dir, bin, pty }
  *   agent  → account.login-event { ch, kind, text, … }                   （链接 / 设备码 / 提示 / 错误 / 终局）
  *   studio → account.login-input { ch, text, attempt? } · account.login-cancel { ch }   （通知）
- *   studio → account.usage { id, provider|null }                        → { fetchedAt, claude:{id:额度}, codex:{id:额度}, gemini:{}, providers }
+ *   studio → account.usage { id, provider|null }                        → { fetchedAt, claude:{id:额度}, codex:{id:额度}, gemini:{id:额度}, providers }
  *   studio → account.probe { id, accountId, tokenIssuedAt, model, effort|null } → { status, headers }   （setup-token 账号的 1 token 探测，Assistant 席那一对模型 / effort）
  *   studio → account.token-rejected { id, accountId, tokenIssuedAt }     → { marked, providers } （席位吃到 401）
  *   studio → account.locate-session { id, provider, sessionId }          → { found: {accountId, savedAt} | null } （没有来处的 resume id 落在哪个账号）
@@ -20,8 +20,8 @@
  *   只在席位启动时重写。所以 master 的 access token 由这里在到期前刷新；它变了之后（提前刷新、探针里 codex 到期自刷、第一次登录、重新登录）codex 凭据版本 +1，
  *   Studio 从下一份视图看到（`account.usage` 的回执也带），活着的席位在下一轮前重建、副本跟着重写。
  *
- * Gemini 账号（`provider:"gemini"`，跑在 Antigravity CLI `agy` 上，account-agy.ts）：注册表、登录、切号、会话定位都在这里，没有额度读数（`account.usage` 的
- * `gemini` 恒为空表）。账号的家目录由接入端以 0700 建，只有接入端自己的用户进得去。两种机器管 Gemini（seat.ts `geminiSeatsSupported`）：
+ * Gemini 账号（`provider:"gemini"`，跑在 Antigravity CLI `agy` 上，account-agy.ts）：注册表、登录、切号、会话定位、额度读数都在这里
+ *（额度：`agy usage --json`，每个账号最多 15 分钟起一次，account-usage-agy.ts）。账号的家目录由接入端以 0700 建，只有接入端自己的用户进得去。两种机器管 Gemini（seat.ts `geminiSeatsSupported`）：
  * - 席位以接入端自己的身份跑（隔离关着、没有另设的固定席位用户）：`agy` 席位的 `HOME` 就是账号的家目录。`AGY_HOME_ENV` 的值是一个固定的路径
  *   （注册表 `loc.geminiActiveHomeLink`）：那里的软链指向在用且登录着的账号的家目录，由 `syncGeminiActiveHome` 照看。切号 / 签入只换链接的指向，
  *   席位环境里的值不变，所以 Gemini 账号的变动不用重建 claude / codex 席位。
@@ -46,9 +46,10 @@ import { join, resolve } from "node:path";
 import type { FrameLink } from "@genkiai-studio/shared/agent-link";
 import { ACCOUNT_CAPABILITIES, ACCOUNT_ANTIGRAVITY_CAPABILITY, AGY_HOME_ENV, isSeatBinary, type AccountLoginEventFrame, type AccountProvider, type AccountQuota, type AccountSessionLocation, type AccountTokenRejectedResult, type AccountUsage } from "@genkiai-studio/shared/agent-protocol";
 import type { Channel } from "./agent.js";
-import { agyConversationMtime, agyEnvDelta, agyTokenBlob, agyTokenFile, agyTokenLanded, agyUnitEnvDelta, pointAgyHomeLink, prepareAgyHome, readAgyHomeLink, removeAgyHomeLink } from "./account-agy.js";
+import { AGY_STATE_DIR, agyConversationMtime, agyEmailOf, agyEnvDelta, agyTokenBlob, agyTokenFile, agyTokenLanded, agyUnitEnvDelta, pointAgyHomeLink, prepareAgyHome, readAgyHomeLink, removeAgyHomeLink } from "./account-agy.js";
 import { LoginSession } from "./account-login.js";
-import { AccountRegistry, codexMasterFacts, registryLocationFromEnv, type CodexEntry, type CodexMasterFacts } from "./account-registry.js";
+import { AccountRegistry, codexMasterFacts, registryLocationFromEnv, type CodexEntry, type CodexMasterFacts, type GeminiEntry } from "./account-registry.js";
+import { AGY_USAGE_MIN_INTERVAL_MS, fetchAgyAccountQuota } from "./account-usage-agy.js";
 import { ClaudeUsage, codexRefreshDue, fetchCodexAccountQuota, refreshCodexLogin, type CodexChildWatch, type UsageDeps } from "./account-usage.js";
 import type { InternalChild, InternalSpawnSpec } from "./internal-spawn.js";
 import type { Logger } from "./log.js";
@@ -176,6 +177,13 @@ export class AccountChannel implements Channel {
   private readonly codexRetryAt = new Map<string, number>();
   /** codex 账号 home → 排在最后的那一件事：额度探针与提前刷新都会让 codex 动用 refresh token，同一个 home 上一次只许跑一个。 */
   private readonly codexHomeTail = new Map<string, Promise<void>>();
+  /**
+   * Gemini 账号 home → 上一次 `agy usage` 的结果（在跑的也算）。同一个账号 `AGY_USAGE_MIN_INTERVAL_MS`（15 min）内不再起，回这一份。
+   * 例外 ⇒ 立刻再起：① 令牌文件里的 Google 账号邮箱变了（终端里换了一个号签入）：上一个号的读数不算这个号的；
+   * ② 上一次失败了、而令牌文件之后变过（重新签入）。`stamp` = 起那一次时令牌文件的 mtime（CLI 刷 access token 也改它，所以成功的那一份不看它）。
+   * 经接入端的 Gemini 登录收尾时（`emit`）整条删掉。
+   */
+  private readonly geminiUsage = new Map<string, { at: number; stamp: number | null; email: string | null; row: Promise<AccountQuota> }>();
 
   constructor(private readonly opts: AccountChannelOptions) {
     // 这台机器管不管 Gemini（见文件头）：能力名、视图里的 gemini 段、请求的闸、`agy` 席位的凭据四处同一个开关
@@ -595,7 +603,12 @@ export class AccountChannel implements Channel {
       const session = this.logins.get(frame.ch)?.session;
       if (session?.provider === "codex") this.observeCodexAccount(session.accountId);
       // gemini 登录收了尾（新令牌落了 / 搁开的旧令牌放回去了）：指针在终局事件发出去之前对好
-      if (session?.provider === "gemini") this.syncGeminiActiveHome();
+      if (session?.provider === "gemini") {
+        this.syncGeminiActiveHome();
+        // 签入的可能是另一个 Google 账号：上一份额度读数不再算数，下一次 account.usage 现读
+        const home = this.registry.gemini().accounts.find((a) => a.id === session.accountId)?.home;
+        if (home) this.geminiUsage.delete(home);
+      }
       this.logins.delete(frame.ch);
     }
     if (this.link && this.link.notify("account.login-event", frame)) return;
@@ -701,7 +714,10 @@ export class AccountChannel implements Channel {
     return { pid: session.pid ?? 0, mode: session.mode, dir: session.dir, bin: session.bin, pty: session.pty };
   }
 
-  /** 额度取数：文件凭据的 claude 账号 + 全部 codex 账号并发（单飞：Studio 的 5 分钟缓存之外再挡一层重叠请求）。Gemini 账号没有额度读数：只问 gemini ⇒ 什么都不取。 */
+  /**
+   * 额度取数：文件凭据的 claude 账号 + 全部 codex 账号 + Gemini 账号并发（单飞：Studio 的 5 分钟缓存之外再挡一层重叠请求）。
+   * Gemini 的行来自 `agy usage --json`（account-usage-agy.ts），每个账号最多 15 分钟起一次（`geminiQuotaRow`）。
+   */
   private collectUsage(provider: AccountProvider | null): Promise<AccountUsage> {
     if (provider === null && this.usageInflight) return this.usageInflight;
     const task = this.fetchUsage(provider).finally(() => {
@@ -714,12 +730,47 @@ export class AccountChannel implements Channel {
   private async fetchUsage(provider: AccountProvider | null): Promise<AccountUsage> {
     const claudeRows = provider === null || provider === "claude" ? this.registry.claude().accounts.filter((a) => !a.token) : [];
     const codexRows = provider === null || provider === "codex" ? this.registry.codex().accounts : [];
-    const [claude, codex] = await Promise.all([
+    // 接入端用户自己家目录里的账号不起 `agy`（见 GeminiAccountEntry.isDefault）：不出行，Studio 照旧只画登录状态
+    const geminiRows = this.registry.geminiEnabled && (provider === null || provider === "gemini") ? this.registry.gemini().accounts.filter((a) => a.home !== this.registry.geminiDefaultHome) : [];
+    const [claude, codex, gemini] = await Promise.all([
       Promise.all(claudeRows.map(async (a) => [a.id, await this.usage.fetch(a.configDir)] as [string, AccountQuota])),
       // T206 · key 穿线进探针：kill 留痕与 Studio 的 `quota collection failed` 行按同一个 key 互查
       Promise.all(codexRows.map((a) => this.codexQuotaRow(a))),
+      Promise.all(geminiRows.map((a) => this.geminiQuotaRow(a))).then((rows) => rows.filter((r): r is [string, AccountQuota] => r !== null)),
     ]);
-    return { fetchedAt: Date.now(), claude: Object.fromEntries(claude), codex: Object.fromEntries(codex), ...(this.registry.geminiEnabled ? { gemini: {} } : {}) };
+    return { fetchedAt: Date.now(), claude: Object.fromEntries(claude), codex: Object.fromEntries(codex), ...(this.registry.geminiEnabled ? { gemini: Object.fromEntries(gemini) } : {}) };
+  }
+
+  /**
+   * 一个 Gemini 账号的额度行。令牌没落盘 ⇒ `not_logged_in`，不起 CLI。15 分钟内起过 ⇒ 回上一次的结果（见 `geminiUsage`）。
+   * 起 `agy` 之前与席位、登录同一道 `prepareAgyHome`（PROTOCOL.md「Gemini」）：家目录就是接入端用户自己的家目录 ⇒ 不出行（同 `geminiDefaultHome`）；
+   * 有一份不是接入端写的 shell 文件等别的原因 ⇒ `fetch_failed`，不起。
+   */
+  private async geminiQuotaRow(a: GeminiEntry): Promise<[string, AccountQuota] | null> {
+    if (!agyTokenLanded(a.home)) {
+      this.geminiUsage.delete(a.home);
+      return [a.id, { ok: false, error: "not_logged_in", fiveHour: null, sevenDay: null, fable: null }];
+    }
+    const stamp = await fileMtime(agyTokenFile(a.home));
+    const email = agyEmailOf(a.home);
+    const now = Date.now();
+    const hit = this.geminiUsage.get(a.home);
+    if (hit && now - hit.at < AGY_USAGE_MIN_INTERVAL_MS && hit.email === email) {
+      const last = await hit.row;
+      if (last.ok || hit.stamp === stamp) return [a.id, last];
+    }
+    try {
+      prepareAgyHome(a.home, this.realHome);
+    } catch (err) {
+      this.geminiUsage.delete(a.home);
+      if ((err as NodeJS.ErrnoException).code === "EINVAL") return null;
+      const detail = (err instanceof Error ? err.message : String(err)).slice(0, 200);
+      return [a.id, { ok: false, error: "fetch_failed", errorDetail: detail, fiveHour: null, sevenDay: null, fable: null }];
+    }
+    // 日志键与 Studio 的登录行、额度行同一个：`gemini:<账号家目录>/.gemini`（凭据域目录）
+    const row = fetchAgyAccountQuota(a.home, this.opts.spawn, this.opts.log, `gemini:${join(a.home, AGY_STATE_DIR)}`);
+    this.geminiUsage.set(a.home, { at: now, stamp, email, row });
+    return [a.id, await row];
   }
 
   /** setup-token 账号的探测：令牌戳对不上（重新签入换了令牌）⇒ ESTALE，不拿新令牌替旧读数格探。 */

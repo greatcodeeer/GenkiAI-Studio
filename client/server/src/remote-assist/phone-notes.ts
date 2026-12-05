@@ -142,7 +142,8 @@ export interface PhoneNotesDeps {
   /** 在主机上跑 `python3 iphone.py <args>`（带上 Studio 这份 iphone.py，`files` 是另带的作业文件）；起不来 ⇒ null。`system` 见 manager `RemoteRunSpec.system`。 */
   startJob: (room: string, hostId: string, args: string, title: string, timeoutMs: number, system: "poll" | "read", files?: Array<{ name: string; text: string }>) => string | null;
   /** 等作业结束（至多 `ms`），回 stdout / stderr 的末尾；作业不在了 ⇒ null。 */
-  finished: (room: string, jobId: string, ms: number) => Promise<{ state: string; out: string; err: string } | null>;
+  /** `exit` / `error` / `ms`：作业记录里的退出码、收尾原因、起止之间的毫秒（失败行用；没有就缺）。 */
+  finished: (room: string, jobId: string, ms: number) => Promise<PhoneJobResult | null>;
   stopJob: (room: string, jobId: string) => void;
   /** 读完的 Studio 作业从内存删掉（只删 `system` 的、已结束的）。 */
   dropJob: (room: string, jobId: string) => void;
@@ -342,6 +343,78 @@ const clearOf = (v: unknown): Record<string, ClearEntry> => {
   return out;
 };
 const lastLine = (text: string): string | null => text.trim().split(/\r?\n/).filter((l) => l.trim()).pop()?.slice(0, 300) ?? null;
+
+/** 主机上一个 Studio 作业（取到达 / 读通知中心）收尾时交回来的东西。 */
+export interface PhoneJobResult {
+  state: string;
+  out: string;
+  err: string;
+  exit?: number | null;
+  error?: string | null;
+  ms?: number | null;
+}
+/** 作业的结果为什么用不上：固定的原因词（`cause`）。 */
+export type PhoneJobCause = "job_gone" | "not_finished" | "timeout" | "killed" | "host_lost" | "exit_nonzero" | "failed_to_run" | "reported_failure" | "output_empty" | "output_not_json" | "output_no_result";
+const CAUSE_TEXT: Record<PhoneJobCause, (exit: number | null, jobError: string | null) => string> = {
+  job_gone: () => "Studio no longer has the job",
+  not_finished: () => "the job did not finish in time",
+  timeout: () => "the job ran past its time limit",
+  killed: (_e, why) => `the job was stopped${why ? ` (${why})` : ""}`,
+  host_lost: () => "the host lost the job (it went offline or restarted)",
+  exit_nonzero: (exit) => `the job exited with code ${exit} and wrote no error`,
+  failed_to_run: (_e, why) => `the job could not run${why ? `: ${why}` : ""}`,
+  reported_failure: () => "iphone.py reported a failure without a reason",
+  output_empty: () => "the job printed nothing",
+  output_not_json: () => "the job's output was not JSON",
+  output_no_result: () => "the job's output had no usable result",
+};
+/** 输出里 iphone.py 的结果：整份 JSON（notes.json）或从末行往前第一行能解析的 JSON。`ok:false` ⇒ 它自己写的 `error`。 */
+function outputVerdict(out: string): { cause: "reported_failure" | "output_empty" | "output_not_json" | "output_no_result"; detail: string | null } {
+  const text = out.trim();
+  if (!text) return { cause: "output_empty", detail: null };
+  for (const line of [text, ...text.split(/\r?\n/).reverse()]) {
+    let j: unknown;
+    try {
+      j = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!j || typeof j !== "object" || Array.isArray(j)) continue;
+    const o = j as Record<string, unknown>;
+    if (o["ok"] === false) return { cause: "reported_failure", detail: typeof o["error"] === "string" ? (o["error"] as string).slice(0, 200) : null };
+    return { cause: "output_no_result", detail: null };
+  }
+  return { cause: "output_not_json", detail: null };
+}
+/**
+ * 一个作业没交出可用结果时，失败行要的格（Bug qmx8ejldc：从前 stderr 空着时 `err` 只把 state 再说一遍）。`cause` 是固定的词；
+ * `detail` 只取 iphone.py 自己写的错误（结果 JSON 的 `error`，或 stderr 末行），≤ 200 字 —— 通知的标题与正文不进日志；
+ * `why` 是给人看的一句（界面的错误与日志的 `err`）：stderr 末行，没有就 `detail`，再没有就按 `cause` 说。
+ */
+export function phoneJobFailure(res: PhoneJobResult | null): { cause: PhoneJobCause; detail: string | null; exit: number | null; jobError: string | null; jobMs: number | null; why: string } {
+  const exit = typeof res?.exit === "number" ? res.exit : null;
+  const jobError = typeof res?.error === "string" && res.error ? res.error.slice(0, 200) : null;
+  const jobMs = typeof res?.ms === "number" ? res.ms : null;
+  const stderrLast = res ? lastLine(res.err) : null;
+  let cause: PhoneJobCause;
+  let detail: string | null = null;
+  if (!res) cause = "job_gone";
+  // 等到点时作业还排着 / 还在跑（主机半路掉线、还没到判丢的时限，或 Studio 在关）：输出还没到，不按输出判
+  else if (!FINISHED.has(res.state)) cause = "not_finished";
+  else if (res.state === "timeout") cause = "timeout";
+  else if (res.state === "killed") cause = "killed";
+  else if (res.state === "lost") cause = "host_lost";
+  else {
+    const v = outputVerdict(res.out);
+    if (v.cause === "reported_failure") {
+      cause = v.cause;
+      detail = v.detail;
+    } else if (res.state === "failed") cause = exit !== null && exit !== 0 ? "exit_nonzero" : "failed_to_run";
+    else cause = v.cause;
+  }
+  detail ??= stderrLast?.slice(0, 200) ?? null;
+  return { cause, detail, exit, jobError, jobMs, why: stderrLast ?? detail ?? CAUSE_TEXT[cause](exit, jobError) };
+}
 
 export class PhoneNotes {
   private readonly states = new Map<string, RoomState>();
@@ -591,7 +664,7 @@ export class PhoneNotes {
         st.lastPollAt = this.now();
         const jobId = this.deps.startJob(st.room, st.hostId, `notes-poll --since ${since} --wait ${wait}`, "iPhone notification check", (wait + 30) * 1000, "poll");
         if (!jobId) {
-          this.watchFailed(st, "the notification check could not be started on the host");
+          this.watchFailed(st, "the notification check could not be started on the host", { cause: "not_started" });
           return;
         }
         st.pollJob = jobId;
@@ -606,7 +679,8 @@ export class PhoneNotes {
         this.deps.dropJob(st.room, jobId);
         if (!got) {
           if (res?.state === "killed") continue; // 让开时被停在打印之前
-          this.watchFailed(st, (res && lastLine(res.err)) || `the notification check ended (${res?.state ?? "gone"})`);
+          const f = phoneJobFailure(res);
+          this.watchFailed(st, f.why, { jobId, state: res?.state ?? null, cause: f.cause, exit: f.exit, ...(f.jobError ? { jobError: f.jobError } : {}), ...(f.detail && f.detail !== f.why ? { detail: f.detail } : {}), ms: this.now() - pollStarted, jobMs: f.jobMs });
           return;
         }
         st.failures = 0;
@@ -640,7 +714,7 @@ export class PhoneNotes {
         for (const a of got.arrivals) this.onArrival(st, a.bundle, a.n, a.gap);
       }
     } catch (err) {
-      this.watchFailed(st, err instanceof Error ? err.message : String(err));
+      this.watchFailed(st, err instanceof Error ? err.message : String(err), { cause: "exception" });
     } finally {
       st.looping = false;
       st.pollJob = null;
@@ -657,7 +731,8 @@ export class PhoneNotes {
     this.deps.stopJob(room, jobId);
   }
 
-  private watchFailed(st: RoomState, why: string): void {
+  /** `extra` = 这一次的作业格（jobId、state、cause、exit、ms…），进失败行，不进「同一个原因」的比较。 */
+  private watchFailed(st: RoomState, why: string, extra: Record<string, unknown> = {}): void {
     st.failures += 1;
     const steps = PHONE_NOTES.watchRetryMs;
     const wait = steps[Math.min(st.failures, steps.length) - 1]!;
@@ -667,7 +742,7 @@ export class PhoneNotes {
     st.retryAt = this.now() + wait;
     st.error = text;
     // 同一个原因反复失败（比如手机还没 set up）只在第一次记 WARN，之后记 INFO：每 10 分钟一行的 WARN 是噪声
-    const fields = { room: st.room, failures: st.failures, retryInMs: wait, err: text };
+    const fields = { room: st.room, failures: st.failures, retryInMs: wait, ...extra, err: text };
     if (same) log.info("iphone notification check failed again", fields);
     else log.warn("iphone notification check failed", fields);
   }
@@ -764,11 +839,13 @@ export class PhoneNotes {
             const want = asked.get(k);
             if (want) st.unsavedCleared[k] = Math.min((st.unsavedCleared[k] ?? 0) + n, want);
           }
+          const f = phoneJobFailure(res);
           st.lastReadOk = false;
-          st.lastReadError = (res && lastLine(res.err)) || `the read ended (${res?.state ?? "gone"})`;
+          st.lastReadError = f.why;
           st.readFailures += 1;
           retry = true;
-          log.warn("iphone notifications read failed", { room: st.room, jobId, state: res?.state ?? null, failures: st.readFailures, err: st.lastReadError });
+          if (this.closed) return; // Studio 在关：等待被叫醒时作业还没完，不是一次读失败，不记 WARN
+          log.warn("iphone notifications read failed", { room: st.room, jobId, state: res?.state ?? null, cause: f.cause, exit: f.exit, ...(f.jobError ? { jobError: f.jobError } : {}), ...(f.detail && f.detail !== f.why ? { detail: f.detail } : {}), ms: st.lastReadMs, jobMs: f.jobMs, failures: st.readFailures, err: st.lastReadError });
           return;
         }
         st.lastReadOk = true;

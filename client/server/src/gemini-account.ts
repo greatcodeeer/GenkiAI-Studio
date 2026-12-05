@@ -21,7 +21,7 @@ export interface GeminiAccountEntry {
   exists: boolean;
   /** The Google account the CLI recorded in its token file at sign-in (the agent reads it and reports only the address). */
   email: string | null;
-  /** The token file holds a refresh token. Gemini has no quota reading, so this is the only sign-in evidence besides the email. */
+  /** The token file holds a refresh token. This is the sign-in evidence besides the email: an account can have no quota row (see `geminiAccountQuota`). */
   loggedIn: boolean;
 }
 
@@ -43,8 +43,10 @@ export function currentGeminiDir(): string | null {
 }
 
 /**
- * The quota cell of a Gemini account row. Gemini has no usage reading: a signed-in account carries no quota (`null`),
- * an account without credentials carries the same `not_logged_in` row the other providers use, so both clients show "not signed in".
+ * The quota cell of a Gemini account row when the quota snapshot has no row for it. The agent reads the quota with `agy usage --json`
+ * (agent `account-usage-agy.ts`), but an older agent, an account in the agent user's own home, or a snapshot that is not collected yet
+ * gives no row. Then a signed-in account carries no quota (`null`), and an account without credentials carries the same `not_logged_in`
+ * row the other providers use, so both clients show "not signed in".
  */
 export function geminiAccountQuota(account: Pick<GeminiAccountEntry, "loggedIn">): CliAccountQuota | null {
   return account.loggedIn ? null : { ok: false, error: "not_logged_in", fiveHour: null, sevenDay: null, fable: null };

@@ -772,7 +772,8 @@ export interface AccountQuota {
   fable: AccountQuotaWindow | null;
 }
 /** `account.usage` 的回执：文件凭据的 claude 账号与全部 codex 账号（令牌账号的行由 Studio 按席位读数 + 探测自己折）。
- *  `gemini` 可缺席；Gemini 账号没有额度读数，带了也是空表。 */
+ *  `gemini` 可缺席（接入端不管 Gemini）。带了 ⇒ 每个 Gemini 账号一行（`agy usage --json` 的 Gemini 组：`fiveHour` / `sevenDay`），
+ *  接入端用户自己家目录里的账号不出行。老接入端带的是空表：Studio 对没有行的账号照旧只画登录状态。 */
 export interface AccountUsage {
   fetchedAt: number;
   claude: Record<string, AccountQuota>;

@@ -3752,7 +3752,7 @@ function claudeAccountsMeta(viewerIsOwner: boolean): ClaudeAccountsMeta {
 /** 多账号注册表视图（claude + codex + gemini，含每账号 quota 缓存）。PII 规矩沿用 T54：
  *  非 owner 只看得到"正在用"那个账号的邮箱，待机账号一律回落 label。
  *  quota 只读缓存并触发一次后台刷新 —— /api/meta 绝不等真采集（codex 首采 20s+）。
- *  gemini 没有额度读数（`geminiAccountQuota`）；接入端不管它时这一段是空名单 + `unavailable`（两端据它把「添加」置灰）。 */
+ *  gemini 的额度来自接入端的 `agy usage`；快照里没有它的行 ⇒ `geminiAccountQuota` 只给登录状态。接入端不管它时这一段是空名单 + `unavailable`（两端据它把「添加」置灰）。 */
 function cliAccountsMeta(viewerIsOwner: boolean): CliAccountsMeta {
   const claudeState = readClaudeAccounts();
   const codexState = readCodexAccounts();
@@ -3827,8 +3827,8 @@ function cliAccountsMeta(viewerIsOwner: boolean): CliAccountsMeta {
           inUse,
           hasToken: false,
           tokenExpiresAt: null,
-          quota: geminiAccountQuota(a),
-          // 登录与否的证据只有接入端的 `loggedIn`（gemini 没有额度读数，邮箱可能读不到、非 owner 还看不到）；只有 gemini 行带这一格
+          quota: quota?.gemini[a.id] ?? geminiAccountQuota(a),
+          // 登录与否的证据是接入端的 `loggedIn`（额度行可能没有，邮箱可能读不到、非 owner 还看不到）；只有 gemini 行带这一格
           signedIn: a.loggedIn,
           loginCommand: geminiLoginCommand(a),
           login: viewerIsOwner ? cliLoginViewOf("gemini", a.id) : null,

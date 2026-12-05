@@ -26,10 +26,11 @@
 // - 管线失败（prefetch / cli 起不来、ok:false、超时）记 error，不进分母。传输成功也不等于可记分：primary 机器块坏了 /
 //   primary 有被丢弃的条目（`primaryMachineOk !== true` 或 `droppedFindings.primary` 不为 0，宿主 gate-host 的 `dropped` 同口径）记
 //   `error: "machine_block_damaged"`，覆盖不完整（`coverage.complete !== true`）记 `error: "coverage_incomplete"`，
-//   角度 / sweep 的机器块坏或有丢弃、refuter 没交判决或有 finding 却没投票（宿主 gate-host `auxiliaryReviewGaps` 同口径，
+//   角度 / sweep 的机器块坏或有丢弃、被请求的角度 pass 自己没跑成、refuter 没交判决或有 finding 却没投票（宿主 gate-host `auxiliaryReviewGaps` 同口径，
 //   宿主据此不许机械关闸）记 `error: "auxiliary_damaged"`——绝不按 findings = [] 记分（clean 上那就是一个凭空的「0 误报」）。
-// - 一条都没记上分（抽中的全是 error）⇒ 退出 1，不覆盖已有的 last-run.json（那是上一次真打过的分），这次的记录写到
-//   旁边的 `<out 去掉 .json>.failed.json` 供诊断；记上分的那次顺手删掉旧的 .failed.json。
+// - 一条都没记上分（`all_cases_errored`），或出错的超过抽样的 `MAX_ERRORED_SHARE`（20%，`too_many_cases_errored`）⇒ 退出 1，
+//   不覆盖已有的 last-run.json（那是上一次真打过的分），这次的记录写到旁边的 `<out 去掉 .json>.failed.json` 供诊断；
+//   记上分的那次顺手删掉旧的 .failed.json。
 // --dry-run：快照、prefetch、拼命令都做，不起 cli、不调模型、不写 last-run.json（dry-run 不能冒充打过分）。
 
 import { spawn, spawnSync, execFileSync } from "node:child_process";
@@ -38,7 +39,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { CODE_ROOT, reviewHash } from "./review-hash.mjs";
+import { CODE_ROOT, MAX_ERRORED_SHARE, erroredShare, reviewHash } from "./review-hash.mjs";
 import { GIT_SAFE_ENV, safeGitArgs } from "./build.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -232,8 +233,9 @@ const asObj = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : null
  * - 跑成了的角度 pass（`angleReports[i].ok === true`）机器块缺 / 坏（`machineOk !== true`）或有被丢弃的条目（`droppedFindings.angles[i]`）；
  * - refuter 起了却没交判决（`refutation.ok !== true` 或 `verdicts == null`），或有 finding 却根本没投票
  *  （`refutation: null`、档位 standard / thorough）；
- * - sweep 机器块坏（`sweepMachineOk === false`）或有丢弃（`droppedFindings.sweep > 0`）；sweep 那一轮的 refuter 同上。
- * 角度 / sweep 自己没跑成（`ok:false`）不在这里 —— 宿主也不据此拦（没有可判的 prose），评测照样按宿主口径记分。
+ * - sweep 机器块坏（`sweepMachineOk === false`）或有丢弃（`droppedFindings.sweep > 0`）；sweep 那一轮的 refuter 同上；
+ * - 被请求的角度 pass 自己没跑成（`angleReports[i].ok !== true`）：这个角度没人审过，宿主不许机械关，评测也不当一轮完整的 review 记分。
+ * sweep 自己没跑成（`sweepMachineOk` 为 null，与「没跑 sweep」同值）不在这里，与宿主同口径。
  */
 export function auxiliaryGaps(parsed) {
   const reasons = [];
@@ -249,7 +251,11 @@ export function auxiliaryGaps(parsed) {
   };
   (Array.isArray(p.angleReports) ? p.angleReports : []).forEach((raw, i) => {
     const a = asObj(raw);
-    if (!a || a.ok !== true) return;
+    if (!a) return;
+    if (a.ok !== true) {
+      reasons.push(`${a.angle || `angle #${i + 1}`} angle: pass did not run (${String(a.report || "no reason given").slice(0, 120)})`);
+      return;
+    }
     const lost = typeof droppedAngles[i] === "number" ? droppedAngles[i] : 0;
     if (a.machineOk === true && lost === 0) return;
     reasons.push(`${a.angle || `angle #${i + 1}`} angle: ${a.machineOk !== true ? "machine block missing or invalid" : `${lost} machine entr${lost === 1 ? "y" : "ies"} dropped`}`);
@@ -294,7 +300,7 @@ export function unusableReview(parsed) {
   return null;
 }
 
-/** 全 error 那次的诊断文件：`last-run.json` ⇒ `last-run.failed.json`（--out 给了别的名字同理）。 */
+/** 没算打过分的那次（全 error / 出错超过上限）的诊断文件：`last-run.json` ⇒ `last-run.failed.json`（--out 给了别的名字同理）。 */
 export function failedRunPath(outPath) {
   return `${outPath.replace(/\.json$/i, "")}.failed.json`;
 }
@@ -464,11 +470,13 @@ async function main() {
   };
   mkdirSync(dirname(outPath), { recursive: true });
   const failedPath = failedRunPath(outPath);
-  // T320 · 一条都没记上分 ⇒ 这次不是「打过分」：不碰已有的 last-run.json（新鲜度守卫照旧对照上一次真打过的分），
-  // 记录落到 .failed.json，退出 1
-  if (!results.some((r) => !r.error)) {
-    writeFileSync(failedPath, `${JSON.stringify({ ...record, failed: "all_cases_errored" }, null, 1)}\n`);
-    console.log(JSON.stringify({ ok: false, error: "all_cases_errored", out: null, failedOut: failedPath, kept: existsSync(outPath) ? outPath : null, provider: record.provider, model: record.model, effort: record.effort, depth, sample: record.sample, errors: record.scores.errors, reviewHash: record.reviewHash }));
+  // T320 · 一条都没记上分，或出错的超过 MAX_ERRORED_SHARE（Bug qmx98nky7）⇒ 这次不是「打过分」：不碰已有的 last-run.json
+  //（新鲜度守卫照旧对照上一次真打过的分），记录落到 .failed.json，退出 1
+  const share = erroredShare(results);
+  const failed = share.errored === share.total ? "all_cases_errored" : share.over ? "too_many_cases_errored" : null;
+  if (failed) {
+    writeFileSync(failedPath, `${JSON.stringify({ ...record, failed }, null, 1)}\n`);
+    console.log(JSON.stringify({ ok: false, error: failed, maxErroredShare: MAX_ERRORED_SHARE, out: null, failedOut: failedPath, kept: existsSync(outPath) ? outPath : null, provider: record.provider, model: record.model, effort: record.effort, depth, sample: record.sample, errors: record.scores.errors, reviewHash: record.reviewHash }));
     process.exitCode = 1;
     return;
   }

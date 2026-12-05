@@ -1,7 +1,7 @@
 import type { CliAccountQuota, CliQuotaWindow, CliUsageSnapshot, CliUsageTool, CliUsageWindow } from "@genkiai-studio/shared/types";
 import { currentClaudeConfigDir, readClaudeAccounts } from "./claude-account.js";
 import { currentCodexHome, readCodexAccounts } from "./codex-account.js";
-import { readGeminiAccounts } from "./gemini-account.js";
+import { currentGeminiDir, readGeminiAccounts } from "./gemini-account.js";
 import { cachedAccountsQuota, getAccountsQuota, liveUsageEnabled, type AccountsQuotaSnapshot } from "./account-usage.js";
 import type { StudioDb } from "./db.js";
 import { createLogger } from "./log.js";
@@ -17,7 +17,7 @@ const LIVE_STALE_MS = 30 * 60 * 1000;
 /**
  * 用量单源化（2026-08-20，Ethan 直接指令「彻底干净地调整」）：Status 的用量读数只有
  * **一条取数路** —— account-usage 的官方端点直读（claude：`api.anthropic.com/api/oauth/usage`
- * 一次调用连 Fable scoped 周窗一起回来；codex：`codex app-server` 的 rateLimits/read）。
+ * 一次调用连 Fable scoped 周窗一起回来；codex：`codex app-server` 的 rateLimits/read；gemini：`agy usage --json`，每个账号最多 15 分钟一次）。
  *
  * 此前这里是三层叠瓦（live → monitor 状态文件 → 原始日志/sqlite 扫描兜底），三个时刻、
  * 三条路的读数会互相顶替 —— Fable 尤其容易端出 monitor 的陈旧值。现在：live 读不到就
@@ -49,6 +49,8 @@ export async function getCliUsageSnapshot(now = Date.now()): Promise<CliUsageSna
     claudeCli: live.claudeCli ?? UNAVAILABLE_TOOL(),
     ...(live.claudeFable ? { claudeFable: live.claudeFable } : {}),
     codexCli: live.codexCli ?? UNAVAILABLE_TOOL(),
+    // 有 Gemini 账号才出这张卡；读不到 ⇒ 空卡（`unavailable`），和 Claude / Codex 同一个规矩
+    ...(live.geminiCli ? { geminiCli: live.geminiCli } : readGeminiAccounts().accounts.length ? { geminiCli: UNAVAILABLE_TOOL() } : {}),
     // W6（决议 40 ⑦）· 按项目台账（近 7 天，一个项目一行、claude + codex 合计、只算当前通道，全量行；出门前 scopeCliUsage 按收件人裁剪再截 12 行）：与账号窗口同一张卡，谁烧的一眼可见
     projects: usageProjectTotals(channel, now),
     projectsChannel: channel,
@@ -57,9 +59,9 @@ export async function getCliUsageSnapshot(now = Date.now()): Promise<CliUsageSna
   return snapshot;
 }
 
-/** 派生快照属于哪对账号：claude 的配置目录 + codex 的 home —— 正是 `activeAccountQuota` 认人用的那两个值（读的是内存里的账号镜像）。 */
+/** 派生快照属于哪组账号：claude 的配置目录 + codex 的 home + gemini 的状态目录 —— 正是 `activeAccountQuota` 认人用的那三个值（读的是内存里的账号镜像）。 */
 function activeAccountsKey(): string {
-  return JSON.stringify([currentClaudeConfigDir(), currentCodexHome()]);
+  return JSON.stringify([currentClaudeConfigDir(), currentCodexHome(), currentGeminiDir()]);
 }
 
 /**
@@ -99,10 +101,10 @@ function loadLiveUsage(
   now: number,
   snap: AccountsQuotaSnapshot | null,
   /** 额度拒绝归因专用：给了账号 id ⇒ 那一家取这个账号的行，不取活跃账号的（见 `accountQuotaFor`）。展示与阈值推送不传。 */
-  pin: { claude?: string | null; codex?: string | null } = {},
-): { claudeCli?: LiveUsageTool; claudeFable?: LiveUsageTool; codexCli?: LiveUsageTool } {
+  pin: { claude?: string | null; codex?: string | null; gemini?: string | null } = {},
+): { claudeCli?: LiveUsageTool; claudeFable?: LiveUsageTool; codexCli?: LiveUsageTool; geminiCli?: LiveUsageTool } {
   if (!snap || now - snap.fetchedAt > LIVE_STALE_MS) return {};
-  const out: { claudeCli?: LiveUsageTool; claudeFable?: LiveUsageTool; codexCli?: LiveUsageTool } = {};
+  const out: { claudeCli?: LiveUsageTool; claudeFable?: LiveUsageTool; codexCli?: LiveUsageTool; geminiCli?: LiveUsageTool } = {};
   const claude = accountQuotaFor("claude", snap, pin.claude);
   if (claude?.quota.ok) {
     const { accountId, quota } = claude;
@@ -113,38 +115,51 @@ function loadLiveUsage(
   if (codex?.quota.ok) {
     out.codexCli = { available: true, fiveHour: { ...EMPTY_WINDOW }, sevenDay: liveWindow(codex.quota.sevenDay), accountId: codex.accountId };
   }
+  // Gemini：`agy usage` 的「Gemini Models」组。上游只给周窗的账号（没有 5h 桶）像 Claude 的 weeklyOnly 一样只画 7d
+  const gemini = accountQuotaFor("gemini", snap, pin.gemini);
+  if (gemini?.quota.ok) {
+    const { accountId, quota } = gemini;
+    out.geminiCli = { available: true, fiveHour: liveWindow(quota.fiveHour), sevenDay: liveWindow(quota.sevenDay), accountId, ...(quota.fiveHour ? {} : { weeklyOnly: true }) };
+  }
   return out;
 }
+
+/** 快照的三张额度表（`gemini` 缺席 = 冒烟里手搭的老形状快照）。 */
+type QuotaMaps = { claude: Record<string, CliAccountQuota>; codex: Record<string, CliAccountQuota>; gemini?: Record<string, CliAccountQuota> };
 
 /** 快照里**当前进程正在用的**那个账号的行（归属闸的唯一实现，展示与拒绝归因共用）。
  *  T272 · 连账号 id 一起交出去：阈值推送的水位按账号分开存，id 必须和读数出自同一次查表。 */
 function activeAccountQuota(
-  provider: "claude" | "codex",
-  snap: { claude: Record<string, CliAccountQuota>; codex: Record<string, CliAccountQuota> },
+  provider: "claude" | "codex" | "gemini",
+  snap: QuotaMaps,
 ): { accountId: string; quota: CliAccountQuota } | null {
   let accountId: string | undefined;
   if (provider === "claude") {
     const dir = currentClaudeConfigDir();
     if (!dir) return null;
     accountId = readClaudeAccounts().accounts.find((a) => a.configDir === dir)?.id;
-  } else {
+  } else if (provider === "codex") {
     const home = currentCodexHome();
     if (!home) return null;
     accountId = readCodexAccounts().accounts.find((a) => a.home === home)?.id;
+  } else {
+    const dir = currentGeminiDir();
+    if (!dir) return null;
+    accountId = readGeminiAccounts().accounts.find((a) => a.dir === dir)?.id;
   }
-  const quota = accountId ? snap[provider][accountId] : undefined;
+  const quota = accountId ? snap[provider]?.[accountId] : undefined;
   return accountId && quota ? { accountId, quota } : null;
 }
 
 /** 指定账号的行。`pin` 给了 id ⇒ 只认那个账号：快照里没有它的行就是 null，不退回活跃账号的行（切号前起的进程撞限额，
  *  窗口是它自己那个账号的）。没给 ⇒ 活跃账号。 */
 function accountQuotaFor(
-  provider: "claude" | "codex",
-  snap: { claude: Record<string, CliAccountQuota>; codex: Record<string, CliAccountQuota> },
+  provider: "claude" | "codex" | "gemini",
+  snap: QuotaMaps,
   pin: string | null | undefined,
 ): { accountId: string; quota: CliAccountQuota } | null {
   if (!pin) return activeAccountQuota(provider, snap);
-  const quota = snap[provider][pin];
+  const quota = snap[provider]?.[pin];
   return quota ? { accountId: pin, quota } : null;
 }
 
@@ -182,7 +197,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-// ── 用量阈值推送（2026-07-13 需求澄清：Claude/Codex 账号额度，不是引擎上下文）──────
+// ── 用量阈值推送（2026-07-13 需求澄清：Claude/Codex 账号额度，不是引擎上下文；2026-12-05 加 Gemini）──────
 
 export const USAGE_PUSH_THRESHOLDS = [50, 60, 70, 80, 85, 90, 95, 100] as const;
 
@@ -204,7 +219,7 @@ export function usagePushStep(pct: number, mark: number): { mark: number; push: 
 interface UsagePushSeries {
   key: string;
   /** 推送标题里的产品名。Fable 的额度也算 Claude：标题不分系列（Ethan 2026-11-06），系列只留在日志和水位键里。 */
-  product: "Claude" | "Codex";
+  product: "Claude" | "Codex" | "Gemini";
   /** 读数所属的那张卡（T272：账号 id 挂在卡上，不在窗口上）；`window` 选其中一窗。 */
   tool: (snap: CliUsageSnapshot) => CliUsageTool | undefined;
   window: "fiveHour" | "sevenDay";
@@ -220,6 +235,9 @@ const USAGE_PUSH_SERIES: UsagePushSeries[] = [
   { key: "fable-5h", product: "Claude", tool: (s) => s.claudeFable, window: "fiveHour" },
   { key: "fable-7d", product: "Claude", tool: (s) => s.claudeFable, window: "sevenDay" },
   { key: "codex-7d", product: "Codex", tool: (s) => s.codexCli, window: "sevenDay" },
+  // Ethan 2026-12-05：Gemini 也推（`agy usage` 的「Gemini Models」组）
+  { key: "gemini-5h", product: "Gemini", tool: (s) => s.geminiCli, window: "fiveHour" },
+  { key: "gemini-7d", product: "Gemini", tool: (s) => s.geminiCli, window: "sevenDay" },
 ];
 
 const USAGE_BAR_CELLS = 10;
@@ -315,9 +333,14 @@ function rejectionWindow(
   /** 被拒进程所属的账号。给了 ⇒ 窗口取这个账号的（快照里没有它的行 ⇒ resetAt 落 null）；null ⇒ 活跃账号。 */
   credAccountId: string | null,
 ): { series: string; resetAt: number | null } {
-  // Gemini 账号没有额度读数：只有一个系列、说不出重置时刻
-  if (provider === "gemini") return { series: "gemini", resetAt: null };
   const live = loadLiveUsage(now, liveQuotaSnapshot(), { [provider]: credAccountId });
+  if (provider === "gemini") {
+    // 说得出是哪一窗（字样，或读数已到 100%）才归到那一窗；说不出 ⇒ 只有系列名、不猜重置时刻
+    const g = live.geminiCli;
+    if (/\b(?:7d|7[- ]?day|seven[- ]?day|week(?:ly)?)\b/.test(message.toLowerCase()) || (g?.sevenDay.percent ?? 0) >= 100) return { series: "gemini-7d", resetAt: g?.sevenDay.resetAt ?? null };
+    if (/\b(?:5h|5[- ]?hour|five[- ]?hour)\b/.test(message.toLowerCase()) || (g?.fiveHour.percent ?? 0) >= 100) return { series: "gemini-5h", resetAt: g?.fiveHour.resetAt ?? null };
+    return { series: "gemini", resetAt: null };
+  }
   if (provider === "codex") {
     return { series: "codex-7d", resetAt: live.codexCli?.sevenDay.resetAt ?? null };
   }
@@ -352,7 +375,7 @@ function rejectionWindow(
  *  连这个函数的门都进不来（负例判据的落点）。 */
 export interface UsageLimitEvent {
   provider: CliUsageProvider;
-  /** 归因到的额度系列（claude-5h / claude-7d / claude-monthly / fable-7d / codex-7d / gemini）。 */
+  /** 归因到的额度系列（claude-5h / claude-7d / claude-monthly / fable-7d / codex-7d / gemini-5h / gemini-7d / gemini = 说不出哪一窗）。 */
   series: string;
   /** 归因到的重置时刻（ms）；读不到就是 null —— **不猜值**。属于 `accountId` 那个账号（`accountId` 为 null 时属于活跃账号）。 */
   resetAt: number | null;

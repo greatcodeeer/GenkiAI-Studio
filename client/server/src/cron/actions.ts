@@ -43,6 +43,36 @@ export interface ActionFailure {
   reason?: string;
   /** 归档在失败之前已通过校验（坏的只是之后的步骤，例如 evict 这一 best-effort 的本地空间回收） */
   archiveVerified?: boolean;
+  /** 空间闸拒绝时这一次运行的 `Preflight:` 判定（判定是 OK 的运行不带）：FATAL 只写退出码，差多少空间只在这一行里 */
+  preflight?: BackupPreflight;
+}
+
+/** `Preflight: <verdict> avail=… (statvfs=… container=…) expected=… margin=… required=… samples=…`（scripts/backup-projects.sh）读回的数，字节原样。 */
+export interface BackupPreflight {
+  verdict: string;
+  avail?: number;
+  expected?: number;
+  margin?: number;
+  required?: number;
+  samples?: number;
+  /** `required - avail`（两数都在、且 required 更大才带） */
+  shortBy?: number;
+}
+
+const PREFLIGHT_KEYS = ["avail", "expected", "margin", "required", "samples"] as const;
+
+/** 运行块里最后一条 `Preflight:` 判定；判定是 OK、或没有这一行 ⇒ null。`(statvfs=… container=…)` 是 avail 的来源，不读。 */
+function preflightFromBlock(block: string): BackupPreflight | null {
+  const m = [...block.matchAll(/\] Preflight: ([A-Z]+)\b([^\n]*)/g)].at(-1);
+  if (!m || m[1] === "OK") return null;
+  const fields = m[2]!.replace(/\([^)]*\)/g, " ");
+  const out: BackupPreflight = { verdict: m[1]! };
+  for (const key of PREFLIGHT_KEYS) {
+    const kv = fields.match(new RegExp(`(?:^|\\s)${key}=(\\d+)(?=\\s|$)`));
+    if (kv) out[key] = Number(kv[1]);
+  }
+  if (out.required !== undefined && out.avail !== undefined && out.required > out.avail) out.shortBy = out.required - out.avail;
+  return out;
 }
 
 export interface ActionSpec {
@@ -92,7 +122,8 @@ const FAILURE_REASON_CHARS = 200;
  * T312 ① · 备份脚本这一次运行（run id = 起跑秒 + 脚本 pid）为什么失败：
  * - `on_error` 写的机读行 `Backup failure: run=<id> line=… exit=… archive_verified=yes|no reason=<失败那一步 stderr 的最后一行>`；
  * - 没有它（preflight 拒绝 / 校验失败这类显式 `exit` 的路径不经 `on_error`）⇒ 这一次运行里最后一条 `FATAL: …`。
- * `archiveVerified` 另看这一次运行里有没有 `Verified: archive OK`。没有终局行 ⇒ null（不是这一次 / 还没结束）。
+ * `archiveVerified` 另看这一次运行里有没有 `Verified: archive OK`。空间闸拒绝 ⇒ 另带 `preflight`（`preflightFromBlock`）。
+ * 没有终局行 ⇒ null（不是这一次 / 还没结束）。
  * 从前 `cron action failed` 只有 stderr 尾巴可带，可脚本把 python 段的 stderr 全写进了自己的日志 ⇒ 原因一格都没有。
  */
 export function backupFailureFromLog(logTail: string, childPid: number, startedAt: number): ActionFailure | null {
@@ -116,7 +147,8 @@ export function backupFailureFromLog(logTail: string, childPid: number, startedA
   }
   const archiveVerified = verifiedMark ?? /\] Verified: archive OK/.test(block);
   const clean = reason ? [...redactSecrets(reason)].slice(0, FAILURE_REASON_CHARS).join("") : "";
-  return { ...(clean ? { reason: clean } : {}), archiveVerified };
+  const preflight = preflightFromBlock(block);
+  return { ...(clean ? { reason: clean } : {}), archiveVerified, ...(preflight ? { preflight } : {}) };
 }
 
 /** `Backup stages:` 的键（秒的那几格读回成毫秒）→ `summary` 的键。 */
@@ -285,18 +317,19 @@ function specLogPath(spec: ActionSpec | null): string | null {
   }
 }
 
-/** 失败行的证据位：stderr 尾巴（非空才带）+ 脚本自己的日志路径（文件在才带）+ T312 ① 脚本日志里认出的原因与「归档已校验」。 */
+/** 失败行的证据位：stderr 尾巴（非空才带）+ 脚本自己的日志路径（文件在才带）+ T312 ① 脚本日志里认出的原因与「归档已校验」+ 空间闸的判定。 */
 function failureEvidence(
   action: string | null | undefined,
   stderrTail: string | undefined,
   failure?: ActionFailure | null,
-): { stderrTail?: string; logPath?: string; reason?: string; archiveVerified?: boolean } {
+): { stderrTail?: string; logPath?: string; reason?: string; archiveVerified?: boolean; preflight?: BackupPreflight } {
   const logPath = specLogPath(isKnownAction(action) ? ACTIONS[action] : null);
   return {
     ...(stderrTail ? { stderrTail } : {}),
     ...(logPath ? { logPath } : {}),
     ...(failure?.reason ? { reason: failure.reason } : {}),
     ...(failure?.archiveVerified !== undefined ? { archiveVerified: failure.archiveVerified } : {}),
+    ...(failure?.preflight ? { preflight: failure.preflight } : {}),
   };
 }
 

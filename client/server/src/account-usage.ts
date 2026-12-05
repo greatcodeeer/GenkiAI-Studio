@@ -7,6 +7,7 @@ import { readClaudeAccounts, type ClaudeAccountEntry, type ClaudeAccountState } 
 import { hasClaudeQuotaProbeForTest, observedClaudeQuota, probeClaudeQuotaIfDue } from "./claude-quota-observed.js";
 import { accountAgent, noteAgentRevisions } from "./cli-credentials.js";
 import { readCodexAccounts, type CodexAccountState } from "./codex-account.js";
+import { readGeminiAccounts, type GeminiAccountState } from "./gemini-account.js";
 import { createLogger } from "./log.js";
 
 const log = createLogger("account-usage");
@@ -34,9 +35,11 @@ const USAGE_REQUEST_TIMEOUT_MS = 45_000;
 
 export interface AccountsQuotaSnapshot {
   fetchedAt: number;
-  /** accountId → quota。live 采集停用时两个 map 都为空。 */
+  /** accountId → quota。live 采集停用时三个 map 都为空。 */
   claude: Record<string, CliAccountQuota>;
   codex: Record<string, CliAccountQuota>;
+  /** 只有接入端回了行的 Gemini 账号（老接入端回空表；接入端用户自己家目录里的账号不出行）。没有行 ⇒ 展示端照旧只画登录状态（`geminiAccountQuota`）。 */
+  gemini: Record<string, CliAccountQuota>;
 }
 
 /** **fail-closed**：只有 main bootstrap 在真引擎（非 mock）下显式打开。冒烟隔离实例的
@@ -58,7 +61,7 @@ export function liveUsageEnabled(): boolean {
 }
 
 /** 冒烟注入缝（隔离实例专用，与 STUDIO_MAIN_CONFIG 同手法）：指向一个 JSON 文件
- *  `{ claude: { "<configDir>": CliAccountQuota }, codex: { "<home>": CliAccountQuota } }`
+ *  `{ claude: { "<configDir>": CliAccountQuota }, codex: { "<home>": CliAccountQuota }, gemini: { "<账号的 .gemini 目录>": CliAccountQuota } }`
  *  —— 键是**目录**不是账号 id（冒烟里 id 是随机生成的，目录才是可控判据）。 */
 function quotaStubFile(): string | null {
   return process.env["STUDIO_QUOTA_STUB_FILE"]?.trim() || null;
@@ -68,7 +71,7 @@ function quotaStubFile(): string | null {
 export function stubAccountsQuota(): AccountsQuotaSnapshot | null {
   const file = quotaStubFile();
   if (!file) return null;
-  let byDir: { claude?: Record<string, CliAccountQuota>; codex?: Record<string, CliAccountQuota> } = {};
+  let byDir: { claude?: Record<string, CliAccountQuota>; codex?: Record<string, CliAccountQuota>; gemini?: Record<string, CliAccountQuota> } = {};
   try {
     byDir = JSON.parse(readFileSync(file, "utf8")) as typeof byDir;
   } catch {
@@ -87,6 +90,12 @@ export function stubAccountsQuota(): AccountsQuotaSnapshot | null {
     codex: Object.fromEntries(
       codexState.accounts.flatMap((a) => {
         const quota = byDir.codex?.[a.home];
+        return quota ? [[a.id, quota] as const] : [];
+      }),
+    ),
+    gemini: Object.fromEntries(
+      readGeminiAccounts().accounts.flatMap((a) => {
+        const quota = byDir.gemini?.[a.dir];
         return quota ? [[a.id, quota] as const] : [];
       }),
     ),
@@ -422,6 +431,8 @@ export function retainLastGood(key: string, fresh: CliAccountQuota, accountId?: 
 let quotaFetchersForTest: {
   claude?: (configDir: string) => Promise<CliAccountQuota>;
   codex?: (home: string, key?: string) => Promise<CliAccountQuota>;
+  /** 不给 ⇒ Gemini 账号不出行（老接入端的形态）。 */
+  gemini?: (dir: string) => Promise<CliAccountQuota>;
 } | null = null;
 
 export function setQuotaFetchersForTest(fetchers: typeof quotaFetchersForTest): void {
@@ -474,18 +485,19 @@ function overlayTokenRows(value: AccountsQuotaSnapshot, tokenAccounts: TokenAcco
 export async function getAccountsQuota(now = Date.now()): Promise<AccountsQuotaSnapshot> {
   const stub = stubAccountsQuota();
   if (stub) return stub;
-  if (!liveUsageEnabled()) return { fetchedAt: now, claude: {}, codex: {} };
+  if (!liveUsageEnabled()) return { fetchedAt: now, claude: {}, codex: {}, gemini: {} };
   const claudeState = readClaudeAccounts();
   const codexState = readCodexAccounts();
+  const geminiState = readGeminiAccounts();
   // W6 · 令牌有无 / 401 记号进签名：签入令牌或吃到 401 的下一次采集立刻换形状，不等 TTL。
   // review#3 #3 · 「令牌已按钟到期」也进签名：到期那一刻起缓存立刻失效，不让一份 ok 形状的旧行撑到 TTL 用完
   // （shared 的登录判据会把 ok 行当登录证据）。
-  const sig = quotaSig(claudeState, codexState, now);
+  const sig = quotaSig(claudeState, codexState, geminiState, now);
   if (cache && cache.sig === sig && now - cache.at < CACHE_TTL_MS) return overlayTokenRows(cache.value, cache.tokenAccounts, now);
   if (inflight) return inflight;
   const task = (async (): Promise<AccountsQuotaSnapshot> => {
     const gen = generation;
-    const [claudeRows, codexRows] = await collectRows(claudeState, codexState, now);
+    const [claudeRows, codexRows, geminiRows] = await collectRows(claudeState, codexState, geminiState, now);
     // 采集期间被 invalidate（登录成功/账号面变更）＝这批行可能属**旧身份**：
     // 原样返回给本次调用方，但不写 last-good、不落缓存（T131 review#1 身份边界）。
     const current = gen === generation;
@@ -495,6 +507,7 @@ export async function getAccountsQuota(now = Date.now()): Promise<AccountsQuotaS
       fetchedAt: Date.now(),
       claude: finish(claudeRows),
       codex: finish(codexRows),
+      gemini: finish(geminiRows),
     };
     if (current) cache = { at: Date.now(), sig, value, tokenAccounts: tokenAccountsOf(claudeState) };
     return value;
@@ -516,7 +529,7 @@ type Row = readonly [id: string, key: string, quota: CliAccountQuota];
  * `retainLastGood` 第一轮就写红态行；其余 `fetch_failed` / `timeout` 的失败行按 T159 节奏连败 3 次才进 WARN，行里带着那一句）。
  * 冒烟换了采集器（setQuotaFetchersForTest）⇒ 逐账号调它，不经接入端。
  */
-async function collectRows(claudeState: ClaudeAccountState, codexState: CodexAccountState, now: number): Promise<[Row[], Row[]]> {
+async function collectRows(claudeState: ClaudeAccountState, codexState: CodexAccountState, geminiState: GeminiAccountState, now: number): Promise<[Row[], Row[], Row[]]> {
   const agentRows = quotaFetchersForTest ? null : await agentUsage();
   const claudeOf = async (a: ClaudeAccountEntry): Promise<CliAccountQuota> => {
     if (a.hasToken) return collectTokenAccountQuota(a, now);
@@ -525,16 +538,26 @@ async function collectRows(claudeState: ClaudeAccountState, codexState: CodexAcc
   };
   const codexOf = async (id: string, home: string): Promise<CliAccountQuota> =>
     quotaFetchersForTest ? (quotaFetchersForTest.codex ?? unavailable)(home, `codex:${home}`) : rowFrom(agentRows, "codex", id);
+  // Gemini：只收接入端回了行的账号（key `gemini:<账号家目录>/.gemini` = 凭据域目录，与登录行、接入端探针的 kill intent 行同一个）。没有行的账号不进快照，不当失败
+  const geminiOf = async (id: string, dir: string): Promise<CliAccountQuota | null> => {
+    if (quotaFetchersForTest) return quotaFetchersForTest.gemini ? quotaFetchersForTest.gemini(dir) : null;
+    if (!agentRows) return null;
+    if ("error" in agentRows) return rowFrom(agentRows, "gemini", id);
+    return agentRows.gemini?.[id] ?? null;
+  };
   return Promise.all([
     Promise.all(claudeState.accounts.map(async (a) => [a.id, `claude:${a.configDir}`, await claudeOf(a)] as const)),
     Promise.all(codexState.accounts.map(async (a) => [a.id, `codex:${a.home}`, await codexOf(a.id, a.home)] as const)),
+    Promise.all(geminiState.accounts.map(async (a) => [a.id, `gemini:${a.dir}`, await geminiOf(a.id, a.dir)] as const)).then((rows) =>
+      rows.flatMap(([id, key, quota]) => (quota ? [[id, key, quota] as const] : [])),
+    ),
   ]);
 }
 
 const unavailable = async (): Promise<CliAccountQuota> => ({ ok: false, error: "fetcher_missing", fiveHour: null, sevenDay: null, fable: null });
 
 /** 问接入端一轮额度；连不上 / 回执形状不对 ⇒ 带原因的失败（非凭据类：last-good 遮罩、下一轮 TTL 重试）。 */
-async function agentUsage(): Promise<{ claude: Record<string, AccountQuota>; codex: Record<string, AccountQuota> } | { error: string }> {
+async function agentUsage(): Promise<{ claude: Record<string, AccountQuota>; codex: Record<string, AccountQuota>; gemini?: Record<string, AccountQuota> } | { error: string }> {
   try {
     const reply = await accountAgent().request("account.usage", { provider: null }, USAGE_REQUEST_TIMEOUT_MS);
     // 回执带账号视图（老接入端不带）：只取其中的凭据版本，见 noteAgentRevisions
@@ -548,11 +571,11 @@ async function agentUsage(): Promise<{ claude: Record<string, AccountQuota>; cod
   }
 }
 
-function rowFrom(rows: Awaited<ReturnType<typeof agentUsage>> | null, provider: "claude" | "codex", id: string): CliAccountQuota {
+function rowFrom(rows: Awaited<ReturnType<typeof agentUsage>> | null, provider: "claude" | "codex" | "gemini", id: string): CliAccountQuota {
   const failed = (error: string): CliAccountQuota => ({ ok: false, error, fiveHour: null, sevenDay: null, fable: null });
   if (!rows) return failed("fetcher_missing");
   if ("error" in rows) return failed(rows.error);
-  return rows[provider][id] ?? failed("bad_response");
+  return rows[provider]?.[id] ?? failed("bad_response");
 }
 
 /** 上一次成功采集的缓存（不触发新采集）。/api/meta 组装用它避免把请求挂在慢账号上。
@@ -567,8 +590,13 @@ export function cachedAccountsQuota(now = Date.now()): AccountsQuotaSnapshot | n
 }
 
 const tokenExpired = (a: { hasToken: boolean; tokenExpiresAt: number | null }, now: number): boolean => a.hasToken && a.tokenExpiresAt !== null && a.tokenExpiresAt <= now;
-const quotaSig = (claudeState: ClaudeAccountState, codexState: CodexAccountState, now: number): string =>
-  JSON.stringify([claudeState.accounts.map((a) => [a.id, a.configDir, a.hasToken, a.tokenRejectedAt, tokenExpired(a, now)]), codexState.accounts.map((a) => [a.id, a.home])]);
+const quotaSig = (claudeState: ClaudeAccountState, codexState: CodexAccountState, geminiState: GeminiAccountState, now: number): string =>
+  JSON.stringify([
+    claudeState.accounts.map((a) => [a.id, a.configDir, a.hasToken, a.tokenRejectedAt, tokenExpired(a, now)]),
+    codexState.accounts.map((a) => [a.id, a.home]),
+    // 签入 / 登出（`loggedIn` 变了）⇒ 下一次采集立刻换形状
+    geminiState.accounts.map((a) => [a.id, a.dir, a.loggedIn]),
+  ]);
 /** 缓存里记下令牌账号的身份格（读缓存时现算它们的行用；401 记号不进 —— 它变了签名就变，缓存整份作废）。 */
 type TokenAccountRef = { id: string; tokenRejectedAt: null; tokenExpiresAt: number | null; tokenIssuedAt: number | null };
 const tokenAccountsOf = (claudeState: ClaudeAccountState): TokenAccountRef[] =>

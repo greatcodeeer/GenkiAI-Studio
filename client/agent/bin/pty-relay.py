@@ -12,7 +12,8 @@ pty 中继（接入端协议 §4.1 `stdio:"pty"`，工作包 1-10）—— 接�
   （贴进去的一次性授权码不回流进输出 / 日志）；SIGPIPE / SIGXFSZ 复位成缺省（python 启动时把它们设成忽略，忽略会跨 exec 遗传给真命令）；
   再 exec 真命令（argv 逐字，不经 shell；fd 3 —— genkiai-seat-run 的 env 块 —— 原样带过 exec）。exec 不成 ⇒ 127（shell 的约定）。
 - 父进程侧：stdin 是接入端的**控制流**（帧 = 1 字节类型 + 4 字节大端长度 + 载荷；0 = 键入字节，原样写进 pty；1 = 改窗口，载荷是
-  rows / cols 各 2 字节大端），键入的字节写不进终端（写报错）⇒ 给子进程发 SIGHUP（`hang_up`），pty 输出原样抄到 stdout；TERM / INT / HUP 转发给子进程；子进程退出后最多再收 1 s 输出就收口 ——
+  rows / cols 各 2 字节大端），键入的字节写不进终端（写报错，或子进程还活着、pty 从端已经全关）⇒ 给子进程发 SIGHUP（`hang_up`），`HANGUP_GRACE_SECONDS` 后还没退 ⇒ 再发 SIGTERM
+  （Antigravity CLI `agy` 1.5.24 等码时不理 SIGHUP，收到 SIGTERM 当场退出）；pty 输出原样抄到 stdout；TERM / INT / HUP 转发给子进程；子进程退出后最多再收 1 s 输出就收口 ——
   攥着 pty 不放的孙进程拖不住我们。接入端整棵树的 TERM / INT / HUP 看得见子进程的组时直接打它、**不打中继**（proc.ts / pty.ts
   `ptyDeliveryTargets`：否则子进程收两次）；这里的转发只服务 `leader` 范围、进程表读不到时的退路、以及外人直接发给中继的信号。
 - 退出：子进程正常退出 ⇒ 同一个退出码；死于信号 ⇒ 中继以同一个信号结束自己（先关 core），接入端看到的 exit 与 pipe 会话同形
@@ -35,6 +36,7 @@ RESIZE = struct.Struct(">HH")
 T_DATA = 0
 T_RESIZE = 1
 DRAIN_SECONDS = 1.0
+HANGUP_GRACE_SECONDS = 1.0
 READ_CHUNK = 65536
 FORWARDED = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 SEAT_ENV_FD = 3
@@ -159,40 +161,49 @@ def flush_to_pty(master, to_pty):
     return True
 
 
-def hang_up(pid):
+def hang_up(pid, sig=signal.SIGHUP):
     """键入的字节写不进终端：给子进程发 SIGHUP（终端挂断）。接入端已经把这些字节当作交给了中继，子进程不能接着等一份永远到不了的输入 ——
-    它退了，会话按退出收局（登录会话以失败的终局结束）。"""
+    它退了，会话按退出收局（登录会话以失败的终局结束）。不理 SIGHUP 的（agy）由 pump 在宽限之后用同一个函数补一发 SIGTERM。"""
     try:
-        os.kill(pid, signal.SIGHUP)
+        os.kill(pid, sig)
     except OSError:
         pass
 
 
 def pump(pid, master):
-    """主循环：pty ⇄ 管道，直到 pty 从端全关，或子进程退出后又收满 DRAIN_SECONDS。返回子进程的 wait 状态（还没收到 ⇒ None）。"""
+    """主循环：pty ⇄ 管道，直到子进程退出后 pty 从端全关、或又收满 DRAIN_SECONDS。返回子进程的 wait 状态。
+    从端全关时子进程还活着（它关了自己的终端）⇒ 不再读写 pty，接着收控制流、等子进程退出：这时再来的键入同样写不进终端，
+    按挂断处理（`hang_up`，宽限之后补 SIGTERM）。这一支只在 Linux 上走得到（从端没人开着 ⇒ 读写主端都报 EIO）；
+    macOS 上子进程是会话首进程，它活着时控制终端一直占着从端，主端读不到 EOF、写照常成功。"""
     os.set_blocking(master, False)
     control = bytearray()
     to_pty = bytearray()
     stdin_open = True
     stdout_open = True
+    pty_open = True
     status = None
     deadline = 0.0
+    hung_up_at = None  # 第一次因写不进终端发 SIGHUP 的时刻；None = 没挂断过
+    escalated = False
     while True:
         if status is None:
             done, st = os.waitpid(pid, os.WNOHANG)
             if done == pid:
                 status = st
                 deadline = time.monotonic() + DRAIN_SECONDS
-        elif time.monotonic() > deadline:
+            elif hung_up_at is not None and not escalated and time.monotonic() - hung_up_at > HANGUP_GRACE_SECONDS:
+                hang_up(pid, signal.SIGTERM)
+                escalated = True
+        if status is not None and (not pty_open or time.monotonic() > deadline):
             return status
-        readers = [master] + ([0] if stdin_open else [])
-        writers = [master] if to_pty and status is None else []
+        readers = ([master] if pty_open else []) + ([0] if stdin_open else [])
+        writers = [master] if pty_open and to_pty and status is None else []
         ready_r, ready_w, _ = select.select(readers, writers, [], 0.2)
         if master in ready_r:
             data = read_pty(master)
             if data == b"":
-                return status
-            if data and stdout_open:
+                pty_open = False
+            elif data and stdout_open:
                 stdout_open = emit(data)
         if 0 in ready_r:
             chunk = read_control()
@@ -201,8 +212,17 @@ def pump(pid, master):
             else:
                 control.extend(chunk)
                 apply_frames(control, to_pty, master)
-        if master in ready_w and not flush_to_pty(master, to_pty):
+        failed = False
+        if not pty_open:
+            # 从端没了：排着的和新来的键入都送不到
+            failed = bool(to_pty)
+            to_pty.clear()
+        elif master in ready_w:
+            failed = not flush_to_pty(master, to_pty)
+        if failed and status is None:
             hang_up(pid)
+            if hung_up_at is None:
+                hung_up_at = time.monotonic()
 
 
 def exit_like(status):
@@ -235,10 +255,7 @@ def main():
     if pid == 0:
         run_child(rows, cols, echo, argv, keep_env_fd)
     forward_signals(pid)
-    status = pump(pid, master)
-    if status is None:
-        _, status = os.waitpid(pid, 0)
-    exit_like(status)
+    exit_like(pump(pid, master))
 
 
 if __name__ == "__main__":

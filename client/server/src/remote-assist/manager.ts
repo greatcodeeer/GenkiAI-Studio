@@ -513,7 +513,9 @@ export class RemoteAssistManager {
               // 读通知中心的结果在产物 notes.json 里（iphone.py 封顶 200 KiB）：有就拿它当 out
               const art = job.system === "read" ? this.artifactOf(room, jobId, "notes.json") : null;
               const out = art && art.info.bytes <= 1024 * 1024 ? readFileSync(art.path, "utf8") : this.tailLog(job, "out", RA_LIMITS.phoneOutTailBytes);
-              return { state: job.info.state, out, err: this.tailLog(job, "err", 16 * 1024) };
+              // 失败行要答「为什么、跑了多久」（Bug qmx8ejldc）：作业记录里的退出码、收尾原因（被哪个信号停 / 起不来）与起止时刻一并交出
+              const runMs = job.info.startedAt !== null && job.info.endedAt !== null ? job.info.endedAt - job.info.startedAt : null;
+              return { state: job.info.state, out, err: this.tailLog(job, "err", 16 * 1024), exit: job.info.exit, error: job.info.error ?? null, ms: runMs };
             },
             stopJob: (room, jobId) => {
               try {

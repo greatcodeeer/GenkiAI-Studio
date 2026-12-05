@@ -14,15 +14,18 @@ export function cliUsageForActiveAccounts(meta: ServerMeta): ServerMeta {
   if (!usage) return meta;
   const claude = inUseId(meta.cliAccounts?.claude) ?? legacyClaudeInUse(meta);
   const codex = inUseId(meta.cliAccounts?.codex);
+  const gemini = inUseId(meta.cliAccounts?.gemini);
   const stale = (tool: CliUsageTool | undefined, active: string | null): boolean => !!tool?.accountId && !!active && tool.accountId !== active;
   const claudeStale = stale(usage.claudeCli, claude);
   const fableStale = stale(usage.claudeFable, claude);
   const codexStale = stale(usage.codexCli, codex);
-  if (!claudeStale && !fableStale && !codexStale) return meta;
+  const geminiStale = stale(usage.geminiCli, gemini);
+  if (!claudeStale && !fableStale && !codexStale && !geminiStale) return meta;
   const next: CliUsageSnapshot = {
     ...usage,
     claudeCli: claudeStale ? emptyUsageTool() : usage.claudeCli,
     codexCli: codexStale ? emptyUsageTool() : usage.codexCli,
+    ...(usage.geminiCli ? { geminiCli: geminiStale ? emptyUsageTool() : usage.geminiCli } : {}),
   };
   // Fable 卡缺席 = 没有读数（服务端在账号没有 Fable 周窗时就不发这张卡）
   if (fableStale) delete next.claudeFable;

@@ -1994,7 +1994,7 @@ export function isCredentialFailure(error: string | null | undefined): boolean {
 }
 
 /** 单账号的额度读数。ok=false 时 error 点名原因（not_logged_in / usage_api_401 / timeout /
- *  fetch_failed / codex_bin_not_found / bad_response），窗口全 null —— 不造假数据。
+ *  fetch_failed / codex_bin_not_found / agy_bin_not_found / bad_response），窗口全 null —— 不造假数据。
  *  T131 例外形态：`ok=true, stale=true` = 本轮采集失败但保留了上一轮成功读数（last-good），
  *  此时窗口是上一轮的真数据、error 是**本轮**失败码（附注用）——瞬态 429 不再抹掉整行额度。 */
 export interface CliAccountQuota {
@@ -2038,7 +2038,7 @@ export interface CliAccountView {
   /** 令牌到期时刻（ms）；无令牌 / 未知 ⇒ null。 */
   tokenExpiresAt: number | null;
   quota: CliAccountQuota | null;
-  /** 接入端的 `loggedIn`（凭据文件里有 refresh token）。只有 gemini 行带：它不读额度，邮箱也可能读不到，登录与否只能看这一格（`cliAccountSignedIn`）。 */
+  /** 接入端的 `loggedIn`（凭据文件里有 refresh token）。只有 gemini 行带：它可能没有额度行（老服务端 / 老接入端 / 接入端用户自己的家目录），邮箱也可能读不到，没有额度行时登录与否看这一格（`cliAccountSignedIn`）。 */
   signedIn?: boolean;
   /** 让这个账号登录进来要跑的命令（复制给用户用）。 */
   loginCommand: string;
@@ -2203,6 +2203,8 @@ export interface CliUsageSnapshot {
   claudeCli: CliUsageTool;
   claudeFable?: CliUsageTool;
   codexCli: CliUsageTool;
+  /** 正在用的 Gemini 账号的「Gemini Models」组（5h + 周窗，`agy usage --json`）。缺席 = 这台机器不管 Gemini，或老服务端。 */
+  geminiCli?: CliUsageTool;
   /** W6（决议 40 ⑦）· 按项目的 token 台账（近 7 天，一个项目一行、claude + codex 合计，按总量降序，最多 12 行）：谁把额度烧掉的一眼可见。缺席 = 老服务端。
    *  2026-10-26 起只算 `projectsChannel` 那一条通道的轮。 */
   projects?: CliUsageProjectRow[];

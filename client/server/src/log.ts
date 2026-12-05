@@ -59,6 +59,22 @@ export function drainLogCounts(): { warn: number; error: number } {
   return out;
 }
 
+/**
+ * stdout / stderr 的读端没了（父进程先退、pm2 守护进程没了、管道被关）⇒ 这一路之后不再写，行只进文件副本。
+ * 不接流的 'error'：macOS 上管道写是异步的，EPIPE 以流的 'error' 事件到达，没人接 ⇒ uncaughtException ⇒ studio.ts 的兜底处理器
+ * 再 log.error ⇒ 再 EPIPE。结果是一个核空转、日志文件几秒就转满、SIGTERM 的关停永远轮不上（Bug qmx8gt3az，冒烟 smoke:stdio-epipe）。
+ */
+const closedStdio = new Set<NodeJS.WriteStream>();
+function watchStdio(stream: NodeJS.WriteStream, name: "stdout" | "stderr"): void {
+  stream.on("error", (err: NodeJS.ErrnoException) => {
+    if (closedStdio.has(stream)) return;
+    closedStdio.add(stream);
+    emit("warn", "log", `${name} closed by its reader — console output to it stops; lines still go to the log file`, { code: err.code ?? null });
+  });
+}
+watchStdio(process.stdout, "stdout");
+watchStdio(process.stderr, "stderr");
+
 function emit(level: Level, scope: string, msg: string, fields?: Record<string, unknown>): void {
   if (LEVEL_ORDER[level] < MIN_LEVEL) return;
   if (level === "error") errorCount += 1;
@@ -66,9 +82,12 @@ function emit(level: Level, scope: string, msg: string, fields?: Record<string, 
   const ts = new Date().toISOString();
   const extra = fields && Object.keys(fields).length > 0 ? ` ${safeJson(fields)}` : "";
   const line = `${ts} [${level.toUpperCase()}] (${scope}) ${msg}${extra}`;
-  if (level === "error") console.error(line);
-  else if (level === "warn") console.warn(line);
-  else console.log(line);
+  const toStderr = level === "error" || level === "warn";
+  if (!closedStdio.has(toStderr ? process.stderr : process.stdout)) {
+    if (level === "error") console.error(line);
+    else if (level === "warn") console.warn(line);
+    else console.log(line);
+  }
   fileSink?.(line);
 }
 

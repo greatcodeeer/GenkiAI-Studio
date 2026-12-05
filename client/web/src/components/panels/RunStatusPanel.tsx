@@ -161,6 +161,17 @@ export function RunStatusPanel() {
             weeklyOnly
           />
           <QuotaToolRow tool="Codex" fiveHour={meta?.cliUsage?.codexCli.fiveHour} sevenDay={meta?.cliUsage?.codexCli.sevenDay} available={meta?.cliUsage?.codexCli.available === true} now={now} weeklyOnly />
+          {/* Gemini：服务端有 Gemini 账号才给 `geminiCli`（`agy usage` 的「Gemini Models」组）；上游只给周窗的账号带 weeklyOnly */}
+          {meta?.cliUsage?.geminiCli ? (
+            <QuotaToolRow
+              tool="Gemini"
+              fiveHour={meta.cliUsage.geminiCli.fiveHour}
+              sevenDay={meta.cliUsage.geminiCli.sevenDay}
+              available={meta.cliUsage.geminiCli.available === true}
+              now={now}
+              weeklyOnly={meta.cliUsage.geminiCli.weeklyOnly === true}
+            />
+          ) : null}
           </>
           )}
           <UsageProjectsBlock rows={meta?.cliUsage?.projects} channel={meta?.cliUsage?.projectsChannel ?? "subscription"} />
@@ -333,7 +344,7 @@ function acctMenuPosition(r: AcctMenu["rect"]): CSSProperties {
  * 行尾齿轮（SVG，Ethan 指定图标）在按钮处弹出该账号的菜单（2026-10-04 Ethan：不再展开改布局，iOS 同款）——
  * 标题是昵称 / 邮箱，动作 Switch（不在用的才有）/ Re-sign in / Edit / Remove；「在用」看状态点，菜单里不再写。
  * 未登录账号行上另有 Sign in 链接。Claude / Codex / Gemini 的账号是**一张表**（shared `cliAccountRows` 的顺序），行首是平台徽标；
- * 头部只有一颗 Add，弹出平台菜单（服务端没给的平台不列，`unavailable` 的置灰写原因）。Gemini 没有额度读数，行上不写窗口。
+ * 头部只有一颗 Add，弹出平台菜单（服务端没给的平台不列，`unavailable` 的置灰写原因）。Gemini 的行有额度就画 5h + 7d（`agy usage`），没有就不写窗口。
  * 登录是**远端流**：服务端 spawn CLI 拿到链接端上来，用户在自己浏览器完成
  * （claude 贴授权码回来、codex 输一次性设备码），不再去服务端跑命令。
  * "正在用"仍看 effectiveDir 不看 active（T54 冒充规则原样适用）。
@@ -624,13 +635,19 @@ export function CliAccountsBlock({ accounts, platforms: only = null, isOwner, di
           const name = cliAccountRowName(account);
           // provider 也要比：Claude 与 Codex 的默认账号 id 都是 "primary"
           const expanded = menuShown && gearMenu?.provider === provider && gearMenu?.id === account.id;
-          // 额度行：Claude / Codex 照旧（Codex 只有周窗）；Gemini 没有额度读数 ⇒ 只在没登录时说一句，不写任何窗口
+          // 额度行：Codex 只有周窗。Gemini 没有额度行（老服务端 / 老接入端 / 还没采到）⇒ 没登录只说没登录，登录了不写；
+          // 有行（错误行也算）⇒ 与 Claude 同形：凭据被拒说登录过期，上游没给 5h 桶 ⇒ 只画 7d（和 USAGE 卡同一口径）
           const usage =
-            provider === "gemini"
+            provider === "gemini" && !account.quota
               ? signedIn
                 ? null
                 : t("run.cliAccountNotSignedIn")
-              : formatAccountQuota(account.quota, now, { notSignedIn: t("run.cliAccountNotSignedIn"), tokenOnly: account.tokenExpiresAt ? t("run.cliAccountTokenUntil", { date: new Date(account.tokenExpiresAt).toLocaleDateString() }) : t("run.cliAccountToken") }, provider === "codex" || account.quota?.weeklyOnly === true);
+              : formatAccountQuota(
+                  account.quota,
+                  now,
+                  { notSignedIn: t("run.cliAccountNotSignedIn"), tokenOnly: account.tokenExpiresAt ? t("run.cliAccountTokenUntil", { date: new Date(account.tokenExpiresAt).toLocaleDateString() }) : t("run.cliAccountToken") },
+                  provider === "codex" || account.quota?.weeklyOnly === true || (provider === "gemini" && account.quota?.ok === true && !account.quota.fiveHour),
+                );
           return (
             <div key={`${provider}:${account.id}`} className="cli-acct-item">
               <div className={`cli-acct-row${account.inUse ? " active" : ""}`} title={account.dir}>
